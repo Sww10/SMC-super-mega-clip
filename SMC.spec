@@ -43,6 +43,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='C:/Users/osvma/OneDrive/المستندات/برنامج تصوير وحساب اوقات البي سي/smc_version_info.txt',
     icon=['C:/Users/osvma/OneDrive/المستندات/برنامج تصوير وحساب اوقات البي سي/assets/smc.ico'],
 )
 coll = COLLECT(
