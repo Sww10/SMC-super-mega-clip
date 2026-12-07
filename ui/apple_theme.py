@@ -522,3 +522,211 @@ class SpotlightDialog(ctk.CTkToplevel):
             pass
         if self._on_close:
             self._on_close()
+
+
+_MOD_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+_KEYCODE_NAMES = {
+    0x20: "space",
+    0x09: "tab",
+    0x0D: "enter",
+    0x2D: "insert",
+    0x2E: "delete",
+    0x24: "home",
+    0x23: "end",
+    0x21: "page up",
+    0x22: "page down",
+    **{0x70 + i: f"f{i + 1}" for i in range(24)},
+}
+
+
+def _vk_to_key_name(keycode: int, keysym: str = "") -> str:
+    if keycode in _MOD_VKS:
+        return ""
+    if 0x41 <= keycode <= 0x5A:
+        return chr(keycode).lower()
+    if 0x30 <= keycode <= 0x39:
+        return chr(keycode)
+    if keycode in _KEYCODE_NAMES:
+        return _KEYCODE_NAMES[keycode]
+    ks = (keysym or "").strip().lower()
+    if ks in ("space", "tab", "insert", "delete", "home", "end"):
+        return ks
+    if ks.startswith("f") and ks[1:].isdigit():
+        return ks
+    return ""
+
+
+def _format_hotkey_display(hk: str) -> str:
+    parts = [p.strip().upper() for p in (hk or "").split("+") if p.strip()]
+    return " + ".join(parts) if parts else "Click to bind..."
+
+
+class HotkeyRecorder(ctk.CTkFrame):
+    """Interactive click-to-record hotkey widget (works across Arabic & English keyboard layouts)."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        initial: str = "",
+        width: int = 160,
+        height: int = 30,
+        on_change: Callable[[str], None] | None = None,
+        on_listen_start: Callable[[], None] | None = None,
+        on_listen_end: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(master, fg_color="transparent", height=height)
+        self._value = (initial or "").strip().lower()
+        self._listening = False
+        self._on_change = on_change
+        self._on_listen_start = on_listen_start
+        self._on_listen_end = on_listen_end
+        self._top_bind_ids: tuple[str, str] | None = None
+
+        self._btn = ctk.CTkButton(
+            self,
+            text=_format_hotkey_display(self._value),
+            width=max(100, width - 28),
+            height=height,
+            fg_color="#141418",
+            hover_color="#22222A",
+            border_width=1,
+            border_color="#353540",
+            text_color="#F5F5F7" if self._value else "#8E8E93",
+            font=("Segoe UI", 11, "bold"),
+            corner_radius=7,
+            command=self._toggle_listen,
+        )
+        self._btn.pack(side="left", fill="x", expand=True)
+
+        self._clr_btn = ctk.CTkButton(
+            self,
+            text="✕",
+            width=26,
+            height=height,
+            fg_color="#232329",
+            hover_color="#3A2528",
+            text_color="#A1A1AA",
+            font=("Segoe UI", 10, "bold"),
+            corner_radius=7,
+            command=self.clear,
+        )
+        self._clr_btn.pack(side="left", padx=(4, 0))
+
+    def get(self) -> str:
+        return self._value
+
+    def set(self, value: str) -> None:
+        self._value = (value or "").strip().lower()
+        self._refresh_visual()
+
+    def clear(self) -> None:
+        self._stop_listen()
+        self._value = ""
+        self._refresh_visual()
+        if self._on_change:
+            self._on_change(self._value)
+
+    def _refresh_visual(self) -> None:
+        if self._listening:
+            self._btn.configure(
+                text="⌨ Press keys... (Esc)",
+                fg_color="#1E2C12",
+                hover_color="#1E2C12",
+                border_color=ACCENT_GREEN,
+                text_color="#D9F99D",
+            )
+        else:
+            self._btn.configure(
+                text=_format_hotkey_display(self._value),
+                fg_color="#141418",
+                hover_color="#22222A",
+                border_color="#353540",
+                text_color="#F5F5F7" if self._value else "#8E8E93",
+            )
+
+    def _toggle_listen(self) -> None:
+        if self._listening:
+            self._stop_listen()
+        else:
+            self._start_listen()
+
+    def _start_listen(self) -> None:
+        self._listening = True
+        if self._on_listen_start:
+            try:
+                self._on_listen_start()
+            except Exception:
+                pass
+        self._refresh_visual()
+        top = self.winfo_toplevel()
+        try:
+            self._btn.focus_set()
+        except Exception:
+            pass
+        bid1 = top.bind("<KeyPress>", self._on_key_press, add="+")
+        bid2 = top.bind("<Button-1>", self._on_outside_click, add="+")
+        self._top_bind_ids = (bid1, bid2)
+
+    def _stop_listen(self) -> None:
+        if not self._listening:
+            return
+        self._listening = False
+        top = self.winfo_toplevel()
+        if self._top_bind_ids:
+            try:
+                top.unbind("<KeyPress>", self._top_bind_ids[0])
+            except Exception:
+                pass
+            try:
+                top.unbind("<Button-1>", self._top_bind_ids[1])
+            except Exception:
+                pass
+            self._top_bind_ids = None
+        if self._on_listen_end:
+            try:
+                self._on_listen_end()
+            except Exception:
+                pass
+        self._refresh_visual()
+
+    def _on_outside_click(self, ev: tk.Event) -> None:
+        if not self._listening:
+            return
+        w = getattr(ev, "widget", None)
+        if w is not None and (w == self or str(w).startswith(str(self) + ".")):
+            return
+        self._stop_listen()
+
+    def _on_key_press(self, ev: tk.Event) -> str:
+        if not self._listening:
+            return ""
+        kc = int(getattr(ev, "keycode", 0) or 0)
+        ks = str(getattr(ev, "keysym", "") or "")
+        if kc == 0x1B or ks.lower() == "escape":
+            self._stop_listen()
+            return "break"
+
+        u32 = ctypes.windll.user32
+        mods: list[str] = []
+        if (u32.GetAsyncKeyState(0x11) & 0x8000) or (getattr(ev, "state", 0) & 0x0004):
+            mods.append("ctrl")
+        if (u32.GetAsyncKeyState(0x12) & 0x8000) or (getattr(ev, "state", 0) & 0x20000):
+            mods.append("alt")
+        if (u32.GetAsyncKeyState(0x10) & 0x8000) or (getattr(ev, "state", 0) & 0x0001):
+            mods.append("shift")
+        if (u32.GetAsyncKeyState(0x5B) & 0x8000) or (u32.GetAsyncKeyState(0x5C) & 0x8000):
+            mods.append("win")
+
+        key_name = _vk_to_key_name(kc, ks)
+        if not key_name:
+            # Show live modifier preview while user holds Ctrl/Alt/Shift
+            if mods:
+                self._btn.configure(text=" + ".join(m.upper() for m in mods) + " + ...")
+            return "break"
+
+        combo = "+".join(mods + [key_name])
+        self._value = combo
+        self._stop_listen()
+        if self._on_change:
+            self._on_change(combo)
+        return "break"

@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -73,6 +73,79 @@ class ClipInfo:
     height: int = 0
     fps: float = 0.0
     thumb_path: Path | None = None
+    markers: list[float] = field(default_factory=list)
+
+
+MARKERS_FILE = DATA_DIR / "clip_markers.json"
+_MARKERS_CACHE: dict[str, list[float]] | None = None
+
+
+def _load_markers_cache() -> dict[str, list[float]]:
+    global _MARKERS_CACHE
+    if _MARKERS_CACHE is not None:
+        return _MARKERS_CACHE
+    with _META_LOCK:
+        if _MARKERS_CACHE is None:
+            if MARKERS_FILE.is_file():
+                try:
+                    raw = json.loads(MARKERS_FILE.read_text(encoding="utf-8"))
+                    _MARKERS_CACHE = {k: [float(x) for x in v] for k, v in raw.items() if isinstance(v, list)}
+                except Exception:
+                    _MARKERS_CACHE = {}
+            else:
+                _MARKERS_CACHE = {}
+    return _MARKERS_CACHE
+
+
+def _save_markers_cache() -> None:
+    mc = _load_markers_cache()
+    with _META_LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        MARKERS_FILE.write_text(json.dumps(mc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def get_clip_markers(path: Path) -> list[float]:
+    mc = _load_markers_cache()
+    key = str(path)
+    if key in mc:
+        return list(mc[key])
+    try:
+        res_key = str(path.resolve())
+        if res_key in mc:
+            return list(mc[res_key])
+    except Exception:
+        pass
+    return []
+
+
+def set_clip_markers(path: Path, markers: list[float]) -> list[float]:
+    cleaned: list[float] = []
+    for m in sorted(float(x) for x in markers if x >= 0.0):
+        if not cleaned or (m - cleaned[-1]) >= 1.2:
+            cleaned.append(round(m, 2))
+    mc = _load_markers_cache()
+    key = str(path)
+    if cleaned:
+        mc[key] = cleaned
+    else:
+        mc.pop(key, None)
+    _save_markers_cache()
+    return cleaned
+
+
+def add_clip_marker(path: Path, sec: float) -> list[float]:
+    cur = get_clip_markers(path)
+    cur.append(max(0.0, float(sec)))
+    return set_clip_markers(path, cur)
+
+
+def rename_clip_markers(old_path: Path, new_path: Path) -> None:
+    old_m = get_clip_markers(old_path)
+    if old_m:
+        mc = _load_markers_cache()
+        mc.pop(str(old_path), None)
+        mc[str(new_path)] = old_m
+        _save_markers_cache()
 
 
 def format_duration(seconds: float) -> str:
@@ -191,6 +264,7 @@ def scan_clips(
                     game=clean_game_name(raw_game, p.name),
                     size_bytes=st.st_size,
                     created_at=st.st_mtime,
+                    markers=get_clip_markers(p),
                 )
                 apply_cached_meta(clip)
                 clips.append(clip)
@@ -227,9 +301,13 @@ def scan_clips(
 def probe_and_thumbnail(clip: ClipInfo) -> ClipInfo:
     """Extract video metadata and thumbnail only if not already cached."""
     if apply_cached_meta(clip):
+        if not clip.markers:
+            clip.markers = get_clip_markers(clip.path)
         return clip
 
     if not is_video_file_ready(clip.path):
+        if not clip.markers:
+            clip.markers = get_clip_markers(clip.path)
         return clip
 
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -278,6 +356,8 @@ def probe_and_thumbnail(clip: ClipInfo) -> ClipInfo:
             "fps": clip.fps,
             "thumb_path": str(thumb) if thumb.is_file() else "",
         }
+    if not clip.markers:
+        clip.markers = get_clip_markers(clip.path)
     return clip
 
 

@@ -173,6 +173,7 @@ class AppConfig:
     hotkey_replay: str = "alt+s"
     hotkey_record: str = "alt+r"
     hotkey_replay_toggle: str = ""
+    hotkey_marker: str = "alt+m"
     auto_sort_by_game: bool = True
     toast_notifications: bool = True
     quiet_sound: bool = False

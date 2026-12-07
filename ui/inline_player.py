@@ -22,6 +22,7 @@ from core.live_audio_mixer import LiveAudioMixer
 from core.media_engine import (
     MP4_EXPORT_DIR,
     ClipInfo,
+    add_clip_marker,
     capture_video_frame,
     compress_for_discord,
     convert_to_mp4,
@@ -31,10 +32,12 @@ from core.media_engine import (
     extract_hover_scrub_frames,
     format_duration,
     format_size,
+    get_clip_markers,
     inspect_audio_tracks,
     launch_in_mpc,
     probe_and_thumbnail,
     save_meta_cache,
+    set_clip_markers,
     trim_and_merge_segments,
     trim_clip,
 )
@@ -587,6 +590,18 @@ class InlinePlayerPanel(ctk.CTkFrame):
             command=self._add_cut_segment,
         ).pack(side="left", padx=(4, 2), pady=8)
 
+        ctk.CTkButton(
+            ctrl,
+            text="★ Mark (M)",
+            width=82,
+            height=28,
+            fg_color="#3A2F0D",
+            hover_color="#5A4712",
+            text_color="#FBBF24",
+            font=("Segoe UI", 11, "bold"),
+            command=self._add_current_marker,
+        ).pack(side="left", padx=2, pady=8)
+
         self._clear_cuts_btn = ctk.CTkButton(
             ctrl,
             text="✕ Clear",
@@ -959,6 +974,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self._audio_studio_win = None
         self._duration_locked = False
         self._cut_segments.clear()
+        self._markers: list[float] = list(clip.markers or get_clip_markers(clip.path))
         self._zoom = 1.0
         self._pan_rx = 0.5
         self._pan_ry = 0.5
@@ -973,6 +989,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
         )
         self._status_lbl.configure(text="")
         self._timeline.set_duration(self._duration, reset_markers=True)
+        self._timeline.set_markers(self._markers)
         self._render_cut_pills()
         self._trim_btn.configure(text="✂ Save MP4")
         self._on_range_changed(0.0, self._duration)
@@ -1748,6 +1765,9 @@ class InlinePlayerPanel(ctk.CTkFrame):
         if k == "n":
             self._add_cut_segment()
             return True
+        if k == "m":
+            self._add_current_marker()
+            return True
         if k == "f":
             self.toggle_fullscreen()
             return True
@@ -1852,19 +1872,69 @@ class InlinePlayerPanel(ctk.CTkFrame):
     def _mark_end(self) -> None:
         self._timeline.set_end(self._current_sec)
 
+    def _add_current_marker(self) -> None:
+        if not self._clip:
+            return
+        self._markers = add_clip_marker(self._clip.path, self._current_sec)
+        self._clip.markers = list(self._markers)
+        self._timeline.set_markers(self._markers)
+        self._render_cut_pills()
+        self._status_lbl.configure(text=f"★ Marked @ {format_duration(self._current_sec)}", text_color="#FBBF24")
+
+    def _remove_marker(self, sec: float) -> None:
+        if not self._clip:
+            return
+        remaining = [m for m in getattr(self, "_markers", []) if abs(m - sec) > 0.2]
+        self._markers = set_clip_markers(self._clip.path, remaining)
+        self._clip.markers = list(self._markers)
+        self._timeline.set_markers(self._markers)
+        self._render_cut_pills()
+
+    def _jump_to_marker(self, sec: float) -> None:
+        target = max(0.0, sec - 1.5)
+        self._timeline.set_current(target)
+        self._on_timeline_seek(target)
+
     def _render_cut_pills(self) -> None:
         for child in self._cuts_bar.winfo_children():
             child.destroy()
         n = len(self._cut_segments)
+        markers = list(getattr(self, "_markers", []))
         self._clear_cuts_btn.configure(
             text=f"✕ Clear ({n})" if n else "✕ Clear",
             text_color="#FDE68A" if n else "#A0A0A0",
         )
         self._trim_btn.configure(text=f"✂ Merge ({n})" if n else "✂ Save MP4")
-        if not self._cut_segments:
+        if not self._cut_segments and not markers:
             self._cuts_bar.pack_forget()
             return
         self._cuts_bar.pack(fill="x", padx=10, pady=(0, 4))
+
+        for m_sec in markers:
+            mpill = ctk.CTkFrame(self._cuts_bar, fg_color="#2E240B", border_width=1, border_color="#FBBF24", corner_radius=6)
+            mpill.pack(side="left", padx=(0, 6), pady=2)
+            ctk.CTkButton(
+                mpill,
+                text=f"★ {format_duration(m_sec)}",
+                height=22,
+                width=68,
+                fg_color="transparent",
+                hover_color="#473711",
+                text_color="#FBBF24",
+                font=("Segoe UI", 10, "bold"),
+                command=lambda ms=m_sec: self._jump_to_marker(ms),
+            ).pack(side="left", padx=(4, 0))
+            ctk.CTkButton(
+                mpill,
+                text="×",
+                width=20,
+                height=22,
+                fg_color="transparent",
+                hover_color="#7F1D1D",
+                text_color="#FBBF24",
+                font=("Segoe UI", 11, "bold"),
+                command=lambda ms=m_sec: self._remove_marker(ms),
+            ).pack(side="left", padx=(0, 2))
 
         for idx, (s, e) in enumerate(self._cut_segments):
             pill = ctk.CTkFrame(self._cuts_bar, fg_color="#33270E", border_width=1, border_color="#F59E0B", corner_radius=6)

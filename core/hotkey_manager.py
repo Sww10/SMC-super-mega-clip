@@ -65,11 +65,13 @@ class Win32HotkeyManager:
 
     def __init__(self) -> None:
         self._bindings: list[tuple[int, int, int, Callable[[], None]]] = []
+        self._raw_items: list[tuple[str, Callable[[], None]]] = []
         self._thread: threading.Thread | None = None
         self._tid: int = 0
         self._ready = threading.Event()
 
     def set_hotkeys(self, items: list[tuple[str, Callable[[], None]]]) -> None:
+        self._raw_items = list(items)
         self.stop()
         parsed: list[tuple[int, int, int, Callable[[], None]]] = []
         for idx, (hk_str, cb) in enumerate(items, start=1):
@@ -86,6 +88,15 @@ class Win32HotkeyManager:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="Win32Hotkeys")
         self._thread.start()
         self._ready.wait(timeout=1.5)
+
+    def pause(self) -> None:
+        """Temporarily unregister global hotkeys (used while recording a new keybind)."""
+        self.stop()
+
+    def resume(self) -> None:
+        """Re-register the saved global hotkeys after recording a keybind."""
+        if self._raw_items:
+            self.set_hotkeys(self._raw_items)
 
     def stop(self) -> None:
         if self._tid:

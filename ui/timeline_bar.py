@@ -37,6 +37,7 @@ class TimelineBar(tk.Canvas):
         self._start = 0.0
         self._end = 10.0
         self._segments: list[tuple[float, float]] = []
+        self._markers: list[float] = []
         self._waveform: list[float] = []
         self._drag_mode: str | None = None
         self._snap_active = False
@@ -81,6 +82,10 @@ class TimelineBar(tk.Canvas):
 
     def set_segments(self, segments: list[tuple[float, float]]) -> None:
         self._segments = list(segments)
+        self.redraw()
+
+    def set_markers(self, markers: list[float]) -> None:
+        self._markers = sorted(max(0.0, min(self._duration, float(m))) for m in markers)
         self.redraw()
 
     def set_current(self, sec: float) -> None:
@@ -130,6 +135,17 @@ class TimelineBar(tk.Canvas):
         return ratio * self._duration
 
     def _on_press(self, event: tk.Event) -> None:
+        # Click on a gold ★ Highlight Marker pin at top to jump right to that moment
+        if event.y <= 22 and self._markers:
+            for m in self._markers:
+                mx = self._sec_to_x(m)
+                if abs(event.x - mx) <= 9:
+                    jump = max(0.0, m - 1.5)
+                    self.set_current(jump)
+                    if self.on_seek:
+                        self.on_seek(jump)
+                    self._drag_mode = None
+                    return
         sx = self._sec_to_x(self._start)
         ex = self._sec_to_x(self._end)
         if abs(event.x - sx) <= 12:
@@ -241,6 +257,15 @@ class TimelineBar(tk.Canvas):
         for i in range(1, 10):
             tx = x0 + (x1 - x0) * (i / 10.0)
             self.create_line(tx, track_top + 2, tx, track_top + 7, fill="#555555", width=1)
+
+        # Epic Moment / Highlight Markers (Gold ★ pins)
+        for m in self._markers:
+            mx = self._sec_to_x(m)
+            self.create_line(mx, 14, mx, track_bot, fill="#FBBF24", width=2, dash=(3, 2))
+            self.create_polygon(
+                mx, 2, mx + 6, 8, mx, 14, mx - 6, 8,
+                fill="#FBBF24", outline="#78350F", width=1,
+            )
 
         # Start Marker [ (magnetic glow when dragged)
         s_glow = self._drag_mode == "start"

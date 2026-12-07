@@ -47,8 +47,10 @@ from core.media_engine import (
     is_video_file_ready,
     merge_multiple_clips,
     probe_and_thumbnail,
+    rename_clip_markers,
     save_meta_cache,
     scan_clips,
+    set_clip_markers,
     wait_and_organize_clip,
 )
 from core.obs_client import OBSStatus, OBSWebSocketClient
@@ -69,6 +71,7 @@ from ui.apple_theme import (
     BG_SIDEBAR,
     BG_SURFACE,
     BORDER_SUBTLE,
+    HotkeyRecorder,
     SegmentedPillBar,
     SpotlightDialog,
     animate_alpha,
@@ -199,6 +202,8 @@ class ClipVaultApp:
         self._stopping = False
         self._open_ipc_sock = None
         self._initial_clip = initial_clip
+        self._pending_markers: list[float] = []
+        self._rec_started_at: float | None = None
 
         self.toast = ToastNotification(self.root)
         self.hotkeys = Win32HotkeyManager()
@@ -379,6 +384,8 @@ class ClipVaultApp:
                 on_close=self._close_drawer,
                 on_notify=lambda t, m: self.toast.show(t, m),
                 on_hotkeys_updated=self._register_hotkeys,
+                on_pause_hotkeys=self.hotkeys.pause,
+                on_resume_hotkeys=self.hotkeys.resume,
             ),
             "share": ShareSettingsPanel(
                 self._drawer,
@@ -1671,6 +1678,7 @@ class ClipVaultApp:
         except Exception as exc:
             self.toast.show("Rename Error", str(exc)[:60])
             return
+        rename_clip_markers(clip.path, target)
         self.toast.show("Renamed ✓", target.name)
         self.refresh_clips(force=True)
 
@@ -1771,6 +1779,18 @@ class ClipVaultApp:
             command=lambda c=clip: self._toggle_favorite(c),
         )
         fav_btn.place(relx=0.96, rely=0.06, anchor="ne")
+
+        if getattr(clip, "markers", None):
+            ctk.CTkLabel(
+                thumb_btn,
+                text=f"★ {len(clip.markers)}",
+                fg_color="#2E240B",
+                text_color="#FBBF24",
+                corner_radius=6,
+                font=("Segoe UI", 10, "bold"),
+                padx=6,
+                pady=1,
+            ).place(relx=0.04, rely=0.06, anchor="nw")
 
         meta = ctk.CTkFrame(card, fg_color="transparent")
         meta.pack(fill="x", padx=10)
@@ -2451,10 +2471,11 @@ class ClipVaultApp:
         self._cap_mode_bar.pack(side="left", padx=4, pady=8)
 
         self._ent_clips = self._add_setting_row(box, "Clips Folder (Output):", self.cfg.clips_dir, browse_dir=True)
-        self._ent_hk_overlay = self._add_setting_row(box, "Overlay Hotkey:", self.cfg.hotkey_overlay)
-        self._ent_hk_replay = self._add_setting_row(box, "Save Replay Hotkey:", self.cfg.hotkey_replay)
-        self._ent_hk_record = self._add_setting_row(box, "Start / Stop Record Hotkey:", getattr(self.cfg, "hotkey_record", "alt+r"))
-        self._ent_hk_reptog = self._add_setting_row(box, "Toggle Replay On/Off Hotkey:", getattr(self.cfg, "hotkey_replay_toggle", ""))
+        self._ent_hk_overlay = self._add_hotkey_row(box, "Overlay Hotkey:", self.cfg.hotkey_overlay)
+        self._ent_hk_replay = self._add_hotkey_row(box, "Save Replay Hotkey:", self.cfg.hotkey_replay)
+        self._ent_hk_record = self._add_hotkey_row(box, "Start / Stop Record Hotkey:", getattr(self.cfg, "hotkey_record", "alt+r"))
+        self._ent_hk_reptog = self._add_hotkey_row(box, "Toggle Replay On/Off Hotkey:", getattr(self.cfg, "hotkey_replay_toggle", ""))
+        self._ent_hk_marker = self._add_hotkey_row(box, "★ Highlight Marker Hotkey:", getattr(self.cfg, "hotkey_marker", "alt+m"))
 
         toggles = ctk.CTkFrame(box, fg_color="transparent")
         toggles.pack(fill="x", padx=14, pady=8)
@@ -2668,6 +2689,23 @@ class ClipVaultApp:
 
         return entry
 
+    def _add_hotkey_row(self, parent: ctk.CTkFrame, label: str, initial: str) -> HotkeyRecorder:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=5)
+        ctk.CTkLabel(row, text=label, width=185, anchor="w", font=("Segoe UI", 12)).pack(
+            side="left", padx=(0, 8)
+        )
+        rec = HotkeyRecorder(
+            row,
+            initial=initial or "",
+            width=260,
+            height=30,
+            on_listen_start=self.hotkeys.pause,
+            on_listen_end=self.hotkeys.resume,
+        )
+        rec.pack(side="left", fill="x", expand=True, padx=4)
+        return rec
+
     def _save_settings_from_ui(self) -> None:
         self.cfg.clips_dir = self._ent_clips.get().strip() or self.cfg.clips_dir
         Path(self.cfg.clips_dir).mkdir(parents=True, exist_ok=True)
@@ -2682,6 +2720,7 @@ class ClipVaultApp:
         self.cfg.hotkey_replay = self._ent_hk_replay.get().strip().lower()
         self.cfg.hotkey_record = self._ent_hk_record.get().strip().lower()
         self.cfg.hotkey_replay_toggle = self._ent_hk_reptog.get().strip().lower()
+        self.cfg.hotkey_marker = self._ent_hk_marker.get().strip().lower()
         self.cfg.clips_import_mode = "manual_only" if self._var_manual_lib.get() else "auto_folder"
         try:
             self._import_prompt_card.pack_forget()
@@ -2932,6 +2971,10 @@ class ClipVaultApp:
         raw_path = ev.get("path", "")
         game_name = ev.get("game", "Desktop")
 
+        if ev_type == "recording_started":
+            self._rec_started_at = time.time()
+            return
+
         if ev_type == "folder_clip_removed":
             self._post_ui(lambda: self.refresh_clips(force=False))
             return
@@ -2939,6 +2982,10 @@ class ClipVaultApp:
         if ev_type in ("replay_saved", "recording_stopped", "folder_clip_detected") and raw_path:
             if ev_type == "folder_clip_detected" and self.watcher.was_recently_handled(raw_path):
                 return
+            save_wall_ts = time.time()
+            rec_start_ts = self._rec_started_at
+            if ev_type == "recording_stopped":
+                self._rec_started_at = None
             if ev_type != "folder_clip_detected":
                 self.watcher.mark_handled(raw_path)
                 self.tracker.record_clip_saved()
@@ -2987,6 +3034,16 @@ class ClipVaultApp:
                         created_at=st.st_mtime,
                     )
                 )
+                if ev_type in ("replay_saved", "recording_stopped") and self._pending_markers:
+                    dur = max(1.0, float(new_clip.duration_sec or 60.0))
+                    start_ts = rec_start_ts if (ev_type == "recording_stopped" and rec_start_ts) else (save_wall_ts - dur)
+                    matched = [
+                        max(0.0, min(dur, m_ts - start_ts))
+                        for m_ts in list(self._pending_markers)
+                        if (start_ts - 1.5) <= m_ts <= (save_wall_ts + 1.5)
+                    ]
+                    if matched:
+                        new_clip.markers = set_clip_markers(final_path, matched)
                 save_meta_cache()
 
                 if ev_type != "folder_clip_detected":
@@ -3126,7 +3183,17 @@ class ClipVaultApp:
             items.append((self.cfg.hotkey_record, self.obs.toggle_record))
         if getattr(self.cfg, "hotkey_replay_toggle", ""):
             items.append((self.cfg.hotkey_replay_toggle, self.obs.toggle_replay_buffer))
+        if getattr(self.cfg, "hotkey_marker", ""):
+            items.append((self.cfg.hotkey_marker, lambda: self._post_ui(self._mark_highlight_moment)))
         self.hotkeys.set_hotkeys(items)
+
+    def _mark_highlight_moment(self) -> None:
+        now = time.time()
+        self._pending_markers = [t for t in self._pending_markers if (now - t) <= 2700.0]
+        self._pending_markers.append(now)
+        if self.cfg.ui_sounds:
+            play_ui_sound("save", True)
+        self.toast.show("★ Highlight Marked!", "Moment pinned — will appear on your clip timeline")
 
     def toggle_overlay(self) -> None:
         if self._overlay_visible:

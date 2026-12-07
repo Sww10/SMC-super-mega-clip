@@ -17,7 +17,7 @@ from core.obs_config import (
     read_obs_settings_summary,
     update_obs_replay_duration,
 )
-from ui.apple_theme import iOSSwitch
+from ui.apple_theme import HotkeyRecorder, iOSSwitch
 
 
 class OBSStudioControlPanel(ctk.CTkFrame):
@@ -31,6 +31,8 @@ class OBSStudioControlPanel(ctk.CTkFrame):
         on_close: Callable[[], None],
         on_notify: Callable[[str, str], None],
         on_hotkeys_updated: Callable[[], None] | None = None,
+        on_pause_hotkeys: Callable[[], None] | None = None,
+        on_resume_hotkeys: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(master, fg_color="#181818", corner_radius=0)
         self.obs = obs_client
@@ -38,6 +40,8 @@ class OBSStudioControlPanel(ctk.CTkFrame):
         self.on_close = on_close
         self.on_notify = on_notify
         self.on_hotkeys_updated = on_hotkeys_updated
+        self.on_pause_hotkeys = on_pause_hotkeys
+        self.on_resume_hotkeys = on_resume_hotkeys
 
         self._pc = PCProfile("Detecting GPU...", 0.0, 0.0, 4, "balanced", "Detecting hardware...")
         self._scene_name = ""
@@ -321,35 +325,19 @@ class OBSStudioControlPanel(ctk.CTkFrame):
             fg_color="#2E2E2E",
         ).pack(side="left", padx=4)
 
-        # 5) Global Capture Hotkeys Card
+        # 5) Global Capture Hotkeys Card (Click-to-record interactive keybinds)
         hk_card = ctk.CTkFrame(self._scroll, fg_color="#212121", corner_radius=8)
         hk_card.pack(fill="x", pady=(0, 10))
+        hk_hdr = ctk.CTkFrame(hk_card, fg_color="transparent")
+        hk_hdr.pack(fill="x", padx=14, pady=(12, 6))
         ctk.CTkLabel(
-            hk_card,
-            text="5. Capture Hotkeys (Instant Replay, Record & Overlay)",
+            hk_hdr,
+            text="5. Capture & Highlight Hotkeys (Click any button & press your keys)",
             font=("Segoe UI", 13, "bold"),
             text_color="#F0F0F0",
-        ).pack(anchor="w", padx=14, pady=(12, 6))
-
-        hk_row = ctk.CTkFrame(hk_card, fg_color="#1A1A1A", corner_radius=6)
-        hk_row.pack(fill="x", padx=14, pady=(0, 12))
-
-        def _hk_field(lbl_txt: str, val: str) -> ctk.CTkEntry:
-            ctk.CTkLabel(hk_row, text=lbl_txt, font=("Segoe UI", 11), text_color="#CCCCCC").pack(
-                side="left", padx=(10, 4), pady=8
-            )
-            e = ctk.CTkEntry(hk_row, width=78, height=28, fg_color="#121214", border_color="#353535")
-            e.insert(0, val or "")
-            e.pack(side="left", padx=(0, 6))
-            return e
-
-        self._hk_overlay_ent = _hk_field("Overlay:", self.cfg.hotkey_overlay)
-        self._hk_replay_ent = _hk_field("Save Replay:", self.cfg.hotkey_replay)
-        self._hk_record_ent = _hk_field("Record:", getattr(self.cfg, "hotkey_record", "alt+r"))
-        self._hk_reptog_ent = _hk_field("Toggle Replay:", getattr(self.cfg, "hotkey_replay_toggle", ""))
-
+        ).pack(side="left")
         ctk.CTkButton(
-            hk_row,
+            hk_hdr,
             text="Save Hotkeys",
             width=110,
             height=28,
@@ -358,7 +346,33 @@ class OBSStudioControlPanel(ctk.CTkFrame):
             text_color="#0E1703",
             font=("Segoe UI", 11, "bold"),
             command=self._save_hotkeys_from_panel,
-        ).pack(side="right", padx=10, pady=8)
+        ).pack(side="right")
+
+        hk_grid = ctk.CTkFrame(hk_card, fg_color="#1A1A1A", corner_radius=6)
+        hk_grid.pack(fill="x", padx=14, pady=(0, 12))
+        hk_grid.grid_columnconfigure(1, weight=1)
+        hk_grid.grid_columnconfigure(3, weight=1)
+
+        def _hk_field(r: int, c: int, lbl_txt: str, val: str) -> HotkeyRecorder:
+            ctk.CTkLabel(hk_grid, text=lbl_txt, font=("Segoe UI", 11, "bold"), text_color="#CCCCCC", anchor="w").grid(
+                row=r, column=c, sticky="w", padx=(12, 6), pady=6
+            )
+            rec = HotkeyRecorder(
+                hk_grid,
+                initial=val or "",
+                width=165,
+                height=28,
+                on_listen_start=self.on_pause_hotkeys,
+                on_listen_end=self.on_resume_hotkeys,
+            )
+            rec.grid(row=r, column=c + 1, sticky="ew", padx=(0, 12), pady=6)
+            return rec
+
+        self._hk_overlay_ent = _hk_field(0, 0, "Overlay:", self.cfg.hotkey_overlay)
+        self._hk_replay_ent = _hk_field(0, 2, "Save Replay:", self.cfg.hotkey_replay)
+        self._hk_record_ent = _hk_field(1, 0, "Record:", getattr(self.cfg, "hotkey_record", "alt+r"))
+        self._hk_reptog_ent = _hk_field(1, 2, "Toggle Replay:", getattr(self.cfg, "hotkey_replay_toggle", ""))
+        self._hk_marker_ent = _hk_field(2, 0, "★ Highlight Marker:", getattr(self.cfg, "hotkey_marker", "alt+m"))
 
         self._status_lbl = ctk.CTkLabel(
             self._scroll, text="", font=("Segoe UI", 11, "bold"), text_color="#76B900"
@@ -575,6 +589,7 @@ class OBSStudioControlPanel(ctk.CTkFrame):
         self.cfg.hotkey_replay = self._hk_replay_ent.get().strip().lower()
         self.cfg.hotkey_record = self._hk_record_ent.get().strip().lower()
         self.cfg.hotkey_replay_toggle = self._hk_reptog_ent.get().strip().lower()
+        self.cfg.hotkey_marker = self._hk_marker_ent.get().strip().lower()
         save_config(self.cfg)
         if self.on_hotkeys_updated:
             self.on_hotkeys_updated()
