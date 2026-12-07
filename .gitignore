@@ -1,0 +1,26 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# PyInstaller / Inno Setup build outputs (distributed via GitHub Releases)
+build/
+dist/
+*.iss
+
+# Embedded third-party binaries & large offline installers (distributed via Releases)
+_engine/
+OBS-Studio-*.exe
+K-Lite_*.exe
+Smart_Replay_Mover.lua
+
+# Personal user data, caches, thumbnails & credentials (NEVER commit!)
+.cache/
+data/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
