@@ -18,6 +18,7 @@ DIST_DIR = ROOT / "dist"
 RELEASE_DIR = DIST_DIR / "SMC"
 ICON_PATH = ROOT / "assets" / "smc.ico"
 ISS_PATH = ROOT / "installer.iss"
+VER_INFO_PATH = ROOT / "smc_version_info.txt"
 
 BUNDLE_SIDE_FILES = [
     "notification_sound.wav",
@@ -111,8 +112,49 @@ Filename: "{{app}}\\SMC.exe"; Description: "Launch SMC now"; Flags: nowait posti
     ISS_PATH.write_text(iss, encoding="utf-8")
 
 
+def write_version_info() -> Path:
+    parts = [int(x) if x.isdigit() else 0 for x in APP_VERSION.split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    v_tuple = f"({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})"
+    v_str = ".".join(str(x) for x in parts[:4])
+    content = f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={v_tuple},
+    prodvers={v_tuple},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('CompanyName', 'SMC - Super Mega Clip'),
+          StringStruct('FileDescription', 'SMC Game Clipper & Studio'),
+          StringStruct('FileVersion', '{v_str}'),
+          StringStruct('InternalName', 'SMC'),
+          StringStruct('OriginalFilename', 'SMC.exe'),
+          StringStruct('ProductName', 'SMC - Super Mega Clip'),
+          StringStruct('ProductVersion', '{v_str}')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"""
+    VER_INFO_PATH.write_text(content, encoding="utf-8")
+    return VER_INFO_PATH
+
+
 def main() -> int:
     icon = ensure_icon()
+    ver_info = write_version_info()
     print(f"Icon ready: {icon}")
     print("Building standalone SMC.exe with PyInstaller...")
 
@@ -127,6 +169,8 @@ def main() -> int:
         "SMC",
         "--icon",
         str(icon),
+        "--version-file",
+        str(ver_info),
         "--add-data",
         f"{ROOT / 'notification_sound.wav'};.",
         "--add-data",

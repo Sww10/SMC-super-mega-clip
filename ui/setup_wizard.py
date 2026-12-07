@@ -8,7 +8,9 @@ from tkinter import filedialog
 import customtkinter as ctk
 
 from config import (
+    APP_DIR,
     AppConfig,
+    _ensure_writable_dir,
     is_windows_startup_enabled,
     save_config,
     set_windows_startup,
@@ -252,7 +254,10 @@ class SetupWizardDialog(ctk.CTkToplevel):
 
     def _finish(self) -> None:
         clips_dir = self._ent_clips.get().strip() or self.cfg.clips_dir
-        Path(clips_dir).mkdir(parents=True, exist_ok=True)
+        if not _ensure_writable_dir(Path(clips_dir)):
+            fallback = Path(APP_DIR) / "Clips"
+            _ensure_writable_dir(fallback)
+            clips_dir = str(fallback)
         q_key = self._var_quality.get()
         preset = QUALITY_PRESETS.get(q_key, QUALITY_PRESETS["high"])
         cap_mode = self._var_capture.get()

@@ -25,10 +25,29 @@ APP_VERSION = "2.1.0"
 
 DATA_DIR = APP_DIR / "data"
 CACHE_DIR = APP_DIR / ".cache"
+
+
+def _ensure_writable_dir(p: Path) -> bool:
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        probe = p / ".smc_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+if not _ensure_writable_dir(DATA_DIR):
+    _fallback_base = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "SMC"
+    DATA_DIR = _fallback_base / "data"
+    CACHE_DIR = _fallback_base / ".cache"
+
 THUMBS_DIR = CACHE_DIR / "thumbs"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 STATS_FILE = DATA_DIR / "usage_stats.json"
 EVENT_BRIDGE_FILE = Path(os.environ.get("TEMP", str(CACHE_DIR))) / "clipvault_events.jsonl"
+VIDEOS_FOLDER_BLOCKED = False
 
 
 def detect_embedded_mpc_path() -> str | None:
@@ -197,12 +216,24 @@ class AppConfig:
     )
 
     def ensure_defaults(self) -> None:
-        if not self.clips_dir or not Path(self.clips_dir).exists():
-            default_clips = Path.home() / "Videos" / "SMC"
-            default_clips.mkdir(parents=True, exist_ok=True)
-            self.clips_dir = str(default_clips)
-        else:
+        global VIDEOS_FOLDER_BLOCKED
+        cur_ok = bool(self.clips_dir) and _ensure_writable_dir(Path(self.clips_dir))
+        if cur_ok:
             self.clips_dir = str(Path(self.clips_dir))
+        else:
+            candidates = [
+                Path.home() / "Videos" / "SMC",
+                Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "SMC" / "Clips",
+                APP_DIR / "Clips",
+            ]
+            chosen: Path | None = None
+            for idx, cand in enumerate(candidates):
+                if _ensure_writable_dir(cand):
+                    chosen = cand
+                    if idx > 0:
+                        VIDEOS_FOLDER_BLOCKED = True
+                    break
+            self.clips_dir = str(chosen or (APP_DIR / "Clips"))
         if not (self.update_manifest_url or "").strip():
             self.update_manifest_url = DEFAULT_UPDATE_URL
 

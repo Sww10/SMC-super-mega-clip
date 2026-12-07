@@ -9,6 +9,7 @@ venv/
 build/
 dist/
 *.iss
+smc_version_info.txt
 
 # Embedded third-party binaries & large offline installers (distributed via Releases)
 _engine/
