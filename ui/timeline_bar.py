@@ -1,13 +1,25 @@
-"""Custom Canvas timeline with multi-segment cut visualization and zero-overhead playhead updates."""
+"""Medal-style Canvas timeline with filmstrip thumbnails, time ruler, multi-track waveform, cuts, and highlight pins."""
 
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from typing import Callable
+
+from PIL import Image, ImageTk
+
+
+def _fmt_ruler_sec(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    m, r = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{r:02d}"
+    return f"{m}:{r:02d}"
 
 
 class TimelineBar(tk.Canvas):
-    """Interactive video timeline showing saved cut segments (#1, #2...), active Start/End markers, and playhead."""
+    """Interactive video timeline showing time ruler, filmstrip frames, combined audio waveform, and cut handles."""
 
     def __init__(
         self,
@@ -16,8 +28,8 @@ class TimelineBar(tk.Canvas):
         on_range_change: Callable[[float, float], None] | None = None,
         on_hover_time: Callable[[float, int], None] | None = None,
         on_hover_leave: Callable[[], None] | None = None,
-        height: int = 68,
-        bg: str = "#1F1F1F",
+        height: int = 76,
+        bg: str = "#18181C",
     ) -> None:
         super().__init__(
             master,
@@ -39,9 +51,28 @@ class TimelineBar(tk.Canvas):
         self._segments: list[tuple[float, float]] = []
         self._markers: list[float] = []
         self._waveform: list[float] = []
+        self._filmstrip_paths: list[Path] = []
+        self._film_photos: list[ImageTk.PhotoImage] = []
+        self._film_cache_key: tuple[int, int, tuple[str, ...]] | None = None
+        self._trim_active = False
+
         self._drag_mode: str | None = None
         self._snap_active = False
         self._pad_x = 18
+
+        self._pal = {
+            "timeline_bg": bg,
+            "bg_card": "#232329",
+            "border": "#363642",
+            "accent": "#76B900",
+            "accent_soft": "#2C4212",
+            "accent_secondary": "#38BDF8",
+            "accent_text": "#0E1703",
+            "wave_played": "#A3E635",
+            "wave_unplayed": "#5B8E14",
+            "wave_inactive": "#464957",
+            "text_secondary": "#8E92A0",
+        }
 
         self._playhead_line: int | None = None
         self._playhead_tri: int | None = None
@@ -53,6 +84,34 @@ class TimelineBar(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
+
+    def set_palette(self, pal: dict[str, str]) -> None:
+        self._pal.update(
+            {
+                "timeline_bg": pal.get("timeline_bg", self._pal["timeline_bg"]),
+                "bg_card": pal.get("bg_elevated", self._pal["bg_card"]),
+                "border": pal.get("border", self._pal["border"]),
+                "accent": pal.get("accent", self._pal["accent"]),
+                "accent_soft": pal.get("accent_soft", self._pal["accent_soft"]),
+                "accent_secondary": pal.get("accent_secondary", self._pal["accent_secondary"]),
+                "accent_text": pal.get("accent_text", self._pal["accent_text"]),
+                "wave_played": pal.get("wave_played", self._pal["wave_played"]),
+                "wave_unplayed": pal.get("wave_unplayed", self._pal["wave_unplayed"]),
+                "wave_inactive": pal.get("wave_inactive", self._pal["wave_inactive"]),
+                "text_secondary": pal.get("text_secondary", self._pal["text_secondary"]),
+            }
+        )
+        self.configure(bg=self._pal["timeline_bg"])
+        self.redraw()
+
+    def set_trim_visible(self, visible: bool) -> None:
+        self._trim_active = bool(visible)
+        self.redraw()
+
+    def set_filmstrip(self, frame_paths: list[Path]) -> None:
+        self._filmstrip_paths = list(frame_paths)
+        self._film_cache_key = None
+        self.redraw()
 
     def set_waveform(self, peaks: list[float]) -> None:
         self._waveform = list(peaks)
@@ -92,17 +151,20 @@ class TimelineBar(tk.Canvas):
         self._current = max(0.0, min(self._duration, float(sec)))
         if self._playhead_line and self._playhead_tri:
             px = self._sec_to_x(self._current)
-            h = max(48, self.winfo_height())
-            self.coords(self._playhead_line, px, 10, px, h - 6)
-            self.coords(self._playhead_tri, px - 5, 10, px + 5, 10, px, 17)
+            h = max(56, self.winfo_height())
+            self.coords(self._playhead_line, px, 14, px, h - 4)
+            self.coords(self._playhead_tri, px - 5, 12, px + 5, 12, px, 19)
             if self._wave_bars:
                 sx = self._sec_to_x(self._start)
                 ex = self._sec_to_x(self._end)
+                wp = self._pal["wave_played"]
+                wu = self._pal["wave_unplayed"]
+                wi = self._pal["wave_inactive"]
                 for item_id, bx in self._wave_bars:
                     if sx <= bx <= ex:
-                        col = "#A3E635" if bx <= px else "#5B8E14"
+                        col = wp if bx <= px else wu
                     else:
-                        col = "#424554"
+                        col = wi
                     self.itemconfigure(item_id, fill=col)
         else:
             self.redraw()
@@ -135,7 +197,6 @@ class TimelineBar(tk.Canvas):
         return ratio * self._duration
 
     def _on_press(self, event: tk.Event) -> None:
-        # Click on a gold ★ Highlight Marker pin at top to jump right to that moment
         if event.y <= 22 and self._markers:
             for m in self._markers:
                 mx = self._sec_to_x(m)
@@ -148,12 +209,16 @@ class TimelineBar(tk.Canvas):
                     return
         sx = self._sec_to_x(self._start)
         ex = self._sec_to_x(self._end)
-        if abs(event.x - sx) <= 12:
-            self._drag_mode = "start"
-        elif abs(event.x - ex) <= 12:
-            self._drag_mode = "end"
-        else:
-            self._drag_mode = "seek"
+        if self._trim_active or self._start > 0.15 or self._end < self._duration - 0.15:
+            if abs(event.x - sx) <= 12:
+                self._drag_mode = "start"
+                self._apply_drag(event.x)
+                return
+            if abs(event.x - ex) <= 12:
+                self._drag_mode = "end"
+                self._apply_drag(event.x)
+                return
+        self._drag_mode = "seek"
         self._apply_drag(event.x)
 
     def _on_drag(self, event: tk.Event) -> None:
@@ -187,46 +252,103 @@ class TimelineBar(tk.Canvas):
             if self.on_seek:
                 self.on_seek(sec)
 
+    def _ensure_film_photos(self, track_w: int, track_h: int) -> None:
+        key = (track_w, track_h, tuple(str(p) for p in self._filmstrip_paths))
+        if self._film_cache_key == key:
+            return
+        self._film_cache_key = key
+        self._film_photos.clear()
+        if not self._filmstrip_paths or track_w < 60 or track_h < 18:
+            return
+        n = len(self._filmstrip_paths)
+        tile_w = max(24, int(track_w / n) + 1)
+        for p in self._filmstrip_paths:
+            try:
+                if not p.is_file():
+                    continue
+                with Image.open(p) as im:
+                    im_resized = im.convert("RGB").resize((tile_w, track_h), Image.Resampling.BILINEAR)
+                    # Subtle dark tint so waveform & playhead stay crisp over thumbnails
+                    dark = Image.new("RGB", (tile_w, track_h), (12, 14, 18))
+                    blended = Image.blend(im_resized, dark, 0.45)
+                    self._film_photos.append(ImageTk.PhotoImage(blended))
+            except Exception:
+                continue
+
     def redraw(self) -> None:
         self.delete("all")
         self._wave_bars.clear()
-        w = max(100, self.winfo_width())
-        h = max(48, self.winfo_height())
+        w = max(120, self.winfo_width())
+        h = max(56, self.winfo_height())
 
         track_top = 18
-        track_bot = h - 15
+        track_bot = h - 8
+        track_h = max(20, track_bot - track_top)
         x0 = self._pad_x
         x1 = w - self._pad_x
+        usable_w = max(20, x1 - x0)
 
-        self.create_rectangle(x0, track_top, x1, track_bot, fill="#2A2A2A", outline="#3A3A3A", width=1)
+        # 1) Medal-style Time Ruler along top edge (0:00 ... duration)
+        tick_count = max(4, min(10, int(usable_w // 95)))
+        txt_col = self._pal["text_secondary"]
+        for i in range(tick_count + 1):
+            frac = i / tick_count
+            tx = x0 + usable_w * frac
+            tsec = self._duration * frac
+            self.create_line(tx, 12, tx, 17, fill=self._pal["border"], width=1)
+            anc = "w" if i == 0 else ("e" if i == tick_count else "center")
+            self.create_text(tx, 7, text=_fmt_ruler_sec(tsec), fill=txt_col, font=("Segoe UI", 8), anchor=anc)
 
-        # Saved Multi-Cut Segments (#1, #2, ...)
+        # 2) Base Track & Filmstrip Thumbnails
+        self.create_rectangle(
+            x0, track_top, x1, track_bot, fill=self._pal["bg_card"], outline=self._pal["border"], width=1
+        )
+        if self._filmstrip_paths:
+            self._ensure_film_photos(int(usable_w), int(track_h))
+            if self._film_photos:
+                n_ph = len(self._film_photos)
+                step_w = usable_w / n_ph
+                for idx, ph in enumerate(self._film_photos):
+                    tx = int(round(x0 + idx * step_w))
+                    self.create_image(tx, track_top, image=ph, anchor="nw")
+
+        # 3) Saved Multi-Cut Segments (#1, #2, ...)
         for idx, (seg_s, seg_e) in enumerate(self._segments, start=1):
             ax = self._sec_to_x(seg_s)
             bx = self._sec_to_x(seg_e)
-            self.create_rectangle(ax, track_top, bx, track_bot, fill="#5A4212", outline="#F59E0B", width=2)
+            self.create_rectangle(ax, track_top, bx, track_bot, fill="", outline="#F59E0B", width=2)
             if bx - ax >= 22:
-                self.create_text((ax + bx) / 2, (track_top + track_bot) / 2, text=f"#{idx}", fill="#FDE68A", font=("Segoe UI", 9, "bold"))
+                self.create_text(
+                    (ax + bx) / 2,
+                    track_top + 10,
+                    text=f"Cut #{idx}",
+                    fill="#FDE68A",
+                    font=("Segoe UI", 8, "bold"),
+                )
 
-        # Active [ Start ... End ] selection
+        # 4) Active Trim Selection Border
         sx = self._sec_to_x(self._start)
         ex = self._sec_to_x(self._end)
-        self.create_rectangle(sx, track_top, ex, track_bot, fill="#2C4212", outline="#76B900", width=2)
+        accent = self._pal["accent"]
+        sec_col = self._pal["accent_secondary"]
+        has_custom_trim = self._trim_active or self._start > 0.15 or self._end < self._duration - 0.15
+        if has_custom_trim:
+            self.create_rectangle(sx, track_top, ex, track_bot, fill="", outline=accent, width=2)
 
-        # Clean Studio Audio Waveform behind timeline track (resampled crisp capsule bars)
-        if self._waveform and x1 > x0 + 24:
-            usable_w = x1 - x0
+        # 5) Combined Multi-Track Studio Audio Waveform
+        if self._waveform and usable_w > 24:
             mid_y = (track_top + track_bot) / 2.0
-            half_h = max(3.0, (track_bot - track_top) / 2.0 - 3.0)
-            self.create_line(x0 + 2, mid_y, x1 - 2, mid_y, fill="#353844", width=1)
-
+            half_h = max(4.0, track_h / 2.0 - 4.0)
             bar_step = 5.0
-            bar_w = 3
-            bar_count = max(24, int(usable_w // bar_step))
+            bar_w = 2.5
+            bar_count = max(28, int(usable_w // bar_step))
             src_n = len(self._waveform)
             px_cur = self._sec_to_x(self._current)
             pad_edges = 4.0
             span_w = max(10.0, usable_w - 2 * pad_edges)
+            wp = self._pal["wave_played"]
+            wu = self._pal["wave_unplayed"]
+            wi = self._pal["wave_inactive"]
 
             for i in range(bar_count):
                 pos = (i + 0.5) / bar_count
@@ -236,12 +358,12 @@ class TimelineBar(tk.Canvas):
                 frac = src_f - lo
                 amp = self._waveform[lo] * (1.0 - frac) + self._waveform[hi] * frac
                 bx = x0 + pad_edges + pos * span_w
-                bh = max(2.0, amp * half_h)
+                bh = max(1.5, amp * half_h)
 
                 if sx <= bx <= ex:
-                    col = "#A3E635" if bx <= px_cur else "#5B8E14"
+                    col = wp if bx <= px_cur else wu
                 else:
-                    col = "#424554"
+                    col = wi
 
                 item_id = self.create_line(
                     bx,
@@ -254,11 +376,7 @@ class TimelineBar(tk.Canvas):
                 )
                 self._wave_bars.append((item_id, bx))
 
-        for i in range(1, 10):
-            tx = x0 + (x1 - x0) * (i / 10.0)
-            self.create_line(tx, track_top + 2, tx, track_top + 7, fill="#555555", width=1)
-
-        # Epic Moment / Highlight Markers (Gold ★ pins)
+        # 6) Highlight Markers (Gold pins)
         for m in self._markers:
             mx = self._sec_to_x(m)
             self.create_line(mx, 14, mx, track_bot, fill="#FBBF24", width=2, dash=(3, 2))
@@ -267,25 +385,21 @@ class TimelineBar(tk.Canvas):
                 fill="#FBBF24", outline="#78350F", width=1,
             )
 
-        # Start Marker [ (magnetic glow when dragged)
-        s_glow = self._drag_mode == "start"
-        s_col = "#D9F99D" if (s_glow and self._snap_active) else ("#A3E635" if s_glow else "#76B900")
-        self.create_line(sx, 5 if s_glow else 6, sx, h - 4, fill=s_col, width=4 if s_glow else 3)
-        self.create_rectangle(
-            sx - 20, 2, sx + 20, 16, fill=s_col, outline="#FDE68A" if (s_glow and self._snap_active) else "", width=1
-        )
-        self.create_text(sx, 9, text="[ Start", fill="#0E1703", font=("Segoe UI", 8, "bold"))
+        # 7) Trim Handles (shown crisp when Trim editor is open or active)
+        if has_custom_trim:
+            s_glow = self._drag_mode == "start"
+            s_col = "#D9F99D" if (s_glow and self._snap_active) else accent
+            self.create_line(sx, track_top - 2, sx, track_bot + 2, fill=s_col, width=4 if s_glow else 3)
+            self.create_rectangle(sx - 18, track_top - 1, sx + 18, track_top + 12, fill=s_col, outline="", width=0)
+            self.create_text(sx, track_top + 5, text="[ In", fill=self._pal["accent_text"], font=("Segoe UI", 8, "bold"))
 
-        # End Marker ] (magnetic glow when dragged)
-        e_glow = self._drag_mode == "end"
-        e_col = "#BAE6FD" if (e_glow and self._snap_active) else ("#7DD3FC" if e_glow else "#38BDF8")
-        self.create_line(ex, 6, ex, h - (3 if e_glow else 4), fill=e_col, width=4 if e_glow else 3)
-        self.create_rectangle(
-            ex - 18, h - 16, ex + 18, h - 2, fill=e_col, outline="#FDE68A" if (e_glow and self._snap_active) else "", width=1
-        )
-        self.create_text(ex, h - 9, text="End ]", fill="#081C26", font=("Segoe UI", 8, "bold"))
+            e_glow = self._drag_mode == "end"
+            e_col = sec_col
+            self.create_line(ex, track_top - 2, ex, track_bot + 2, fill=e_col, width=4 if e_glow else 3)
+            self.create_rectangle(ex - 20, track_bot - 12, ex + 20, track_bot + 1, fill=e_col, outline="", width=0)
+            self.create_text(ex, track_bot - 6, text="Out ]", fill="#081C26", font=("Segoe UI", 8, "bold"))
 
-        # Playhead
+        # 8) Playhead
         px = self._sec_to_x(self._current)
-        self._playhead_line = self.create_line(px, 10, px, h - 6, fill="#FFFFFF", width=2)
-        self._playhead_tri = self.create_polygon(px - 5, 10, px + 5, 10, px, 17, fill="#FFFFFF", outline="")
+        self._playhead_line = self.create_line(px, 14, px, h - 4, fill="#FFFFFF", width=2)
+        self._playhead_tri = self.create_polygon(px - 5, 12, px + 5, 12, px, 19, fill="#FFFFFF", outline="")

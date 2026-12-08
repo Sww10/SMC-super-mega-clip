@@ -643,6 +643,16 @@ class EmbeddedOBSEngine:
                 "volume": 1.0,
                 "enabled": True,
                 "muted": False,
+                "filters": [
+                    {
+                        "prev_ver": 553648129,
+                        "name": "SMC RNNoise",
+                        "id": "noise_suppress_filter_v2",
+                        "versioned_id": "noise_suppress_filter_v2",
+                        "settings": {"method": "rnnoise"},
+                        "enabled": True,
+                    }
+                ],
             }
 
             scene_items = [

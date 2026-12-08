@@ -5,10 +5,16 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import threading
+import time
 from typing import Callable
 
 _user32 = ctypes.windll.user32
 _kernel32 = ctypes.windll.kernel32
+try:
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+except Exception:
+    pass
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -20,17 +26,44 @@ MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
 _SPECIAL_VK = {
-    "space": 0x20,
+    "backspace": 0x08,
     "tab": 0x09,
     "enter": 0x0D,
+    "return": 0x0D,
+    "pause": 0x13,
+    "capslock": 0x14,
     "esc": 0x1B,
     "escape": 0x1B,
-    "insert": 0x2D,
-    "delete": 0x2E,
-    "home": 0x24,
-    "end": 0x23,
+    "space": 0x20,
     "page up": 0x21,
     "page down": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "printscreen": 0x2C,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "scrolllock": 0x91,
+    ";": 0xBA,
+    "=": 0xBB,
+    ",": 0xBC,
+    "-": 0xBD,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+    "[": 0xDB,
+    "\\": 0xDC,
+    "]": 0xDD,
+    "'": 0xDE,
+    "num*": 0x6A,
+    "num+": 0x6B,
+    "num-": 0x6D,
+    "num.": 0x6E,
+    "num/": 0x6F,
+    **{f"num{i}": 0x60 + i for i in range(10)},
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
 
@@ -69,6 +102,9 @@ class Win32HotkeyManager:
         self._thread: threading.Thread | None = None
         self._tid: int = 0
         self._ready = threading.Event()
+        self._fb_stop = threading.Event()
+        self._fb_thread: threading.Thread | None = None
+        self._fallback_bindings: list[tuple[int, int, Callable[[], None]]] = []
 
     def set_hotkeys(self, items: list[tuple[str, Callable[[], None]]]) -> None:
         self._raw_items = list(items)
@@ -85,6 +121,7 @@ class Win32HotkeyManager:
             return
 
         self._ready.clear()
+        self._fb_stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="Win32Hotkeys")
         self._thread.start()
         self._ready.wait(timeout=1.5)
@@ -99,22 +136,63 @@ class Win32HotkeyManager:
             self.set_hotkeys(self._raw_items)
 
     def stop(self) -> None:
+        self._fb_stop.set()
         if self._tid:
             try:
                 _user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
             except Exception:
                 pass
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=0.15)
+        if self._fb_thread and self._fb_thread.is_alive():
+            self._fb_thread.join(timeout=0.15)
         self._thread = None
+        self._fb_thread = None
         self._tid = 0
+
+    def _fallback_loop(self) -> None:
+        fb = list(self._fallback_bindings)
+        prev_hit: set[int] = set()
+        for _mods, vk, _cb in fb:
+            _user32.GetAsyncKeyState(vk)
+        while not self._fb_stop.is_set() and fb:
+            ctrl = bool(_user32.GetAsyncKeyState(0x11) & 0x8000)
+            alt = bool(_user32.GetAsyncKeyState(0x12) & 0x8000)
+            shift = bool(_user32.GetAsyncKeyState(0x10) & 0x8000)
+            win = bool((_user32.GetAsyncKeyState(0x5B) & 0x8000) or (_user32.GetAsyncKeyState(0x5C) & 0x8000))
+            for idx, (mods, vk, cb) in enumerate(fb):
+                mods_ok = (
+                    (bool(mods & MOD_CONTROL) == ctrl)
+                    and (bool(mods & MOD_ALT) == alt)
+                    and (bool(mods & MOD_SHIFT) == shift)
+                    and (bool(mods & MOD_WIN) == win)
+                )
+                key_down = bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+                if mods_ok and key_down:
+                    if idx not in prev_hit:
+                        prev_hit.add(idx)
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+                else:
+                    prev_hit.discard(idx)
+            time.sleep(0.035)
 
     def _loop(self) -> None:
         self._tid = int(_kernel32.GetCurrentThreadId())
         callbacks: dict[int, Callable[[], None]] = {}
+        failed_fb: list[tuple[int, int, Callable[[], None]]] = []
         for hk_id, mods, vk, cb in self._bindings:
             if _user32.RegisterHotKey(None, hk_id, mods, vk):
                 callbacks[hk_id] = cb
+            else:
+                failed_fb.append((mods, vk, cb))
+
+        self._fallback_bindings = failed_fb
+        if failed_fb:
+            self._fb_thread = threading.Thread(target=self._fallback_loop, daemon=True, name="FallbackHotkeys")
+            self._fb_thread.start()
 
         self._ready.set()
         msg = wt.MSG()

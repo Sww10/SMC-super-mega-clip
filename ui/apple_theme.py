@@ -215,6 +215,25 @@ class iOSSwitch(ctk.CTkFrame):
         self._var.trace_add("write", lambda *_: self._sync_from_var())
         self._draw_switch(self._prog)
 
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        if self._active_col != "#EF4444":
+            self._active_col = pal.get("accent", ACCENT_IOS)
+        try:
+            parent_bg = pal.get("bg_surface", BG_SURFACE)
+            try:
+                fg = self.master.cget("fg_color")
+                if isinstance(fg, str) and fg.startswith("#"):
+                    parent_bg = fg
+            except Exception:
+                pass
+            self._canvas.configure(bg=parent_bg)
+            for child in self.winfo_children():
+                if isinstance(child, ctk.CTkLabel):
+                    child.configure(text_color=pal.get("text_primary", TEXT_PRIMARY))
+        except Exception:
+            pass
+        self._draw_switch(self._prog)
+
     def get(self) -> bool:
         return bool(self._var.get())
 
@@ -302,10 +321,30 @@ class SegmentedPillBar(ctk.CTkFrame):
         self._pill_x0 = s0
         self._pill_x1 = s1
         self._hover_idx: int | None = None
+        self._pal_bg = BG_SURFACE
+        self._pal_pill = "#383842"
+        self._pal_hover = BG_ELEVATED
+        self._pal_txt_sel = TEXT_PRIMARY
+        self._pal_txt = TEXT_SECONDARY
+        self._pal_border = BORDER_SUBTLE
 
         self._canvas.bind("<Button-1>", self._on_click)
         self._canvas.bind("<Motion>", self._on_motion)
         self._canvas.bind("<Leave>", self._on_leave)
+        self._redraw()
+
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        self._pal_bg = pal.get("bg_surface", BG_SURFACE)
+        self._pal_pill = pal.get("accent", "#383842")
+        self._pal_hover = pal.get("bg_hover", BG_ELEVATED)
+        self._pal_txt_sel = pal.get("accent_text", TEXT_PRIMARY)
+        self._pal_txt = pal.get("text_secondary", TEXT_SECONDARY)
+        self._pal_border = pal.get("border", BORDER_SUBTLE)
+        try:
+            self.configure(fg_color=self._pal_bg, border_color=self._pal_border)
+            self._canvas.configure(bg=self._pal_bg)
+        except Exception:
+            pass
         self._redraw()
 
     def _hit_idx(self, x: float) -> int | None:
@@ -360,16 +399,16 @@ class SegmentedPillBar(ctk.CTkFrame):
         if self._hover_idx is not None and self._values[self._hover_idx] != self._value:
             hx0, hx1 = self._spans[self._hover_idx]
             cy = h / 2.0
-            c.create_line(hx0 + 9, cy, hx1 - 9, cy, fill=BG_ELEVATED, width=h - pad_y * 2, capstyle=tk.ROUND)
+            c.create_line(hx0 + 9, cy, hx1 - 9, cy, fill=self._pal_hover, width=h - pad_y * 2, capstyle=tk.ROUND)
 
         # Sliding elevated active pill
         cy = h / 2.0
         px0, px1 = self._pill_x0, self._pill_x1
-        c.create_line(px0 + 9, cy, px1 - 9, cy, fill="#383842", width=h - pad_y * 2, capstyle=tk.ROUND)
+        c.create_line(px0 + 9, cy, px1 - 9, cy, fill=self._pal_pill, width=h - pad_y * 2, capstyle=tk.ROUND)
 
         for i, (opt, (x0, x1)) in enumerate(zip(self._values, self._spans)):
             is_sel = opt == self._value
-            col = TEXT_PRIMARY if is_sel else TEXT_SECONDARY
+            col = self._pal_txt_sel if is_sel else self._pal_txt
             c.create_text(
                 (x0 + x1) / 2.0,
                 cy,
@@ -526,17 +565,58 @@ class SpotlightDialog(ctk.CTkToplevel):
 
 _MOD_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
 _KEYCODE_NAMES = {
-    0x20: "space",
+    0x08: "backspace",
     0x09: "tab",
     0x0D: "enter",
-    0x2D: "insert",
-    0x2E: "delete",
-    0x24: "home",
-    0x23: "end",
+    0x13: "pause",
+    0x14: "capslock",
+    0x20: "space",
     0x21: "page up",
     0x22: "page down",
+    0x23: "end",
+    0x24: "home",
+    0x25: "left",
+    0x26: "up",
+    0x27: "right",
+    0x28: "down",
+    0x2C: "printscreen",
+    0x2D: "insert",
+    0x2E: "delete",
+    0x91: "scrolllock",
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xC0: "`",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
+    0x6A: "num*",
+    0x6B: "num+",
+    0x6D: "num-",
+    0x6E: "num.",
+    0x6F: "num/",
+    **{0x60 + i: f"num{i}" for i in range(10)},
     **{0x70 + i: f"f{i + 1}" for i in range(24)},
 }
+_POLL_VKS = list(range(0x41, 0x5B)) + list(range(0x30, 0x3A)) + list(_KEYCODE_NAMES.keys())
+
+_U32 = ctypes.windll.user32
+try:
+    _U32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _U32.GetAsyncKeyState.restype = ctypes.c_short
+except Exception:
+    pass
+
+
+def _vk_down(vk: int, include_edge: bool = False) -> bool:
+    st = int(_U32.GetAsyncKeyState(vk))
+    if include_edge:
+        return bool(st & 0x8001)
+    return bool(st & 0x8000)
 
 
 def _vk_to_key_name(keycode: int, keysym: str = "") -> str:
@@ -549,8 +629,8 @@ def _vk_to_key_name(keycode: int, keysym: str = "") -> str:
     if keycode in _KEYCODE_NAMES:
         return _KEYCODE_NAMES[keycode]
     ks = (keysym or "").strip().lower()
-    if ks in ("space", "tab", "insert", "delete", "home", "end"):
-        return ks
+    if ks in ("space", "tab", "insert", "delete", "home", "end", "backspace", "return", "enter"):
+        return "enter" if ks == "return" else ks
     if ks.startswith("f") and ks[1:].isdigit():
         return ks
     return ""
@@ -580,7 +660,16 @@ class HotkeyRecorder(ctk.CTkFrame):
         self._on_change = on_change
         self._on_listen_start = on_listen_start
         self._on_listen_end = on_listen_end
-        self._top_bind_ids: tuple[str, str] | None = None
+        self._poll_job: str | None = None
+        self._prev_down: set[int] = set()
+        self._prev_lmb = False
+        self._accent = ACCENT
+        self._soft_bg = "#1E2C12"
+        self._btn_bg = "#141418"
+        self._btn_hover = "#22222A"
+        self._btn_border = "#353540"
+        self._fg_txt = "#F5F5F7"
+        self._muted_txt = "#8E8E93"
 
         self._btn = ctk.CTkButton(
             self,
@@ -626,22 +715,36 @@ class HotkeyRecorder(ctk.CTkFrame):
         if self._on_change:
             self._on_change(self._value)
 
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        self._accent = pal.get("accent", ACCENT)
+        self._soft_bg = pal.get("accent_soft", "#1E2C12")
+        self._btn_bg = pal.get("bg_base", "#141418")
+        self._btn_hover = pal.get("bg_hover", "#22222A")
+        self._btn_border = pal.get("border", "#353540")
+        self._fg_txt = pal.get("text_primary", "#F5F5F7")
+        self._muted_txt = pal.get("text_secondary", "#8E8E93")
+        try:
+            self._clr_btn.configure(fg_color=pal.get("bg_elevated", "#232329"), text_color=self._muted_txt)
+        except Exception:
+            pass
+        self._refresh_visual()
+
     def _refresh_visual(self) -> None:
         if self._listening:
             self._btn.configure(
                 text="⌨ Press keys... (Esc)",
-                fg_color="#1E2C12",
-                hover_color="#1E2C12",
-                border_color=ACCENT_GREEN,
-                text_color="#D9F99D",
+                fg_color=self._soft_bg,
+                hover_color=self._soft_bg,
+                border_color=self._accent,
+                text_color=self._accent,
             )
         else:
             self._btn.configure(
                 text=_format_hotkey_display(self._value),
-                fg_color="#141418",
-                hover_color="#22222A",
-                border_color="#353540",
-                text_color="#F5F5F7" if self._value else "#8E8E93",
+                fg_color=self._btn_bg,
+                hover_color=self._btn_hover,
+                border_color=self._btn_border,
+                text_color=self._fg_txt if self._value else self._muted_txt,
             )
 
     def _toggle_listen(self) -> None:
@@ -658,30 +761,24 @@ class HotkeyRecorder(ctk.CTkFrame):
             except Exception:
                 pass
         self._refresh_visual()
-        top = self.winfo_toplevel()
-        try:
-            self._btn.focus_set()
-        except Exception:
-            pass
-        bid1 = top.bind("<KeyPress>", self._on_key_press, add="+")
-        bid2 = top.bind("<Button-1>", self._on_outside_click, add="+")
-        self._top_bind_ids = (bid1, bid2)
+        # Flush GetAsyncKeyState edge bits before polling starts
+        for vk in _POLL_VKS + [0x1B, 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x01]:
+            _U32.GetAsyncKeyState(vk)
+        self._prev_down = {vk for vk in _POLL_VKS + [0x1B] if _vk_down(vk, False)}
+        self._prev_lmb = _vk_down(0x01, False)
+        self._poll_job = self.after(20, self._poll_keys)
 
     def _stop_listen(self) -> None:
         if not self._listening:
             return
         self._listening = False
-        top = self.winfo_toplevel()
-        if self._top_bind_ids:
+        if self._poll_job is not None:
             try:
-                top.unbind("<KeyPress>", self._top_bind_ids[0])
+                self.after_cancel(self._poll_job)
             except Exception:
                 pass
-            try:
-                top.unbind("<Button-1>", self._top_bind_ids[1])
-            except Exception:
-                pass
-            self._top_bind_ids = None
+            self._poll_job = None
+        self._prev_down.clear()
         if self._on_listen_end:
             try:
                 self._on_listen_end()
@@ -689,44 +786,63 @@ class HotkeyRecorder(ctk.CTkFrame):
                 pass
         self._refresh_visual()
 
-    def _on_outside_click(self, ev: tk.Event) -> None:
+    def _poll_keys(self) -> None:
         if not self._listening:
             return
-        w = getattr(ev, "widget", None)
-        if w is not None and (w == self or str(w).startswith(str(self) + ".")):
-            return
-        self._stop_listen()
+        # Stop cleanly if user clicks left mouse button anywhere outside this widget
+        lmb_now = _vk_down(0x01, False)
+        if lmb_now and not self._prev_lmb:
+            try:
+                import ctypes.wintypes as _wt
+                pt = _wt.POINT()
+                _U32.GetCursorPos(ctypes.byref(pt))
+                rx0 = self.winfo_rootx()
+                ry0 = self.winfo_rooty()
+                rx1 = rx0 + self.winfo_width()
+                ry1 = ry0 + self.winfo_height()
+                if not (rx0 <= pt.x <= rx1 and ry0 <= pt.y <= ry1):
+                    self._stop_listen()
+                    return
+            except Exception:
+                pass
+        self._prev_lmb = lmb_now
 
-    def _on_key_press(self, ev: tk.Event) -> str:
-        if not self._listening:
-            return ""
-        kc = int(getattr(ev, "keycode", 0) or 0)
-        ks = str(getattr(ev, "keysym", "") or "")
-        if kc == 0x1B or ks.lower() == "escape":
+        if _vk_down(0x1B, True) and 0x1B not in self._prev_down:
             self._stop_listen()
-            return "break"
+            return
 
-        u32 = ctypes.windll.user32
         mods: list[str] = []
-        if (u32.GetAsyncKeyState(0x11) & 0x8000) or (getattr(ev, "state", 0) & 0x0004):
+        if _vk_down(0x11, False):
             mods.append("ctrl")
-        if (u32.GetAsyncKeyState(0x12) & 0x8000) or (getattr(ev, "state", 0) & 0x20000):
+        if _vk_down(0x12, False):
             mods.append("alt")
-        if (u32.GetAsyncKeyState(0x10) & 0x8000) or (getattr(ev, "state", 0) & 0x0001):
+        if _vk_down(0x10, False):
             mods.append("shift")
-        if (u32.GetAsyncKeyState(0x5B) & 0x8000) or (u32.GetAsyncKeyState(0x5C) & 0x8000):
+        if _vk_down(0x5B, False) or _vk_down(0x5C, False):
             mods.append("win")
 
-        key_name = _vk_to_key_name(kc, ks)
-        if not key_name:
-            # Show live modifier preview while user holds Ctrl/Alt/Shift
-            if mods:
-                self._btn.configure(text=" + ".join(m.upper() for m in mods) + " + ...")
-            return "break"
+        cur_down: set[int] = set()
+        if _vk_down(0x1B, False):
+            cur_down.add(0x1B)
 
-        combo = "+".join(mods + [key_name])
-        self._value = combo
-        self._stop_listen()
-        if self._on_change:
-            self._on_change(combo)
-        return "break"
+        for vk in _POLL_VKS:
+            is_down = _vk_down(vk, False)
+            edge_hit = _vk_down(vk, True)
+            if is_down:
+                cur_down.add(vk)
+            if (is_down or edge_hit) and vk not in self._prev_down:
+                key_name = _vk_to_key_name(vk, "")
+                if key_name:
+                    combo = "+".join(mods + [key_name])
+                    self._value = combo
+                    self._stop_listen()
+                    if self._on_change:
+                        self._on_change(combo)
+                    return
+
+        self._prev_down = cur_down
+        if mods:
+            self._btn.configure(text=" + ".join(m.upper() for m in mods) + " + ...")
+        else:
+            self._btn.configure(text="⌨ Press keys... (Esc)")
+        self._poll_job = self.after(20, self._poll_keys)

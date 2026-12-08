@@ -21,7 +21,7 @@ APP_NAME = "SMC"
 APP_FULL_NAME = "SMC - Super Mega Clip"
 GITHUB_REPO = "Sww10/SMC-super-mega-clip"
 DEFAULT_UPDATE_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.3"
 
 DATA_DIR = APP_DIR / "data"
 CACHE_DIR = APP_DIR / ".cache"
@@ -214,6 +214,8 @@ class AppConfig:
     track_labels: dict[str, str] = field(
         default_factory=lambda: {"0": "Game", "1": "Discord", "2": "Mic", "3": "Other Apps"}
     )
+    theme_id: str = "nvidia_night"
+    mic_noise_suppression: bool = True
 
     def ensure_defaults(self) -> None:
         global VIDEOS_FOLDER_BLOCKED

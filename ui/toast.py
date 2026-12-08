@@ -21,6 +21,20 @@ class ToastNotification:
         self._morph_token: dict = {}
         self._target_w = 320
         self._target_h = 64
+        self._accent = ACCENT
+        self._bg_col = "#111114"
+        self._border_col = "#383844"
+        self._text_col = TEXT_PRIMARY
+        self._sub_col = TEXT_SECONDARY
+        self._btn_text_col = "#0E1703"
+
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        self._accent = pal.get("accent", ACCENT)
+        self._bg_col = pal.get("bg_sidebar", "#111114")
+        self._border_col = pal.get("border", "#383844")
+        self._text_col = pal.get("text_primary", TEXT_PRIMARY)
+        self._sub_col = pal.get("text_secondary", TEXT_SECONDARY)
+        self._btn_text_col = pal.get("accent_text", "#0E1703")
 
     def show(
         self,
@@ -30,10 +44,11 @@ class ToastNotification:
         action_text: str = "",
         on_action: Callable[[], None] | None = None,
         progress: float | None = None,
+        style: str = "island",
     ) -> None:
         self.root.after(
             0,
-            lambda: self._show_on_ui(title, subtitle, duration_ms, action_text, on_action, progress),
+            lambda: self._show_on_ui(title, subtitle, duration_ms, action_text, on_action, progress, style),
         )
 
     def set_progress(self, pct: float, subtitle: str | None = None) -> None:
@@ -41,6 +56,12 @@ class ToastNotification:
         def _upd() -> None:
             if not self._win or not self._win.winfo_exists():
                 return
+            if self._after_id:
+                try:
+                    self.root.after_cancel(self._after_id)
+                except Exception:
+                    pass
+                self._after_id = None
             if subtitle is not None and self._sub_lbl is not None:
                 self._sub_lbl.configure(text=subtitle)
             if self._prog_bg is not None and self._prog_fill is not None:
@@ -57,6 +78,7 @@ class ToastNotification:
         action_text: str,
         on_action: Callable[[], None] | None,
         progress: float | None = None,
+        style: str = "island",
     ) -> None:
         self._destroy_now()
 
@@ -64,19 +86,28 @@ class ToastNotification:
         win.overrideredirect(True)
         win.attributes("-topmost", True)
 
-        bg = "#111114"
-        border = "#383844"
+        is_nvidia = style == "nvidia"
+        bg = self._bg_col
+        border = self._border_col
+        accent = self._accent
         win.configure(bg=border, padx=1, pady=1)
 
-        inner = tk.Frame(win, bg=bg, padx=18, pady=11)
-        inner.pack(fill="both", expand=True)
+        if is_nvidia:
+            tk.Frame(win, bg=accent, width=4).pack(side="left", fill="y")
+
+        inner = tk.Frame(win, bg=bg, padx=16 if is_nvidia else 18, pady=10 if is_nvidia else 11)
+        inner.pack(side="left", fill="both", expand=True)
 
         header = tk.Frame(inner, bg=bg)
         header.pack(fill="x")
 
-        tk.Label(header, text="●", fg=ACCENT, bg=bg, font=("Segoe UI", 10, "bold")).pack(
-            side="left", padx=(0, 8)
-        )
+        tk.Label(
+            header,
+            text="◆" if is_nvidia else "●",
+            fg=accent,
+            bg=bg,
+            font=("Segoe UI", 11 if is_nvidia else 10, "bold"),
+        ).pack(side="left", padx=(0, 8))
 
         tk.Label(
             header,
@@ -134,14 +165,19 @@ class ToastNotification:
             inner.bind("<Button-1>", _trigger)
 
         win.update_idletasks()
-        target_w = max(320, win.winfo_reqwidth())
+        target_w = max(290 if is_nvidia else 320, win.winfo_reqwidth())
         target_h = max(44, win.winfo_reqheight())
         sw = win.winfo_screenwidth()
         self._target_w = target_w
         self._target_h = target_h
 
-        start_w, start_h = 156, 30
-        win.geometry(f"{start_w}x{start_h}+{(sw - start_w) // 2}+16")
+        if is_nvidia:
+            target_x = sw - target_w - 24
+            start_x = sw + 12
+            win.geometry(f"{target_w}x{target_h}+{start_x}+24")
+        else:
+            start_w, start_h = 156, 30
+            win.geometry(f"{start_w}x{start_h}+{(sw - start_w) // 2}+16")
         try:
             win.attributes("-alpha", 0.0)
             apply_win11_glass(win.winfo_id(), rounded=True, backdrop="acrylic")
@@ -153,10 +189,15 @@ class ToastNotification:
         def morph_step(p: float) -> None:
             if not win.winfo_exists():
                 return
-            t = max(0.0, min(1.08, p))
-            cw = max(140, int(round(start_w + (target_w - start_w) * t)))
-            ch = max(28, int(round(start_h + (target_h - start_h) * min(1.04, t))))
-            win.geometry(f"{cw}x{ch}+{(sw - cw) // 2}+16")
+            if is_nvidia:
+                t = max(0.0, min(1.0, p))
+                cx = int(round(start_x + (target_x - start_x) * t))
+                win.geometry(f"{target_w}x{target_h}+{cx}+24")
+            else:
+                t = max(0.0, min(1.08, p))
+                cw = max(140, int(round(start_w + (target_w - start_w) * t)))
+                ch = max(28, int(round(start_h + (target_h - start_h) * min(1.04, t))))
+                win.geometry(f"{cw}x{ch}+{(sw - cw) // 2}+16")
             try:
                 win.attributes("-alpha", max(0.0, min(1.0, p * 1.35)))
             except Exception:
@@ -164,7 +205,7 @@ class ToastNotification:
 
         animate_value(win, 0.0, 1.0, duration_ms=175, on_step=morph_step, curve="spring", state_token=self._morph_token)
 
-        if duration_ms > 0:
+        if duration_ms > 0 and progress is None:
             self._after_id = self.root.after(duration_ms, self.hide)
 
     def _destroy_now(self) -> None:

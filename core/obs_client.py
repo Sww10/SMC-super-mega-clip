@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +123,10 @@ class OBSWebSocketClient:
         self._last_follow_monitor_id = ""
         self._display_input_name = ""
         self._last_mon_refresh = 0.0
+        self._rec_mono_start: float | None = None
+        self._last_game_audio_spec = ""
+        self._last_discord_audio_spec = ""
+        self._last_other_audio_spec = ""
         self.status = OBSStatus()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -513,25 +518,180 @@ class OBSWebSocketClient:
         except Exception:
             pass
 
+    @staticmethod
+    def _format_record_timecode(rec: dict, mono_start: float | None) -> tuple[str, float | None]:
+        """Compute accurate HH:MM:SS recording timecode (includes the 1st second without -1s lag)."""
+        active = bool(rec.get("outputActive", False))
+        if not active:
+            return "00:00:00", None
+        now = time.monotonic()
+        if mono_start is None:
+            mono_start = now
+        dur_ms = int(rec.get("outputDuration") or 0)
+        if dur_ms > 0:
+            sec = max(1, (dur_ms + 999) // 1000)
+            return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}", min(
+                mono_start, now - (dur_ms / 1000.0)
+            )
+        tc = str(rec.get("outputTimecode") or "")[:8]
+        if tc and tc != "00:00:00":
+            return tc, mono_start
+        sec = max(1, int(now - mono_start) + 1)
+        return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}", mono_start
+
+    @staticmethod
+    def _scan_audio_session_specs(game_exe: str = "") -> tuple[str, str]:
+        """Detect active Discord/Voice and Other-App (browser/media) OBS window specs via Windows Audio Sessions."""
+        VOICE_EXES = {
+            "discord.exe",
+            "discordptb.exe",
+            "discordcanary.exe",
+            "vesktop.exe",
+            "teamspeak.exe",
+            "ts3client_win64.exe",
+            "mumble.exe",
+        }
+        IGNORE_EXES = {
+            "svchost.exe",
+            "audiodg.exe",
+            "system",
+            "idle",
+            "obs64.exe",
+            "obs32.exe",
+            "smc.exe",
+            "python.exe",
+            "pythonw.exe",
+        }
+        MEDIA_HINT_EXES = {
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "brave.exe",
+            "opera.exe",
+            "opera_gx.exe",
+            "spotify.exe",
+            "vlc.exe",
+            "musicbee.exe",
+        }
+
+        def _spec_for_pid(pid: int, exe_name: str) -> str:
+            u32 = ctypes.windll.user32
+            found: list[str] = []
+
+            @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            def _enum_cb(hwnd: wt.HWND, _lp: wt.LPARAM) -> bool:
+                wpid = wt.DWORD()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value != pid:
+                    return True
+                tlen = u32.GetWindowTextLengthW(hwnd)
+                title_buf = ctypes.create_unicode_buffer(max(1, tlen + 1))
+                if tlen > 0:
+                    u32.GetWindowTextW(hwnd, title_buf, tlen + 1)
+                cls_buf = ctypes.create_unicode_buffer(256)
+                u32.GetClassNameW(hwnd, cls_buf, 256)
+                title = title_buf.value.replace(":", "#3A")
+                cls = cls_buf.value.replace(":", "#3A")
+                if title or cls:
+                    found.append(f"{title}:{cls}:{exe_name}")
+                    if u32.IsWindowVisible(hwnd) and title:
+                        return False
+                return True
+
+            try:
+                u32.EnumWindows(_enum_cb, 0)
+            except Exception:
+                pass
+            return found[0] if found else f"::{exe_name}"
+
+        discord_best: tuple[float, int, str] | None = None
+        other_best: tuple[float, int, str] | None = None
+        com_inited = False
+        try:
+            import comtypes
+            from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+            comtypes.CoInitialize()
+            com_inited = True
+            for sess in AudioUtilities.GetAllSessions():
+                proc = getattr(sess, "Process", None)
+                if proc is None:
+                    continue
+                try:
+                    exe = (proc.name() or "").strip()
+                    exe_low = exe.lower()
+                    pid = int(proc.pid)
+                except Exception:
+                    continue
+                if not exe_low or exe_low in IGNORE_EXES or (game_exe and exe_low == game_exe.lower()):
+                    continue
+                peak = 0.0
+                try:
+                    meter = sess._ctl.QueryInterface(IAudioMeterInformation)
+                    peak = float(meter.GetPeakValue() or 0.0)
+                except Exception:
+                    pass
+                if exe_low in VOICE_EXES:
+                    cand = (peak + 1.0, pid, exe)
+                    if discord_best is None or cand[0] > discord_best[0]:
+                        discord_best = cand
+                else:
+                    score = peak + (0.0005 if exe_low in MEDIA_HINT_EXES else 0.0)
+                    if peak > 0.002 or exe_low in MEDIA_HINT_EXES:
+                        cand = (score, pid, exe)
+                        if other_best is None or cand[0] > other_best[0]:
+                            other_best = cand
+            d_spec = _spec_for_pid(discord_best[1], discord_best[2]) if discord_best else ""
+            o_spec = _spec_for_pid(other_best[1], other_best[2]) if other_best else ""
+            return d_spec, o_spec
+        except Exception:
+            return "", ""
+        finally:
+            if com_inited:
+                try:
+                    import comtypes
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
     async def _sync_game_audio_target_tick(self) -> None:
-        """On PCs using Process Audio Capture for Track 1 (Game Audio), point it to the active game."""
+        """Keep isolated per-app WASAPI Process Audio targets synced (Game, Discord, Other Apps) without Sonar."""
         try:
             from core.game_detector import detect_active_game
 
             _gname, win_spec = detect_active_game()
-            if not win_spec or win_spec == getattr(self, "_last_game_audio_spec", ""):
-                return
-            inp_res = await self._request("GetInputSettings", {"inputName": "Game Audio"})
-            if inp_res and inp_res.get("inputKind") == "wasapi_process_output_capture":
-                self._last_game_audio_spec = win_spec
-                await self._request(
-                    "SetInputSettings",
-                    {
-                        "inputName": "Game Audio",
-                        "inputSettings": {"window": win_spec, "priority": 2},
-                        "overlay": True,
-                    },
-                )
+            game_exe = win_spec.rsplit(":", 1)[-1] if win_spec else ""
+            if win_spec and win_spec != self._last_game_audio_spec:
+                inp_res = await self._request("GetInputSettings", {"inputName": "Game Audio"})
+                if inp_res and inp_res.get("inputKind") == "wasapi_process_output_capture":
+                    self._last_game_audio_spec = win_spec
+                    await self._request(
+                        "SetInputSettings",
+                        {
+                            "inputName": "Game Audio",
+                            "inputSettings": {"window": win_spec, "priority": 2},
+                            "overlay": True,
+                        },
+                    )
+
+            d_spec, o_spec = await asyncio.to_thread(self._scan_audio_session_specs, game_exe)
+            for input_name, spec, attr in (
+                ("Discord Audio", d_spec, "_last_discord_audio_spec"),
+                ("Other Apps Audio", o_spec, "_last_other_audio_spec"),
+            ):
+                if not spec or spec == getattr(self, attr, ""):
+                    continue
+                inp_res = await self._request("GetInputSettings", {"inputName": input_name})
+                if inp_res and inp_res.get("inputKind") == "wasapi_process_output_capture":
+                    setattr(self, attr, spec)
+                    await self._request(
+                        "SetInputSettings",
+                        {
+                            "inputName": input_name,
+                            "inputSettings": {"window": spec, "priority": 2},
+                            "overlay": True,
+                        },
+                    )
         except Exception:
             pass
 
@@ -543,12 +703,13 @@ class OBSWebSocketClient:
                     await self._sync_mouse_monitor_tick()
                 if tick_i % 5 == 0:
                     await self._sync_game_audio_target_tick()
-                if not self.follow_mouse_monitor or tick_i % 4 == 0:
+                if not self.follow_mouse_monitor or self.status.is_recording or tick_i % 3 == 0:
                     rec = await self._request("GetRecordStatus")
                     if rec:
                         self.status.is_recording = bool(rec.get("outputActive", False))
                         self.status.is_recording_paused = bool(rec.get("outputPaused", False))
-                        self.status.record_timecode = str(rec.get("outputTimecode", "00:00:00"))[:8]
+                        tc, self._rec_mono_start = self._format_record_timecode(rec, self._rec_mono_start)
+                        self.status.record_timecode = tc
                     rep = await self._request("GetReplayBufferStatus")
                     if rep is not None:
                         self.status.is_replay_active = bool(rep.get("outputActive", False))
@@ -556,7 +717,10 @@ class OBSWebSocketClient:
             except Exception:
                 pass
             tick_i += 1
-            await asyncio.sleep(0.35 if self.follow_mouse_monitor else 1.5)
+            if self.follow_mouse_monitor or self.status.is_recording:
+                await asyncio.sleep(0.3)
+            else:
+                await asyncio.sleep(1.0)
 
     async def _refresh_initial_state(self) -> None:
         await self._ensure_valid_display_monitor()
@@ -564,7 +728,8 @@ class OBSWebSocketClient:
         if rec:
             self.status.is_recording = bool(rec.get("outputActive", False))
             self.status.is_recording_paused = bool(rec.get("outputPaused", False))
-            self.status.record_timecode = str(rec.get("outputTimecode", "00:00:00"))[:8]
+            tc, self._rec_mono_start = self._format_record_timecode(rec, self._rec_mono_start)
+            self.status.record_timecode = tc
         rep = await self._request("GetReplayBufferStatus")
         if self.mode == "embedded" and (not rep or not rep.get("outputActive")) and not self._auto_rb_started:
             self._auto_rb_started = True
@@ -695,6 +860,45 @@ class OBSWebSocketClient:
                 self._request("SetInputMute", {"inputName": input_name, "inputMuted": bool(muted)}),
                 self._loop,
             )
+
+    def set_mic_noise_suppression(self, enabled: bool) -> None:
+        """Create/toggle OBS built-in RNNoise AI noise suppression filter on Mic/Aux."""
+        if not self._loop or not self.status.connected:
+            return
+
+        async def _task() -> None:
+            lst = await self._request("GetSourceFilterList", {"sourceName": "Mic/Aux"})
+            filters = (lst or {}).get("filters", []) if lst else []
+            target = next(
+                (
+                    f
+                    for f in filters
+                    if f.get("filterKind") == "noise_suppress_filter_v2" or f.get("filterName") == "SMC RNNoise"
+                ),
+                None,
+            )
+            if target is None:
+                if enabled:
+                    await self._request(
+                        "CreateSourceFilter",
+                        {
+                            "sourceName": "Mic/Aux",
+                            "filterName": "SMC RNNoise",
+                            "filterKind": "noise_suppress_filter_v2",
+                            "filterSettings": {"method": "rnnoise"},
+                        },
+                    )
+            else:
+                await self._request(
+                    "SetSourceFilterEnabled",
+                    {
+                        "sourceName": "Mic/Aux",
+                        "filterName": target.get("filterName", "SMC RNNoise"),
+                        "filterEnabled": bool(enabled),
+                    },
+                )
+
+        asyncio.run_coroutine_threadsafe(_task(), self._loop)
 
     def fetch_scene_sources(self, callback: Callable[[str, list[dict]], None]) -> None:
         """Fetch current scene name and its sources (Game Capture, Display Capture, etc.)."""

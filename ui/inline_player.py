@@ -41,8 +41,9 @@ from core.media_engine import (
     trim_and_merge_segments,
     trim_clip,
 )
-from ui.apple_theme import iOSSwitch
+from ui.apple_theme import apply_win11_glass, iOSSwitch
 from ui.audio_studio import AudioStudioWindow
+from ui.themes import get_theme
 from ui.timeline_bar import TimelineBar
 
 WM_COPYDATA = 0x004A
@@ -181,7 +182,9 @@ class InlinePlayerPanel(ctk.CTkFrame):
         on_navigate_clip: Callable[[int], None] | None = None,
         on_pip_change: Callable[[bool], None] | None = None,
     ) -> None:
-        super().__init__(master, fg_color="#181818", corner_radius=0)
+        pal = get_theme(getattr(cfg, "theme_id", "nvidia_night"))
+        super().__init__(master, fg_color=pal["bg_base"], corner_radius=0)
+        self._pal = pal
         self.cfg = cfg
         self.gdrive = gdrive
         self.on_back = on_back
@@ -216,6 +219,9 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._is_fullscreen = False
         self._is_pip = False
         self._tracks_visible = False
+        self._tracks_pinned = False
+        self._tracks_popover: tk.Toplevel | None = None
+        self._trim_expanded = False
         self._live_mix_mode = False
         self._tracks: list[dict] = []
         self._track_controls: list[dict] = []
@@ -262,151 +268,114 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self.after(25, self._drain_ui_queue)
 
     def _build_ui(self) -> None:
-        self._top_bar = ctk.CTkFrame(self, fg_color="#242424", height=52, corner_radius=0)
+        pal = self._pal
+        self._top_bar = ctk.CTkFrame(self, fg_color=pal["bg_surface"], height=48, corner_radius=0)
         self._top_bar.pack(fill="x")
         self._top_bar.pack_propagate(False)
 
         self._back_btn = ctk.CTkButton(
             self._top_bar,
             text="‹ Back",
-            width=74,
+            width=72,
             height=30,
-            fg_color="#323232",
-            hover_color="#404040",
-            font=("Segoe UI", 12),
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 12, "bold"),
             command=self._handle_back,
         )
-        self._back_btn.pack(side="left", padx=(10, 4), pady=11)
+        self._back_btn.pack(side="left", padx=(10, 4), pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="‹",
             width=28,
             height=30,
-            fg_color="#2A2A2E",
-            hover_color="#3A3A40",
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
             font=("Segoe UI", 15, "bold"),
             command=lambda: self._navigate_adjacent(-1),
-        ).pack(side="left", padx=2, pady=11)
+        ).pack(side="left", padx=2, pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="›",
             width=28,
             height=30,
-            fg_color="#2A2A2E",
-            hover_color="#3A3A40",
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
             font=("Segoe UI", 15, "bold"),
             command=lambda: self._navigate_adjacent(1),
-        ).pack(side="left", padx=(2, 6), pady=11)
-
-        # Pack right-side action buttons FIRST so long clip titles NEVER squeeze or clip them
-        self._fs_btn = ctk.CTkButton(
-            self._top_bar,
-            text="⛶ Full",
-            width=66,
-            height=30,
-            fg_color="#323232",
-            hover_color="#404040",
-            font=("Segoe UI", 11, "bold"),
-            command=self.toggle_fullscreen,
-        )
-        self._fs_btn.pack(side="right", padx=(2, 10), pady=11)
-
-        self._pip_btn = ctk.CTkButton(
-            self._top_bar,
-            text="🗗 PiP",
-            width=58,
-            height=30,
-            fg_color="#2A2A2E",
-            hover_color="#3A3A40",
-            font=("Segoe UI", 11, "bold"),
-            command=self.toggle_pip,
-        )
-        self._pip_btn.pack(side="right", padx=2, pady=11)
-
-        self._zoom_btn = ctk.CTkButton(
-            self._top_bar,
-            text="🔍 100%",
-            width=68,
-            height=30,
-            fg_color="#2A2A2A",
-            hover_color="#3A3A3A",
-            text_color="#B8B8B8",
-            font=("Segoe UI", 11, "bold"),
-            command=self.reset_zoom,
-        )
-        self._zoom_btn.pack(side="right", padx=2, pady=11)
+        ).pack(side="left", padx=(2, 6), pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="📸 Snap",
             width=64,
             height=30,
-            fg_color="#2E2E32",
-            hover_color="#3C3C42",
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._snap_current_frame,
-        ).pack(side="right", padx=2, pady=11)
+        ).pack(side="right", padx=(2, 10), pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="☁ Drive",
-            width=64,
+            width=66,
             height=30,
-            fg_color="#2E2E2E",
-            hover_color="#3B3B3B",
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._upload_to_drive,
-        ).pack(side="right", padx=2, pady=11)
+        ).pack(side="right", padx=2, pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="💬 Discord",
-            width=76,
+            width=78,
             height=30,
             fg_color="#313358",
             hover_color="#4752C4",
             text_color="#E0E4FF",
             font=("Segoe UI", 11, "bold"),
             command=self._export_discord_menu,
-        ).pack(side="right", padx=2, pady=11)
+        ).pack(side="right", padx=2, pady=9)
 
         ctk.CTkButton(
             self._top_bar,
             text="📋 MP4",
             width=64,
             height=30,
-            fg_color="#2E2E2E",
-            hover_color="#3B3B3B",
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._copy_clip_as_mp4,
-        ).pack(side="right", padx=2, pady=11)
+        ).pack(side="right", padx=2, pady=9)
 
         self._title_lbl = ctk.CTkLabel(
             self._top_bar,
             text="",
             font=("Segoe UI", 12, "bold"),
-            text_color="#F0F0F0",
+            text_color=pal["text_primary"],
             anchor="w",
         )
         self._title_lbl.pack(side="left", fill="x", expand=True, padx=4)
 
-        self._video_box = ctk.CTkFrame(self, fg_color="#050505", corner_radius=6)
+        self._video_box = ctk.CTkFrame(self, fg_color="#050505", corner_radius=8)
 
-        # Collapsible Multi-Track Audio Mixer Panel
-        self._tracks_drawer = ctk.CTkFrame(self, fg_color="#202020", corner_radius=6, height=40)
-        self._tracks_inner = ctk.CTkFrame(self._tracks_drawer, fg_color="transparent", height=32)
-        self._tracks_inner.pack(fill="x", padx=10, pady=8)
+        # Hidden dummy containers kept for backwards internal cleanup refs; real Audio UI uses floating Medal popover
+        self._tracks_drawer = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8, height=1)
+        self._tracks_inner = ctk.CTkFrame(self._tracks_drawer, fg_color="transparent")
 
-        # Bottom Controls Bar (packed with side="bottom" first so it is NEVER pushed off-screen)
-        self._ctrl_bar = ctk.CTkFrame(self, fg_color="#212124", corner_radius=8)
-        self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-        ctrl = self._ctrl_bar
-
-        # Visual Timeline Bar (directly above Controls Bar)
-        self._tl_box = ctk.CTkFrame(self, fg_color="#1F1F23", corner_radius=8)
-        self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+        # 1) Visual Filmstrip + Ruler + Multi-Track Waveform Timeline Bar (bottom-most dock)
+        self._tl_box = ctk.CTkFrame(self, fg_color=pal["timeline_bg"], corner_radius=8)
+        self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
 
         self._timeline = TimelineBar(
             self._tl_box,
@@ -414,35 +383,311 @@ class InlinePlayerPanel(ctk.CTkFrame):
             on_range_change=self._on_range_changed,
             on_hover_time=self._on_timeline_hover,
             on_hover_leave=self._hide_scrub_preview,
-            height=68,
-            bg="#1F1F23",
+            height=78,
+            bg=pal["timeline_bg"],
         )
-        self._timeline.pack(fill="x", padx=8, pady=(6, 2))
+        self._timeline.set_palette(pal)
+        self._timeline.pack(fill="x", padx=6, pady=(6, 2))
 
-        time_row = ctk.CTkFrame(self._tl_box, fg_color="transparent", height=24)
-        time_row.pack(fill="x", padx=12, pady=(0, 6))
-
-        self._time_lbl = ctk.CTkLabel(
-            time_row, text="00:00 / 00:00", font=("Segoe UI", 11, "bold"), text_color="#E0E0E0"
-        )
-        self._time_lbl.pack(side="left")
-
-        self._status_lbl = ctk.CTkLabel(time_row, text="", font=("Segoe UI", 11, "bold"), text_color="#76B900")
-        self._status_lbl.pack(side="left", padx=14)
-
-        self._range_lbl = ctk.CTkLabel(
-            time_row,
-            text="Trim: 00:00 → 00:00",
-            font=("Segoe UI", 11, "bold"),
-            text_color="#76B900",
-        )
-        self._range_lbl.pack(side="right")
-
-        # LosslessCut-style Clickable Cut Pills Row (hidden unless cuts exist so height stays compact!)
         self._cuts_bar = ctk.CTkFrame(self._tl_box, fg_color="transparent", height=28)
 
-        # Video host fills remaining space between top_bar and timeline/controls
-        self._video_box.pack(fill="both", expand=True, padx=12, pady=(8, 6))
+        # 2) Collapsible Trim Controls Drawer (toggled via '✂ Trim' button — clean by default like Medal)
+        self._trim_drawer = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8)
+        trim_inner = ctk.CTkFrame(self._trim_drawer, fg_color="transparent")
+        trim_inner.pack(fill="x", padx=10, pady=6)
+
+        ctk.CTkButton(
+            trim_inner,
+            text="I • Start",
+            width=66,
+            height=28,
+            fg_color=pal["accent_soft"],
+            hover_color=pal["accent"],
+            text_color=pal["accent"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._mark_start,
+        ).pack(side="left", padx=(0, 4))
+
+        ctk.CTkButton(
+            trim_inner,
+            text="O • End",
+            width=66,
+            height=28,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["accent_secondary"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._mark_end,
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            trim_inner,
+            text="+ Cut (N)",
+            width=76,
+            height=28,
+            fg_color="#5A4212",
+            hover_color="#785818",
+            text_color="#FDE68A",
+            font=("Segoe UI", 11, "bold"),
+            command=self._add_cut_segment,
+        ).pack(side="left", padx=4)
+
+        self._clear_cuts_btn = ctk.CTkButton(
+            trim_inner,
+            text="✕ Clear",
+            width=64,
+            height=28,
+            fg_color=pal["bg_elevated"],
+            hover_color="#7F1D1D",
+            text_color=pal["text_secondary"],
+            font=("Segoe UI", 10, "bold"),
+            command=self._clear_cut_segments,
+        )
+        self._clear_cuts_btn.pack(side="left", padx=4)
+
+        self._range_lbl = ctk.CTkLabel(
+            trim_inner,
+            text="Active: 00:00 → 00:00",
+            font=("Segoe UI", 11, "bold"),
+            text_color=pal["accent"],
+        )
+        self._range_lbl.pack(side="left", padx=12)
+
+        self._trim_btn = ctk.CTkButton(
+            trim_inner,
+            text="✂ Save MP4",
+            width=102,
+            height=28,
+            fg_color=pal["accent"],
+            hover_color=pal["accent_hover"],
+            text_color=pal["accent_text"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._do_trim,
+        )
+        self._trim_btn.pack(side="right", padx=(6, 0))
+
+        self._replace_var = ctk.BooleanVar(value=False)
+        iOSSwitch(
+            trim_inner,
+            text="Overwrite",
+            variable=self._replace_var,
+            width=36,
+            height=20,
+            active_color="#EF4444",
+        ).pack(side="right", padx=8)
+
+        # 3) Medal-Style Center Transport Bar (Trim Toggle + Bookmark | -5s Play +5s | Audio Popover)
+        self._ctrl_bar = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8, height=42)
+        self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+        self._ctrl_bar.pack_propagate(False)
+        ctrl = self._ctrl_bar
+
+        left_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
+        left_ctrl.pack(side="left", padx=8, pady=5)
+
+        self._trim_toggle_btn = ctk.CTkButton(
+            left_ctrl,
+            text="✂ Trim",
+            width=74,
+            height=30,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._toggle_trim_drawer,
+        )
+        self._trim_toggle_btn.pack(side="left", padx=(0, 5))
+
+        ctk.CTkButton(
+            left_ctrl,
+            text="★ Mark (M)",
+            width=84,
+            height=30,
+            fg_color="#3A2F0D",
+            hover_color="#5A4712",
+            text_color="#FBBF24",
+            font=("Segoe UI", 11, "bold"),
+            command=self._add_current_marker,
+        ).pack(side="left", padx=(0, 8))
+
+        self._status_lbl = ctk.CTkLabel(
+            left_ctrl, text="", font=("Segoe UI", 11, "bold"), text_color=pal["accent"]
+        )
+        self._status_lbl.pack(side="left", padx=4)
+
+        right_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
+        right_ctrl.pack(side="right", padx=8, pady=5)
+
+        self._tracks_btn = ctk.CTkButton(
+            right_ctrl,
+            text="🔊 Audio",
+            width=92,
+            height=30,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._toggle_tracks_drawer,
+        )
+        self._tracks_btn.pack(side="right", padx=(4, 0))
+
+        center_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
+        center_ctrl.place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkButton(
+            center_ctrl,
+            text="↺ 5s",
+            width=46,
+            height=30,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 11, "bold"),
+            command=lambda: self.seek_relative(-5.0),
+        ).pack(side="left", padx=3)
+
+        self._play_btn = ctk.CTkButton(
+            center_ctrl,
+            text="▶",
+            width=44,
+            height=30,
+            fg_color=pal["accent"],
+            hover_color=pal["accent_hover"],
+            text_color=pal["accent_text"],
+            font=("Segoe UI", 13, "bold"),
+            command=self._toggle_play,
+        )
+        self._play_btn.pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            center_ctrl,
+            text="5s ↻",
+            width=46,
+            height=30,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 11, "bold"),
+            command=lambda: self.seek_relative(5.0),
+        ).pack(side="left", padx=3)
+
+        # 4) Sleek Video Transport Bar directly under Video Viewport (like Medal Screenshot #1)
+        self._vid_bar = ctk.CTkFrame(self, fg_color=pal["bg_sidebar"], corner_radius=6, height=44)
+        self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+        self._vid_bar.pack_propagate(False)
+
+        self._vid_prog_cv = tk.Canvas(
+            self._vid_bar, height=6, bg=pal["bg_base"], highlightthickness=0, bd=0, cursor="hand2"
+        )
+        self._vid_prog_cv.pack(fill="x", padx=8, pady=(4, 2))
+        self._vid_prog_cv.bind("<Button-1>", self._on_vid_prog_click)
+        self._vid_prog_cv.bind("<B1-Motion>", self._on_vid_prog_click)
+
+        vid_row = ctk.CTkFrame(self._vid_bar, fg_color="transparent")
+        vid_row.pack(fill="both", expand=True, padx=8, pady=(0, 3))
+
+        self._vid_play_btn = ctk.CTkButton(
+            vid_row,
+            text="▶",
+            width=30,
+            height=24,
+            fg_color="transparent",
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 12, "bold"),
+            command=self._toggle_play,
+        )
+        self._vid_play_btn.pack(side="left", padx=(0, 4))
+
+        self._time_lbl = ctk.CTkLabel(
+            vid_row, text="00:00 / 00:00", font=("Segoe UI", 11, "bold"), text_color=pal["text_primary"]
+        )
+        self._time_lbl.pack(side="left", padx=(0, 8))
+
+        self._audio_btn = ctk.CTkButton(
+            vid_row,
+            text="🔊",
+            width=28,
+            height=24,
+            fg_color="transparent",
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 12),
+            command=self._toggle_audio,
+        )
+        self._audio_btn.pack(side="left", padx=2)
+
+        self._vol_slider = ctk.CTkSlider(
+            vid_row,
+            from_=0,
+            to=100,
+            width=78,
+            progress_color=pal["accent"],
+            button_color=pal["accent"],
+            command=self._on_volume_change,
+        )
+        self._vol_slider.set(self._volume_pct)
+        self._vol_slider.pack(side="left", padx=(2, 4))
+
+        self._vol_lbl = ctk.CTkLabel(
+            vid_row, text="85%", width=34, font=("Segoe UI", 10), text_color=pal["text_secondary"]
+        )
+        self._vol_lbl.pack(side="left", padx=(0, 4))
+
+        self._fs_btn = ctk.CTkButton(
+            vid_row,
+            text="⛶ Full",
+            width=62,
+            height=24,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 10, "bold"),
+            command=self.toggle_fullscreen,
+        )
+        self._fs_btn.pack(side="right", padx=(4, 0))
+
+        self._pip_btn = ctk.CTkButton(
+            vid_row,
+            text="🗗 PiP",
+            width=54,
+            height=24,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_primary"],
+            font=("Segoe UI", 10, "bold"),
+            command=self.toggle_pip,
+        )
+        self._pip_btn.pack(side="right", padx=3)
+
+        self._speed_btn = ctk.CTkButton(
+            vid_row,
+            text="⚡ 1.0x",
+            width=56,
+            height=24,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["accent"],
+            font=("Segoe UI", 10, "bold"),
+            command=self._cycle_speed,
+        )
+        self._speed_btn.pack(side="right", padx=3)
+
+        self._zoom_btn = ctk.CTkButton(
+            vid_row,
+            text="🔍 100%",
+            width=62,
+            height=24,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_secondary"],
+            font=("Segoe UI", 10, "bold"),
+            command=self.reset_zoom,
+        )
+        self._zoom_btn.pack(side="right", padx=3)
+
+        # Video host fills remaining space neatly
+        self._video_box.pack(fill="both", expand=True, padx=12, pady=(8, 4))
 
         self._video_host = tk.Frame(self._video_box, bg="#050505", bd=0, highlightthickness=0)
         self._video_host.pack(fill="both", expand=True, padx=2, pady=2)
@@ -465,179 +710,61 @@ class InlinePlayerPanel(ctk.CTkFrame):
         )
         self._missing_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
-        self._play_btn = ctk.CTkButton(
-            ctrl,
-            text="▶ Play",
-            width=76,
-            height=30,
-            fg_color="#76B900",
-            hover_color="#5E9400",
-            text_color="#0E1703",
-            font=("Segoe UI", 11, "bold"),
-            command=self._toggle_play,
-        )
-        self._play_btn.pack(side="left", padx=(8, 3), pady=8)
+    def _on_vid_prog_click(self, event: tk.Event) -> None:
+        w = max(1, int(self._vid_prog_cv.winfo_width() or 1))
+        frac = max(0.0, min(1.0, event.x / float(w)))
+        sec = frac * max(0.1, self._duration)
+        self._timeline.set_current(sec)
+        self._on_timeline_seek(sec)
 
-        ctk.CTkButton(
-            ctrl,
-            text="-5s",
-            width=42,
-            height=28,
-            fg_color="#303030",
-            hover_color="#3E3E3E",
-            font=("Segoe UI", 11, "bold"),
-            command=lambda: self.seek_relative(-5.0),
-        ).pack(side="left", padx=2, pady=8)
+    def _draw_vid_progress(self, sec: float) -> None:
+        try:
+            cv = self._vid_prog_cv
+            w = max(20, int(cv.winfo_width() or 300))
+            h = max(4, int(cv.winfo_height() or 6))
+            frac = max(0.0, min(1.0, sec / max(0.1, self._duration)))
+            px = max(0, min(w, int(round(w * frac))))
+            cv.delete("all")
+            cv.create_rectangle(0, 1, w, h - 1, fill=self._pal["bg_elevated"], outline="")
+            if px > 0:
+                cv.create_rectangle(0, 1, px, h - 1, fill=self._pal["accent"], outline="")
+            cv.create_oval(px - 4, 0, px + 4, h, fill="#FFFFFF", outline="")
+        except Exception:
+            pass
 
-        ctk.CTkButton(
-            ctrl,
-            text="+5s",
-            width=40,
-            height=28,
-            fg_color="#303030",
-            hover_color="#3E3E3E",
-            font=("Segoe UI", 11, "bold"),
-            command=lambda: self.seek_relative(5.0),
-        ).pack(side="left", padx=(2, 4), pady=8)
+    def _toggle_trim_drawer(self) -> None:
+        self._trim_expanded = not self._trim_expanded
+        self._timeline.set_trim_visible(self._trim_expanded)
+        if self._trim_expanded:
+            self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
+            self._trim_toggle_btn.configure(fg_color=self._pal["accent"], text_color=self._pal["accent_text"])
+        else:
+            self._trim_drawer.pack_forget()
+            self._trim_toggle_btn.configure(fg_color=self._pal["bg_elevated"], text_color=self._pal["text_primary"])
+        self.sync_resize_now()
 
-        self._speed_btn = ctk.CTkButton(
-            ctrl,
-            text="⚡ 1.0x",
-            width=60,
-            height=28,
-            fg_color="#28282E",
-            hover_color="#34343D",
-            text_color="#A3E635",
-            font=("Segoe UI", 11, "bold"),
-            command=self._cycle_speed,
-        )
-        self._speed_btn.pack(side="left", padx=(2, 6), pady=8)
-
-        self._audio_btn = ctk.CTkButton(
-            ctrl,
-            text="🔊",
-            width=32,
-            height=28,
-            fg_color="#303030",
-            hover_color="#3E3E3E",
-            font=("Segoe UI", 12),
-            command=self._toggle_audio,
-        )
-        self._audio_btn.pack(side="left", padx=(2, 4), pady=8)
-
-        self._vol_slider = ctk.CTkSlider(
-            ctrl,
-            from_=0,
-            to=100,
-            width=82,
-            progress_color="#76B900",
-            button_color="#76B900",
-            command=self._on_volume_change,
-        )
-        self._vol_slider.set(self._volume_pct)
-        self._vol_slider.pack(side="left", padx=(0, 4), pady=8)
-
-        self._vol_lbl = ctk.CTkLabel(
-            ctrl, text="85%", width=34, font=("Segoe UI", 10), text_color="#A0A0A0"
-        )
-        self._vol_lbl.pack(side="left", padx=(0, 6))
-
-        self._tracks_btn = ctk.CTkButton(
-            ctrl,
-            text="🎚 Tracks",
-            width=78,
-            height=28,
-            fg_color="#2D2D2D",
-            hover_color="#3A3A3A",
-            font=("Segoe UI", 11, "bold"),
-            command=self._toggle_tracks_drawer,
-        )
-        self._tracks_btn.pack(side="left", padx=4, pady=8)
-
-        ctk.CTkButton(
-            ctrl,
-            text="I • Start",
-            width=64,
-            height=28,
-            fg_color="#2C4212",
-            hover_color="#3A5817",
-            text_color="#B4F047",
-            font=("Segoe UI", 11, "bold"),
-            command=self._mark_start,
-        ).pack(side="left", padx=2, pady=8)
-
-        ctk.CTkButton(
-            ctrl,
-            text="O • End",
-            width=64,
-            height=28,
-            fg_color="#16384A",
-            hover_color="#1D4B63",
-            text_color="#38BDF8",
-            font=("Segoe UI", 11, "bold"),
-            command=self._mark_end,
-        ).pack(side="left", padx=2, pady=8)
-
-        ctk.CTkButton(
-            ctrl,
-            text="+ Cut (N)",
-            width=76,
-            height=28,
-            fg_color="#5A4212",
-            hover_color="#785818",
-            text_color="#FDE68A",
-            font=("Segoe UI", 11, "bold"),
-            command=self._add_cut_segment,
-        ).pack(side="left", padx=(4, 2), pady=8)
-
-        ctk.CTkButton(
-            ctrl,
-            text="★ Mark (M)",
-            width=82,
-            height=28,
-            fg_color="#3A2F0D",
-            hover_color="#5A4712",
-            text_color="#FBBF24",
-            font=("Segoe UI", 11, "bold"),
-            command=self._add_current_marker,
-        ).pack(side="left", padx=2, pady=8)
-
-        self._clear_cuts_btn = ctk.CTkButton(
-            ctrl,
-            text="✕ Clear",
-            width=60,
-            height=28,
-            fg_color="#2A2A2A",
-            hover_color="#7F1D1D",
-            text_color="#A0A0A0",
-            font=("Segoe UI", 10),
-            command=self._clear_cut_segments,
-        )
-        self._clear_cuts_btn.pack(side="left", padx=2, pady=8)
-
-        self._trim_btn = ctk.CTkButton(
-            ctrl,
-            text="✂ Save MP4",
-            width=96,
-            height=28,
-            fg_color="#2D2D2D",
-            hover_color="#3B3B3B",
-            border_width=1,
-            border_color="#76B900",
-            font=("Segoe UI", 11, "bold"),
-            command=self._do_trim,
-        )
-        self._trim_btn.pack(side="right", padx=8, pady=8)
-
-        self._replace_var = ctk.BooleanVar(value=False)
-        iOSSwitch(
-            ctrl,
-            text="Overwrite",
-            variable=self._replace_var,
-            width=36,
-            height=20,
-            active_color="#EF4444",
-        ).pack(side="right", padx=6, pady=8)
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        self._pal = pal
+        try:
+            self.configure(fg_color=pal["bg_base"])
+            self._top_bar.configure(fg_color=pal["bg_surface"])
+            self._title_lbl.configure(text_color=pal["text_primary"])
+            self._tl_box.configure(fg_color=pal["timeline_bg"])
+            self._timeline.set_palette(pal)
+            self._ctrl_bar.configure(fg_color=pal["bg_surface"])
+            self._trim_drawer.configure(fg_color=pal["bg_surface"])
+            self._vid_bar.configure(fg_color=pal["bg_sidebar"])
+            self._vid_prog_cv.configure(bg=pal["bg_base"])
+            self._draw_vid_progress(self._current_sec)
+            self._play_btn.configure(fg_color=pal["accent"], hover_color=pal["accent_hover"], text_color=pal["accent_text"])
+            self._trim_btn.configure(fg_color=pal["accent"], hover_color=pal["accent_hover"], text_color=pal["accent_text"])
+            self._vol_slider.configure(progress_color=pal["accent"], button_color=pal["accent"])
+            self._speed_btn.configure(text_color=pal["accent"])
+            self._status_lbl.configure(text_color=pal["accent"])
+            self._range_lbl.configure(text_color=pal["accent"])
+            self._time_lbl.configure(text_color=pal["text_primary"])
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ Non-Blocking Win32 IPC
     def _ensure_wndproc_hook(self) -> None:
@@ -864,6 +991,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
     def _update_pos_ui(self, sec: float) -> None:
         self._timeline.set_current(sec)
+        self._draw_vid_progress(sec)
         txt = f"{format_duration(sec)} / {format_duration(self._duration)}"
         if txt != self._last_time_text:
             self._last_time_text = txt
@@ -871,7 +999,11 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
     # ------------------------------------------------------------------ Load / Playback / Multi-Track
     def _on_mpc_playmode_changed(self, is_play: bool) -> None:
-        self._play_btn.configure(text="⏸ Pause" if is_play else "▶ Play")
+        self._play_btn.configure(text="⏸" if is_play else "▶")
+        try:
+            self._vid_play_btn.configure(text="⏸" if is_play else "▶")
+        except Exception:
+            pass
         if not is_play and self.live_mixer.is_running:
             self.live_mixer.stop()
 
@@ -1002,13 +1134,14 @@ class InlinePlayerPanel(ctk.CTkFrame):
             peaks = extract_audio_waveform(clip.path, bins=420)
             if peaks and self._clip and str(self._clip.path) == str(clip.path):
                 self._post_ui(lambda p=peaks: self._timeline.set_waveform(p))
-            frames = extract_hover_scrub_frames(clip.path, count=10)
+            frames = extract_hover_scrub_frames(clip.path, count=12)
             if frames and self._clip and str(self._clip.path) == str(clip.path):
                 self._post_ui(lambda fl=frames: self._set_scrub_frames(fl))
 
         self._scrub_frames = []
         self._scrub_img_cache.clear()
         self._timeline.set_waveform([])
+        self._timeline.set_filmstrip([])
         self._hide_scrub_preview()
         self._speed_idx = 1
         self._speed_btn.configure(text="⚡ 1.0x")
@@ -1033,7 +1166,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
             if not auto_play:
                 self.after(250, lambda: self._queue_cmd(CMD_PAUSE))
             self._playing = auto_play
-            self._play_btn.configure(text="⏸ Pause" if auto_play else "▶ Play")
+            self._play_btn.configure(text="⏸" if auto_play else "▶")
+            self._vid_play_btn.configure(text="⏸" if auto_play else "▶")
             self.update_idletasks()
             hh = self._video_host.winfo_id()
             self._cmd_queue.put(("refit", hh))
@@ -1047,20 +1181,184 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             self._playing = auto_play
-            self._play_btn.configure(text="⏸ Pause" if auto_play else "▶ Play")
+            self._play_btn.configure(text="⏸" if auto_play else "▶")
+            self._vid_play_btn.configure(text="⏸" if auto_play else "▶")
             if not auto_play:
                 self.after(700, lambda: self._queue_cmd(CMD_PAUSE))
 
+    def _close_tracks_popover(self) -> None:
+        if self._tracks_popover is not None:
+            try:
+                self._tracks_popover.destroy()
+            except Exception:
+                pass
+            self._tracks_popover = None
+        self._tracks_visible = False
+        try:
+            self._tracks_btn.configure(
+                fg_color=self._pal["bg_elevated"], text_color=self._pal["text_primary"]
+            )
+        except Exception:
+            pass
+
     def _toggle_tracks_drawer(self) -> None:
-        self._tracks_visible = not self._tracks_visible
-        if self._tracks_visible:
-            self._tracks_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 6), after=self._tl_box)
-            self._tracks_btn.configure(fg_color="#2C4212", text_color="#B4F047")
-            if self._track_controls and not self._live_mix_mode:
-                self._activate_live_mix_mode()
+        if self._tracks_visible and self._tracks_popover is not None and self._tracks_popover.winfo_exists():
+            self._close_tracks_popover()
+            return
+        self._tracks_visible = True
+        self._tracks_btn.configure(fg_color=self._pal["accent_soft"], text_color=self._pal["accent"])
+        if self._track_controls and not self._live_mix_mode:
+            self._activate_live_mix_mode()
+        self._open_tracks_popover()
+
+    def _open_tracks_popover(self) -> None:
+        if self._tracks_popover is not None and self._tracks_popover.winfo_exists():
+            try:
+                self._tracks_popover.destroy()
+            except Exception:
+                pass
+        pal = self._pal
+        win = tk.Toplevel(self)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=pal["border"], padx=1, pady=1)
+
+        card = ctk.CTkFrame(win, fg_color=pal["bg_sidebar"], corner_radius=10, width=320)
+        card.pack(fill="both", expand=True)
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(
+            hdr, text="Audio", font=("Segoe UI", 13, "bold"), text_color=pal["text_primary"]
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            hdr,
+            text="✕",
+            width=24,
+            height=22,
+            fg_color="transparent",
+            hover_color=pal["bg_hover"],
+            text_color=pal["text_secondary"],
+            font=("Segoe UI", 11, "bold"),
+            command=self._close_tracks_popover,
+        ).pack(side="right")
+
+        ctk.CTkButton(
+            hdr,
+            text="🎛 Studio",
+            width=72,
+            height=22,
+            fg_color=pal["bg_elevated"],
+            hover_color=pal["bg_hover"],
+            text_color=pal["accent_secondary"],
+            font=("Segoe UI", 10, "bold"),
+            command=self._open_audio_studio,
+        ).pack(side="right", padx=(0, 4))
+
+        if not self._tracks:
+            ctk.CTkLabel(
+                card,
+                text="No audio tracks found in this clip.",
+                font=("Segoe UI", 11),
+                text_color=pal["text_secondary"],
+            ).pack(padx=14, pady=12)
         else:
-            self._tracks_drawer.pack_forget()
-            self._tracks_btn.configure(fg_color="#2D2D2D", text_color="#DCE0E5")
+            icons = ["🎮", "💬", "🎙", "🌐"]
+            for idx, (tr, tc) in enumerate(zip(self._tracks, self._track_controls)):
+                row = ctk.CTkFrame(card, fg_color=pal["bg_surface"], corner_radius=8)
+                row.pack(fill="x", padx=10, pady=3)
+                st = tc["state"]
+                default_name = self.cfg.track_labels.get(str(idx), tr["title"])
+                ico = icons[idx] if idx < len(icons) else "🔊"
+
+                top_r = ctk.CTkFrame(row, fg_color="transparent")
+                top_r.pack(fill="x", padx=8, pady=(6, 0))
+                ctk.CTkLabel(
+                    top_r,
+                    text=f"{ico}  {default_name}",
+                    font=("Segoe UI", 11, "bold"),
+                    text_color=pal["text_primary"],
+                    anchor="w",
+                ).pack(side="left")
+
+                pct_lbl = ctk.CTkLabel(
+                    top_r,
+                    text="0%" if st["muted"] else f"{int(round(st['gain'] * 100))}%",
+                    font=("Segoe UI", 11, "bold"),
+                    text_color=pal["text_secondary"],
+                )
+                pct_lbl.pack(side="right")
+
+                bot_r = ctk.CTkFrame(row, fg_color="transparent")
+                bot_r.pack(fill="x", padx=6, pady=(2, 6))
+
+                sl = ctk.CTkSlider(
+                    bot_r,
+                    from_=0,
+                    to=200,
+                    height=14,
+                    progress_color=pal["accent"],
+                    button_color=pal["text_primary"],
+                    button_hover_color=pal["accent"],
+                )
+                sl.set(int(round(st["gain"] * 100)))
+
+                def on_sl(val: float, state_ref=st, lbl=pct_lbl) -> None:
+                    state_ref["gain"] = float(val) / 100.0
+                    lbl.configure(text="0%" if state_ref["muted"] else f"{int(round(val))}%")
+                    self._sync_live_mixer_gains()
+
+                sl.configure(command=on_sl)
+                sl.pack(side="left", fill="x", expand=True, padx=(2, 6))
+
+                m_btn = ctk.CTkButton(
+                    bot_r,
+                    text="🔇" if st["muted"] else "🔊",
+                    width=28,
+                    height=22,
+                    fg_color="#7F1D1D" if st["muted"] else pal["bg_elevated"],
+                    hover_color=pal["bg_hover"],
+                    font=("Segoe UI", 11),
+                )
+
+                def on_mute(state_ref=st, btn=m_btn, lbl=pct_lbl, s_w=sl) -> None:
+                    state_ref["muted"] = not state_ref["muted"]
+                    btn.configure(
+                        text="🔇" if state_ref["muted"] else "🔊",
+                        fg_color="#7F1D1D" if state_ref["muted"] else self._pal["bg_elevated"],
+                    )
+                    lbl.configure(text="0%" if state_ref["muted"] else f"{int(round(s_w.get()))}%")
+                    self._sync_live_mixer_gains()
+
+                m_btn.configure(command=on_mute)
+                m_btn.pack(side="right")
+
+            ctk.CTkButton(
+                card,
+                text="💾 Export Mix MP4",
+                height=28,
+                fg_color=pal["accent"],
+                hover_color=pal["accent_hover"],
+                text_color=pal["accent_text"],
+                font=("Segoe UI", 11, "bold"),
+                command=lambda: (self._close_tracks_popover(), self._save_audio_mix()),
+            ).pack(fill="x", padx=10, pady=(6, 10))
+
+        win.update_idletasks()
+        pw = max(310, win.winfo_reqwidth())
+        ph = max(120, win.winfo_reqheight())
+        bx = self._tracks_btn.winfo_rootx() + self._tracks_btn.winfo_width() - pw
+        by = self._tracks_btn.winfo_rooty() - ph - 8
+        sw = self.winfo_screenwidth()
+        bx = max(8, min(sw - pw - 8, bx))
+        by = max(8, by)
+        win.geometry(f"{pw}x{ph}+{bx}+{by}")
+        try:
+            apply_win11_glass(win.winfo_id(), rounded=True, backdrop="acrylic")
+        except Exception:
+            pass
+        self._tracks_popover = win
 
     def _activate_live_mix_mode(self) -> None:
         self._live_mix_mode = True
@@ -1143,75 +1441,14 @@ class InlinePlayerPanel(ctk.CTkFrame):
             ).pack(side="right", padx=(0, 8))
 
         if not tracks:
-            self._tracks_btn.configure(text="🎚 Tracks (0)")
-            ctk.CTkLabel(
-                self._tracks_inner, text="No audio tracks found in this file.", font=("Segoe UI", 11), text_color="#909090"
-            ).pack(anchor="w")
+            self._tracks_btn.configure(text="🔊 Audio (0)")
             return
 
-        self._tracks_btn.configure(text=f"🎚 Tracks ({len(tracks)})")
-        for idx, tr in enumerate(tracks):
-            row = ctk.CTkFrame(self._tracks_inner, fg_color="#171717", corner_radius=5)
-            row.pack(fill="x", pady=2)
+        self._tracks_btn.configure(text=f"🔊 Audio ({len(tracks)})")
+        for _idx, _tr in enumerate(tracks):
+            self._track_controls.append({"state": {"gain": 1.0, "muted": False}})
 
-            default_name = self.cfg.track_labels.get(str(idx), tr["title"])
-            name_ent = ctk.CTkEntry(
-                row,
-                width=125,
-                height=24,
-                fg_color="#232323",
-                border_color="#353535",
-                font=("Segoe UI", 11, "bold"),
-            )
-            name_ent.insert(0, default_name)
-            name_ent.pack(side="left", padx=(8, 4), pady=4)
-
-            def save_label(_e=None, k=str(idx), ent=name_ent) -> None:
-                val = ent.get().strip() or f"Track {int(k) + 1}"
-                self.cfg.track_labels[k] = val
-                save_config(self.cfg)
-
-            name_ent.bind("<FocusOut>", save_label)
-            name_ent.bind("<Return>", save_label)
-
-            ctk.CTkLabel(
-                row, text=f"({tr['codec']})", width=64, anchor="w", font=("Segoe UI", 10), text_color="#808080"
-            ).pack(side="left", padx=(0, 4))
-
-            pct_lbl = ctk.CTkLabel(row, text="100%", width=42, font=("Segoe UI", 10), text_color="#B0B0B0")
-            state = {"gain": 1.0, "muted": False}
-
-            def on_sl(val: float, st=state, p_lbl=pct_lbl) -> None:
-                st["gain"] = float(val) / 100.0
-                p_lbl.configure(text="0%" if st["muted"] else f"{int(round(val))}%")
-                self._sync_live_mixer_gains()
-
-            sl = ctk.CTkSlider(
-                row, from_=0, to=200, progress_color="#76B900", button_color="#76B900", command=on_sl
-            )
-            sl.set(100)
-            sl.pack(side="left", fill="x", expand=True, padx=6)
-            pct_lbl.pack(side="left", padx=4)
-
-            mute_btn = ctk.CTkButton(
-                row, text="🔊", width=34, height=24, fg_color="#2B2B2B", font=("Segoe UI", 11)
-            )
-
-            def on_mute(st=state, btn=mute_btn, p_lbl=pct_lbl, s=sl) -> None:
-                st["muted"] = not st["muted"]
-                btn.configure(
-                    text="🔇" if st["muted"] else "🔊",
-                    fg_color="#7F1D1D" if st["muted"] else "#2B2B2B",
-                )
-                p_lbl.configure(text="0%" if st["muted"] else f"{int(round(s.get()))}%")
-                self._sync_live_mixer_gains()
-
-            mute_btn.configure(command=on_mute)
-            mute_btn.pack(side="right", padx=8, pady=4)
-
-            self._track_controls.append({"state": state})
-
-        # Automatically enable Live Multi-Track Audio whenever clip has >1 track (or mixer drawer is open)
+        # Automatically enable Live Multi-Track Audio whenever clip has >1 track
         if len(tracks) > 1 or self._tracks_visible:
             self._activate_live_mix_mode()
 
@@ -1336,8 +1573,10 @@ class InlinePlayerPanel(ctk.CTkFrame):
                         self.clipboard_append(res)
                         if self.on_notify:
                             self.on_notify(
-                                "Google Drive",
-                                f"Uploaded {clip.name}" + (" & deleted from PC" if removed else " (link copied)"),
+                                "Google Drive Link Copied ✓",
+                                f"Uploaded {clip.name}" + (" & freed PC" if removed else " • Link ready to paste"),
+                                action_text="Copy Link" if res else "",
+                                on_action=(lambda u=res: (self.clipboard_clear(), self.clipboard_append(u))) if res else None,
                             )
                         if removed:
                             self.on_clip_updated(None)
@@ -1408,7 +1647,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 except Exception:
                     pass
         try:
-            self._play_btn.configure(text="▶ Play")
+            self._play_btn.configure(text="▶")
+            self._vid_play_btn.configure(text="▶")
         except Exception:
             pass
 
@@ -1429,7 +1669,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         ):
             self._clip = None
         try:
-            self._play_btn.configure(text="▶ Play")
+            self._play_btn.configure(text="▶")
+            self._vid_play_btn.configure(text="▶")
         except Exception:
             pass
 
@@ -1458,6 +1699,10 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
     def _set_scrub_frames(self, frames: list[Path]) -> None:
         self._scrub_frames = list(frames)
+        try:
+            self._timeline.set_filmstrip(frames)
+        except Exception:
+            pass
 
     def _on_timeline_hover(self, sec: float, canvas_x: int) -> None:
         if self._duration <= 0.1 or not self._scrub_frames:
@@ -1577,6 +1822,10 @@ class InlinePlayerPanel(ctk.CTkFrame):
             command=lambda: self._run_discord_export(9.2),
         )
         menu.add_command(
+            label="⚡  Compress to < 25 MB (Boosted) + Copy",
+            command=lambda: self._run_discord_export(23.5),
+        )
+        menu.add_command(
             label="🚀  Compress to < 50 MB (Nitro) + Copy",
             command=lambda: self._run_discord_export(46.0),
         )
@@ -1639,25 +1888,30 @@ class InlinePlayerPanel(ctk.CTkFrame):
             text_color="#A3E635" if enabled else "#F5F5F7",
         )
         if enabled:
+            self._close_tracks_popover()
             self._tl_box.pack_forget()
+            self._trim_drawer.pack_forget()
             self._ctrl_bar.pack_forget()
-            self._tracks_drawer.pack_forget()
+            self._vid_bar.pack_forget()
         else:
-            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            if self._tracks_visible:
-                self._tracks_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 6), after=self._tl_box)
+            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+            if self._trim_expanded:
+                self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
+            self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
         if self.on_pip_change:
             self.on_pip_change(enabled)
         self.sync_resize_now()
 
     def shutdown(self) -> None:
+        self._close_tracks_popover()
         self._hide_scrub_preview()
         self._stop_worker.set()
         self.live_mixer.stop()
         self._release_capture_safely(async_kill=True)
 
     def _handle_back(self) -> None:
+        self._close_tracks_popover()
         if self._audio_studio_win is not None and self._audio_studio_win.winfo_exists():
             try:
                 self._audio_studio_win.destroy()
@@ -1688,11 +1942,13 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self._queue_cmd(CMD_PAUSE)
             self.live_mixer.stop()
             self._playing = False
-            self._play_btn.configure(text="▶ Play")
+            self._play_btn.configure(text="▶")
+            self._vid_play_btn.configure(text="▶")
         else:
             self._queue_cmd(CMD_PLAY)
             self._playing = True
-            self._play_btn.configure(text="⏸ Pause")
+            self._play_btn.configure(text="⏸")
+            self._vid_play_btn.configure(text="⏸")
             if self._live_mix_mode and self._track_controls:
                 self._sync_live_mixer_gains()
                 self.live_mixer.start(self._clip.path, len(self._track_controls), start_sec=self._current_sec)
@@ -1828,15 +2084,18 @@ class InlinePlayerPanel(ctk.CTkFrame):
             return
         self._fs_controls_hidden = hidden
         if hidden:
+            self._close_tracks_popover()
             self._top_bar.pack_forget()
             self._tl_box.pack_forget()
+            self._trim_drawer.pack_forget()
             self._ctrl_bar.pack_forget()
-            self._tracks_drawer.pack_forget()
+            self._vid_bar.pack_forget()
         elif not self._is_pip:
-            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            if self._tracks_visible:
-                self._tracks_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 6), after=self._tl_box)
+            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+            if self._trim_expanded:
+                self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
+            self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
             self._top_bar.pack(side="top", fill="x", before=self._video_box)
 
     def set_fullscreen(self, enabled: bool) -> None:

@@ -963,8 +963,8 @@ def wait_and_organize_clip(raw_path: str, clips_dir: str, game_name: str) -> Pat
         return src
 
 
-def extract_audio_waveform(clip_path: Path, bins: int = 120, audio_index: int = 0) -> list[float]:
-    """Extract normalized RMS peaks (0.0..1.0) for a specific audio stream, cached to disk."""
+def extract_audio_waveform(clip_path: Path, bins: int = 120, audio_index: int | None = None) -> list[float]:
+    """Extract normalized RMS peaks (0.0..1.0) for a single track or combined mix of all tracks, cached to disk."""
     if not clip_path.is_file():
         return []
     WAVEFORM_DIR.mkdir(parents=True, exist_ok=True)
@@ -972,7 +972,8 @@ def extract_audio_waveform(clip_path: Path, bins: int = 120, audio_index: int = 
         mtime = int(clip_path.stat().st_mtime)
     except OSError:
         mtime = 0
-    key = hashlib.md5(f"{clip_path}|{mtime}|{bins}|a{audio_index}|v3".encode("utf-8")).hexdigest()
+    tag = "mix" if audio_index is None else str(audio_index)
+    key = hashlib.md5(f"{clip_path}|{mtime}|{bins}|a{tag}|v4".encode("utf-8")).hexdigest()
     cache_file = WAVEFORM_DIR / f"{key}.json"
     if cache_file.is_file():
         try:
@@ -984,6 +985,22 @@ def extract_audio_waveform(clip_path: Path, bins: int = 120, audio_index: int = 
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     try:
+        map_args: list[str]
+        if audio_index is None:
+            tracks = inspect_audio_tracks(clip_path)
+            if len(tracks) > 1:
+                ins = "".join(f"[0:a:{i}]" for i in range(len(tracks)))
+                map_args = [
+                    "-filter_complex",
+                    f"{ins}amix=inputs={len(tracks)}:duration=longest:normalize=0[aout]",
+                    "-map",
+                    "[aout]",
+                ]
+            else:
+                map_args = ["-map", "0:a:0?"]
+        else:
+            map_args = ["-map", f"0:a:{audio_index}?"]
+
         proc = subprocess.run(
             [
                 ffmpeg_exe,
@@ -992,8 +1009,7 @@ def extract_audio_waveform(clip_path: Path, bins: int = 120, audio_index: int = 
                 "error",
                 "-i",
                 str(clip_path),
-                "-map",
-                f"0:a:{audio_index}?",
+                *map_args,
                 "-ac",
                 "1",
                 "-ar",

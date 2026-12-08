@@ -89,7 +89,14 @@ def apply_update_package(
         # Silent EXE Installer update
         if pkg_path.suffix.lower() == ".exe":
             subprocess.Popen(
-                [str(pkg_path), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                [
+                    str(pkg_path),
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                    "/FORCECLOSEAPPLICATIONS",
+                ],
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             return True, "Launching silent update installer..."

@@ -155,6 +155,24 @@ class OBSStudioControlPanel(ctk.CTkFrame):
             font=("Segoe UI", 13, "bold"),
             text_color="#F0F0F0",
         ).pack(anchor="w", padx=14, pady=(12, 6))
+        rn_row = ctk.CTkFrame(aud_card, fg_color="#1A1A1D", corner_radius=6)
+        rn_row.pack(fill="x", padx=14, pady=(0, 6))
+        self._rnnoise_var = ctk.BooleanVar(value=bool(getattr(self.cfg, "mic_noise_suppression", True)))
+
+        def _toggle_rnnoise() -> None:
+            val = bool(self._rnnoise_var.get())
+            self.cfg.mic_noise_suppression = val
+            save_config(self.cfg)
+            self.obs.set_mic_noise_suppression(val)
+            self.on_notify("Mic Noise Filter", "RNNoise AI Noise Suppression ON ✓" if val else "RNNoise Filter OFF")
+
+        iOSSwitch(
+            rn_row,
+            text="🎙 AI Mic Noise Suppression (RNNoise — removes keyboard & fan noise)",
+            variable=self._rnnoise_var,
+            command=_toggle_rnnoise,
+        ).pack(side="left", padx=10, pady=7)
+
         self._audio_list_frame = ctk.CTkFrame(aud_card, fg_color="transparent")
         self._audio_list_frame.pack(fill="x", padx=14, pady=(0, 10))
 
@@ -362,6 +380,7 @@ class OBSStudioControlPanel(ctk.CTkFrame):
                 initial=val or "",
                 width=165,
                 height=28,
+                on_change=lambda _hk: self._save_hotkeys_from_panel(silent=True),
                 on_listen_start=self.on_pause_hotkeys,
                 on_listen_end=self.on_resume_hotkeys,
             )
@@ -584,7 +603,7 @@ class OBSStudioControlPanel(ctk.CTkFrame):
             return
         self._apply_replay_seconds(secs)
 
-    def _save_hotkeys_from_panel(self) -> None:
+    def _save_hotkeys_from_panel(self, silent: bool = False) -> None:
         self.cfg.hotkey_overlay = self._hk_overlay_ent.get().strip().lower() or "alt+z"
         self.cfg.hotkey_replay = self._hk_replay_ent.get().strip().lower()
         self.cfg.hotkey_record = self._hk_record_ent.get().strip().lower()
@@ -594,7 +613,8 @@ class OBSStudioControlPanel(ctk.CTkFrame):
         if self.on_hotkeys_updated:
             self.on_hotkeys_updated()
         self._status_lbl.configure(text="Hotkeys updated & active globally ✓", text_color="#76B900")
-        self.on_notify("Capture Hotkeys", "Global hotkeys updated ✓")
+        if not silent:
+            self.on_notify("Capture Hotkeys", "Global hotkeys updated ✓")
 
     def _select_preset(self, preset) -> None:
         self._res_var.set(f"{preset.width}x{preset.height}")
