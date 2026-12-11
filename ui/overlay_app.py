@@ -2398,6 +2398,68 @@ class ClipVaultApp:
         except Exception:
             return (time.time(),)
 
+    def _compute_gallery_slots(self, filtered, page_items, cols: int) -> list:
+        slots: list[tuple[str, object, int, int]] = []
+        if self._sort_var.get() == "Newest":
+            now_dt = datetime.now()
+            month_counts: dict[str, int] = {}
+            for it in filtered:
+                mk = datetime.fromtimestamp(it.created_at).strftime("%Y-%m")
+                month_counts[mk] = month_counts.get(mk, 0) + 1
+            cur_mk = ""
+            cur_row = -1
+            cur_col = 0
+            for it in page_items:
+                dt = datetime.fromtimestamp(it.created_at)
+                mk = dt.strftime("%Y-%m")
+                if mk != cur_mk:
+                    cur_row += 1
+                    tag = " \u2022 This Month" if (dt.year == now_dt.year and dt.month == now_dt.month) else ""
+                    slots.append(("hdr", f"{dt.strftime('%B %Y')}{tag}  ({month_counts[mk]})", cur_row, 0))
+                    cur_mk = mk
+                    cur_row += 1
+                    cur_col = 0
+                slots.append(("card", it, cur_row, cur_col))
+                cur_col += 1
+                if cur_col >= cols:
+                    cur_col = 0
+                    cur_row += 1
+        else:
+            for idx, it in enumerate(page_items):
+                r, col = divmod(idx, cols)
+                slots.append(("card", it, r, col))
+        return slots
+
+    def _make_gallery_header(self, text: str, r: int, cols: int) -> None:
+        pal = self._theme
+        hdr = ctk.CTkFrame(self._clips_scroll, fg_color="transparent")
+        hdr.grid(row=r, column=0, columnspan=cols, sticky="ew", padx=8, pady=(12 if r > 0 else 4, 4))
+        ctk.CTkFrame(hdr, width=4, height=18, fg_color=pal["accent"], corner_radius=2).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(hdr, text=text, font=("Segoe UI", 13, "bold"), text_color=pal["text_primary"]).pack(side="left")
+        ctk.CTkFrame(hdr, height=1, fg_color=pal["border"]).pack(side="left", fill="x", expand=True, padx=(12, 4))
+
+    def _reflow_gallery_in_place(self, filtered, page_items, cols: int) -> None:
+        """Move existing cards to their new cells (no rebuild, no blank frames); only new ones are built."""
+        keep = {id(it["card"]) for it in self._rendered_cards}
+        for ch in self._clips_scroll.winfo_children():
+            if id(ch) not in keep:
+                ch.destroy()  # month headers (cheap to recreate)
+        by_path = {it["path"]: it for it in self._rendered_cards}
+        slots = self._compute_gallery_slots(filtered, page_items, cols)
+        new_list: list[dict] = []
+        for kind, payload, r, col in slots:
+            if kind == "hdr":
+                self._make_gallery_header(str(payload), r, cols)
+            else:
+                ex = by_path.get(str(payload.path))  # type: ignore[attr-defined]
+                if ex is not None:
+                    ex["card"].grid_configure(row=r, column=col)
+                    new_list.append(ex)
+                else:
+                    new_list.append(self._build_single_card(payload, r, col))  # type: ignore[arg-type]
+        self._rendered_cards = new_list
+        self._last_render_sig = self._gallery_render_sig()
+
     def _render_clips_grid(self) -> None:
         sig_before = self._gallery_render_sig()
         if self._rendered_cards and sig_before == getattr(self, "_last_render_sig", None):
@@ -2472,60 +2534,12 @@ class ClipVaultApp:
             ).grid(row=0, column=0, columnspan=cols, pady=60)
             return
 
-        # Build Date/Month grouped layout slots when sorted by Newest (NVIDIA / Medal style)
-        use_month_groups = self._sort_var.get() == "Newest"
-        slots: list[tuple[str, object, int, int]] = []
-        if use_month_groups:
-            now_dt = datetime.now()
-            month_counts: dict[str, int] = {}
-            for it in filtered:
-                mk = datetime.fromtimestamp(it.created_at).strftime("%Y-%m")
-                month_counts[mk] = month_counts.get(mk, 0) + 1
-            cur_mk = ""
-            cur_row = -1
-            cur_col = 0
-            for it in page_items:
-                dt = datetime.fromtimestamp(it.created_at)
-                mk = dt.strftime("%Y-%m")
-                if mk != cur_mk:
-                    if cur_col > 0:
-                        cur_row += 1
-                    else:
-                        cur_row += 1
-                    tag = " • This Month" if (dt.year == now_dt.year and dt.month == now_dt.month) else ""
-                    hdr_txt = f"{dt.strftime('%B %Y')}{tag}  ({month_counts[mk]})"
-                    slots.append(("hdr", hdr_txt, cur_row, 0))
-                    cur_mk = mk
-                    cur_row += 1
-                    cur_col = 0
-                slots.append(("card", it, cur_row, cur_col))
-                cur_col += 1
-                if cur_col >= cols:
-                    cur_col = 0
-                    cur_row += 1
-        else:
-            for idx, it in enumerate(page_items):
-                r, col = divmod(idx, cols)
-                slots.append(("card", it, r, col))
+        slots = self._compute_gallery_slots(filtered, page_items, cols)
 
         def _render_slot(slot: tuple[str, object, int, int]) -> None:
             kind, payload, r, col = slot
             if kind == "hdr":
-                pal = self._theme
-                hdr = ctk.CTkFrame(self._clips_scroll, fg_color="transparent")
-                hdr.grid(row=r, column=0, columnspan=cols, sticky="ew", padx=8, pady=(12 if r > 0 else 4, 4))
-                ctk.CTkFrame(hdr, width=4, height=18, fg_color=pal["accent"], corner_radius=2).pack(
-                    side="left", padx=(0, 8)
-                )
-                ctk.CTkLabel(
-                    hdr,
-                    text=str(payload),
-                    font=("Segoe UI", 13, "bold"),
-                    text_color=pal["text_primary"],
-                ).pack(side="left")
-                ctk.CTkFrame(hdr, height=1, fg_color=pal["border"]).pack(
-                    side="left", fill="x", expand=True, padx=(12, 4)
-                )
+                self._make_gallery_header(str(payload), r, cols)
             else:
                 self._rendered_cards.append(self._build_single_card(payload, r, col))  # type: ignore[arg-type]
 
@@ -2624,24 +2638,12 @@ class ClipVaultApp:
             state="normal" if self._current_page < total_pages - 1 else "disabled"
         )
 
-        # Re-render cleanly when grouped by month/date so section headers update immediately
-        if self._sort_var.get() == "Newest":
-            self._render_clips_grid()
-            return
-
-        # Reflow existing card positions without destroying them
-        cols = max(3, self._gallery_cols)
-        for idx, item in enumerate(self._rendered_cards):
-            r, col = divmod(idx, cols)
-            item["card"].grid_configure(row=r, column=col)
-
-        # Append the next clip from the slice if one exists
         start_i = self._current_page * pg_size
         page_items = filtered[start_i : start_i + pg_size]
-        if len(self._rendered_cards) < len(page_items):
-            next_idx = len(self._rendered_cards)
-            r, col = divmod(next_idx, cols)
-            self._rendered_cards.append(self._build_single_card(page_items[next_idx], r, col))
+        if not page_items:
+            self._render_clips_grid()
+            return
+        self._reflow_gallery_in_place(filtered, page_items, max(3, self._gallery_cols))
 
     def _quick_copy_mp4(self, clip: ClipInfo) -> None:
         self.toast.show("Preparing MP4", f"Converting {clip.name} to MP4...")

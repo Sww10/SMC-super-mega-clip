@@ -87,7 +87,17 @@ def ask_confirm(
         y = root.winfo_rooty() + (root.winfo_height() - h) // 3
     except Exception:
         x, y = 200, 200
-    win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+    geo = f"{w}x{h}+{max(0, x)}+{max(0, y)}"
+    # plain Tk geometry: CTk's own geometry() rescales by DPI and made the card jump around
+    def _place() -> None:
+        try:
+            win.wm_geometry(geo)
+        except Exception:
+            pass
+
+    _place()
+    win.after(40, _place)
+    win.after(220, _place)  # CTkToplevel re-applies its own size shortly after opening
     try:
         from ui.apple_theme import animate_alpha
 
