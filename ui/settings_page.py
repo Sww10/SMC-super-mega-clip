@@ -22,7 +22,7 @@ from core.win_integration import (
     unregister_explorer_open_with,
 )
 from ui.apple_theme import HotkeyRecorder, SegmentedPillBar, iOSSwitch
-from ui.themes import THEMES
+from ui.themes import BASELINE, THEMES
 
 if TYPE_CHECKING:  # pragma: no cover
     from ui.overlay_app import ClipVaultApp
@@ -181,6 +181,7 @@ def build_settings_page(app: "ClipVaultApp", parent: ctk.CTkFrame) -> ctk.CTkFra
         first = app._primary_slot()
         cfg.hotkey_replay = first.get("hotkey", "")
         save_config(cfg)
+        app._refresh_replay_row()
         app._sync_replay_buffer_length(restart=True)
         app._register_hotkeys()
         app._refresh_status_bar()
@@ -263,6 +264,23 @@ def build_settings_page(app: "ClipVaultApp", parent: ctk.CTkFrame) -> ctk.CTkFra
             ).pack(side="left", padx=(2, 10))
             ctk.CTkLabel(row, text="min:sec", font=("Segoe UI", 10), text_color="#6F7280").pack(side="left")
 
+            is_primary = bool(slot.get("primary")) and bool(slot.get("enabled", True))
+
+            def make_primary(i=idx) -> None:
+                sl = app._replay_slots()
+                if not sl[i].get("enabled", True):
+                    sl[i]["enabled"] = True
+                for j, x in enumerate(sl):
+                    x["primary"] = j == i
+                _slots_changed(rebuild=True)
+
+            ctk.CTkButton(
+                row, text="\u2605 Primary" if is_primary else "\u2606 Make primary", width=104, height=26, corner_radius=13,
+                fg_color=BASELINE["accent_soft"] if is_primary else "transparent",
+                hover_color=BASELINE["accent_soft"], text_color=BASELINE["accent"] if is_primary else "#8E92A0",
+                font=("Segoe UI", 10, "bold"), command=make_primary,
+            ).pack(side="left", padx=(14, 0))
+
             def on_hk(hk: str, i=idx) -> None:
                 hk = (hk or "").strip().lower()
                 clash = app._hotkey_in_use(hk, skip=("slot", i)) if hk else ""
@@ -316,6 +334,82 @@ def build_settings_page(app: "ClipVaultApp", parent: ctk.CTkFrame) -> ctk.CTkFra
     app._refresh_quality_summary()
 
     # ================================================================== MICROPHONE
+    dev_card = card(
+        "Microphone",
+        "Which microphone?",
+        "Pick the microphone that goes into your clips. Plugged in a new one? Press Refresh.",
+    )
+    from ui.dropdown import ThemedDropdown
+    _DEFAULT_LBL = "System default"
+    _OFF_LBL = "Off (no microphone)"
+    _mic_map: dict[str, str] = {}
+    app._var_mic_dev = ctk.StringVar(value=_DEFAULT_LBL)
+    mic_dd = ThemedDropdown(dev_card, app._var_mic_dev, [_DEFAULT_LBL], width=380, height=36)
+    mic_dd.pack(anchor="w", padx=16, pady=(0, 6))
+
+    def _label_for(dev_id: str) -> str:
+        if dev_id in ("", "default"):
+            return _DEFAULT_LBL
+        if dev_id == "off":
+            return _OFF_LBL
+        for lbl, i in _mic_map.items():
+            if i == dev_id:
+                return lbl
+        return "Unavailable microphone"
+
+    def _fill_mics(devs: list[tuple[str, str]]) -> None:
+        _mic_map.clear()
+        names = [_DEFAULT_LBL]
+        for dev_id, name in devs:
+            lbl, n = name, 2
+            while lbl in _mic_map:
+                lbl, n = f"{name} ({n})", n + 1
+            _mic_map[lbl] = dev_id
+            names.append(lbl)
+        names.append(_OFF_LBL)
+        mic_dd._values = names
+        try:
+            app._var_mic_dev.set(_label_for(str(getattr(cfg, "audio_mic_device", "default") or "default")))
+            mic_dd._refresh()
+        except Exception:
+            pass
+
+    def _scan_mics() -> None:
+        def work() -> None:
+            from core.mic_devices import list_microphones
+            devs = list_microphones()
+            try:
+                app.root.after(0, lambda: _fill_mics(devs))
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_mic_pick(lbl: str) -> None:
+        if lbl == _DEFAULT_LBL:
+            val = "default"
+        elif lbl == _OFF_LBL:
+            val = "off"
+        else:
+            val = _mic_map.get(lbl, "")
+            if not val:
+                return
+        cfg.audio_mic_device = val
+        save_config(cfg)
+        try:
+            from core.audio_engine import get_controller
+            get_controller().sync(force=True)
+        except Exception:
+            pass
+        app.toast.show("Microphone", lbl, duration_ms=1600)
+
+    mic_dd._cmd = _on_mic_pick
+    ctk.CTkButton(
+        dev_card, text="Refresh devices", width=140, height=30, fg_color=BASELINE["bg_elevated"],
+        hover_color=BASELINE["bg_hover"], font=("Segoe UI", 11, "bold"), command=_scan_mics,
+    ).pack(anchor="w", padx=16, pady=(0, 14))
+    _fill_mics([])
+    _scan_mics()
+
     mic = card(
         "Microphone",
         "When should your microphone be recorded?",
@@ -579,6 +673,7 @@ def build_settings_page(app: "ClipVaultApp", parent: ctk.CTkFrame) -> ctk.CTkFra
             border_color=tpal["accent"] if is_cur else tpal["border"], font=("Segoe UI", 10, "bold"),
             command=lambda t=tid: app._apply_theme(t),
         )
+        btn.__dict__["_smc_skip"] = True  # the preview tile always shows ITS theme, never the active one
         btn.grid(row=r_idx, column=c_idx, padx=4, pady=4, sticky="ew")
         app._theme_cards[tid] = btn
 

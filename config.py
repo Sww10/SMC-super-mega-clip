@@ -21,7 +21,7 @@ APP_NAME = "SMC"
 APP_FULL_NAME = "SMC - Super Mega Clip"
 GITHUB_REPO = "Sww10/SMC-super-mega-clip"
 DEFAULT_UPDATE_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.1.7"
 
 DATA_DIR = APP_DIR / "data"
 CACHE_DIR = APP_DIR / ".cache"
@@ -225,7 +225,7 @@ class AppConfig:
     track_labels: dict[str, str] = field(
         default_factory=lambda: {"0": "Game", "1": "Discord", "2": "Mic", "3": "Other Apps"}
     )
-    theme_id: str = "nvidia_night"
+    theme_id: str = "cyber_neon"
     mic_noise_suppression: bool = False
     # Native 4-track audio engine (OBS plugin). "auto" = use it when the plugin is installed.
     audio_mode: str = "auto"  # "auto" | "native" | "legacy"
@@ -340,9 +340,17 @@ def normalize_replay_slots(slots) -> list[dict]:
             hk = ""
         if hk:
             seen.add(hk)
-        out.append({"seconds": max(5, min(3600, secs)), "hotkey": hk, "enabled": bool(it.get("enabled", True))})
+        out.append({
+            "seconds": max(5, min(3600, secs)), "hotkey": hk, "enabled": bool(it.get("enabled", True)),
+            "primary": bool(it.get("primary", False)),
+        })
     if not out:
-        out = [{"seconds": 60, "hotkey": "alt+s", "enabled": True}]
+        out = [{"seconds": 60, "hotkey": "alt+s", "enabled": True, "primary": True}]
+    # exactly one primary button, and it must be an enabled one (the first enabled one if none was chosen)
+    enabled = [x for x in out if x["enabled"]] or out
+    keep = next((x for x in enabled if x["primary"]), enabled[0])
+    for x in out:
+        x["primary"] = x is keep
     return out
 
 

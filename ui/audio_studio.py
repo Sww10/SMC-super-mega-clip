@@ -253,9 +253,11 @@ class AudioStudioPanel(ctk.CTkFrame):
             )
 
     def _play_only(self, idx: int) -> None:
-        """Hear just this track: solo it and start playback."""
-        if self._solo_idx != idx:
-            self._toggle_solo(idx)
+        """Hear just this track (starts playback). Press the same button again: every track comes back."""
+        if self._solo_idx == idx:
+            self._toggle_solo(idx)  # un-solo: all tracks audible again
+            return
+        self._toggle_solo(idx)
         if not self.is_playing_fn():
             self.on_toggle_play()
 

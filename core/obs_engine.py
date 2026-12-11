@@ -495,9 +495,9 @@ class EmbeddedOBSEngine:
                 cp.write(f, space_around_delimiters=False)
 
             enc_payload = (
-                {"rate_control": "CBR", "bitrate": 10000, "preset2": "p5", "keyint_sec": 2}
+                {"rate_control": "CBR", "bitrate": 10000, "preset2": "p5", "keyint_sec": 1}
                 if "nvenc" in rec_enc
-                else {"rate_control": "CBR", "bitrate": 8000, "preset": "veryfast", "keyint_sec": 2}
+                else {"rate_control": "CBR", "bitrate": 8000, "preset": "veryfast", "keyint_sec": 1}
             )
             enc_json.write_text(json.dumps(enc_payload, indent=4), encoding="utf-8")
         else:
@@ -530,7 +530,7 @@ class EmbeddedOBSEngine:
                     data.pop("cqp", None)
                     data["rate_control"] = "CBR"
                     data["bitrate"] = 10000 if "nvenc" in str(data.get("preset2", "p5")) or data.get("preset2") else 8000
-                    data["keyint_sec"] = 2
+                    data["keyint_sec"] = 1
                     enc_json.write_text(json.dumps(data, indent=4), encoding="utf-8")
                 q_marker.write_text("2", encoding="utf-8")
         except Exception:

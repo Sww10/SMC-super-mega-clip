@@ -41,6 +41,7 @@ from core.media_engine import (
     trim_and_merge_segments,
     trim_clip,
 )
+from ui import theme_engine
 from ui.apple_theme import apply_win11_glass, iOSSwitch
 from ui.audio_studio import AudioStudioWindow
 from ui.themes import get_theme
@@ -1818,10 +1819,10 @@ class InlinePlayerPanel(ctk.CTkFrame):
         menu = tk.Menu(
             self,
             tearoff=0,
-            bg="#222227",
-            fg="#F5F5F7",
-            activebackground="#5865F2",
-            activeforeground="#FFFFFF",
+            bg=theme_engine.tc("#222227"),
+            fg=theme_engine.tc("#F5F5F7"),
+            activebackground=theme_engine.tc("#5865F2"),
+            activeforeground=theme_engine.tc("#FFFFFF"),
             bd=0,
             relief="flat",
             font=("Segoe UI", 10),

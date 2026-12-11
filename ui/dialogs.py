@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import tkinter as tk
+
 import customtkinter as ctk
 
 from ui.themes import get_theme as _P, mix as _mix
@@ -20,18 +22,16 @@ def ask_confirm(
     """Modal yes/no card. Returns True when the user confirms."""
     result = {"ok": False}
     root = parent.winfo_toplevel()
-    win = ctk.CTkToplevel(root)
+    # frameless card (no Windows title bar): it should feel like part of SMC, not a separate window
+    win = tk.Toplevel(root)
     win.withdraw()
-    win.title(title)
-    win.configure(fg_color=_P()["bg_base"])
-    win.resizable(False, False)
-    try:
-        win.transient(root)
-    except Exception:
-        pass
+    win.overrideredirect(True)
+    win.configure(bg=_P()["border"], padx=1, pady=1)
 
-    body = ctk.CTkFrame(win, fg_color=_P()["bg_surface"], corner_radius=14, border_width=1, border_color=_P()["border"])
-    body.pack(fill="both", expand=True, padx=10, pady=10)
+    body = ctk.CTkFrame(win, fg_color=_P()["bg_surface"], corner_radius=0, border_width=0)
+    body.pack(fill="both", expand=True)
+    # accent stripe on the left, same language as the toasts
+    tk.Frame(body, bg="#DC2626" if danger else _P()["accent"], width=4).place(x=0, y=0, relheight=1.0)
 
     head = ctk.CTkFrame(body, fg_color="transparent")
     head.pack(fill="x", padx=20, pady=(18, 4))
@@ -99,10 +99,17 @@ def ask_confirm(
     win.after(40, _place)
     win.after(220, _place)  # CTkToplevel re-applies its own size shortly after opening
     try:
-        from ui.apple_theme import animate_alpha
+        from ui.apple_theme import animate_alpha, apply_win11_glass
 
         win.attributes("-alpha", 0.0)
         win.deiconify()
+        try:
+            import ctypes
+
+            _wid = win.winfo_id()
+            apply_win11_glass(int(ctypes.windll.user32.GetParent(_wid) or _wid), rounded=True, backdrop="none")
+        except Exception:
+            pass
         animate_alpha(win, 0.0, 1.0, 130)
     except Exception:
         win.deiconify()

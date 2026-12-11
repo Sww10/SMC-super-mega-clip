@@ -168,7 +168,7 @@ def get_recent_detected_game(max_age_sec: float = 180.0) -> tuple[str, str]:
     return "", ""
 
 
-def clean_game_name(raw_name: str, clip_filename: str = "", window_title: str = "") -> str:
+def _clean_game_name_raw(raw_name: str, clip_filename: str = "", window_title: str = "") -> str:
     """Normalize an executable name, folder name, window title, or filename prefix into a clean game title."""
     cand = (raw_name or "").strip()
     low = cand.lower()
@@ -216,6 +216,42 @@ def clean_game_name(raw_name: str, clip_filename: str = "", window_title: str = 
             return wt_head
 
     return stripped[:40].strip()
+
+
+# Everyday programs are not games: a clip of them is just "Desktop" (so the game list only shows games).
+_NON_GAME_RE = re.compile(
+    r"^(?:"
+    r"claude|chatgpt|openai|gemini|copilot|chrome|chromium|firefox|msedge|microsoft edge|brave|opera|vivaldi|"
+    r"discord|spotify|telegram|whatsapp|slack|teams|zoom|skype|outlook|thunderbird|"
+    r"snippingtool|snipping tool|screenclip|sharex|lightshot|obs|obs64|obs studio|streamlabs|"
+    r"nvidia|geforce|nvcontainer|shadowplay|radeon|eartrumpet|"
+    r"explorer|file explorer|taskmgr|task manager|systemsettings|control panel|cmd|powershell|windowsterminal|"
+    r"vscode|visual studio|devenv|pycharm|androidstudio|android studio|sublime|notepad|"
+    r"python|pythonw|github|winword|excel|powerpoint|onenote|notion|obsidian|"
+    r"photoshop|illustrator|premiere|aftereffects|davinci|figma|canva|mspaint|"
+    r"vlc|mpc-hc|potplayer|netflix|youtube|tiktok|instagram|twitter|facebook|reddit|"
+    r"anydesk|teamviewer|onedrive|dropbox|winrar|7zip|clipchamp|"
+    r"steam|steamwebhelper|epicgameslauncher|epic games launcher|battle\.net|origin|ubisoft connect|gog galaxy|"
+    r"smc|clipvault|super mega clip|desktop|general|other|replay|imported|clips"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_non_game_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low or low == "desktop":
+        return True
+    if low in {v.lower() for v in KNOWN_GAMES.values()}:
+        return False
+    return bool(_NON_GAME_RE.match(low))
+
+
+def clean_game_name(raw_name: str, clip_filename: str = "", window_title: str = "") -> str:
+    """Pretty game title, or "Desktop" for anything that is an everyday program rather than a game."""
+    name = _clean_game_name_raw(raw_name, clip_filename, window_title)
+    return "Desktop" if is_non_game_name(name) else name
+
 
 
 def _proc_name_by_pid(pid: int) -> str:

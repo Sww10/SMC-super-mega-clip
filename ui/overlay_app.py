@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+from collections import deque
 import gc
 import os
 import queue
@@ -43,6 +44,8 @@ from core.media_engine import (
     convert_to_mp4,
     copy_file_to_clipboard,
     extract_hover_scrub_frames,
+    find_keyframe_at_or_after,
+    media_duration_sec,
     format_duration,
     format_size,
     get_storage_breakdown,
@@ -90,11 +93,13 @@ from ui.apple_theme import (
     lerp_color,
 )
 from ui.game_picker import GamePicker, matches_game
+from ui.dropdown import ThemedDropdown
 from ui.dialogs import ask_confirm, show_error
 from ui.inline_player import InlinePlayerPanel, _suppress_lav_tray_icons
 from ui.obs_studio_panel import OBSStudioControlPanel
 from ui.setup_wizard import SetupWizardDialog
 from ui.share_panel import ShareSettingsPanel
+from ui import theme_engine
 from ui.themes import THEMES, get_theme, mix, set_active_theme
 from ui.toast import ToastNotification
 
@@ -143,6 +148,10 @@ class ClipVaultApp:
     def __init__(self, start_minimized: bool = False, initial_clip: str = "") -> None:
         self.cfg: AppConfig = load_config()
         self._theme = set_active_theme(getattr(self.cfg, "theme_id", "nvidia_night"))
+        try:
+            theme_engine.install(self.root, get_theme)
+        except Exception:
+            pass
         ctk.set_appearance_mode(self._theme["mode"])
         ctk.set_default_color_theme("green")
 
@@ -224,6 +233,7 @@ class ClipVaultApp:
         self._rec_started_at: float | None = None
 
         self.toast = ToastNotification(self.root)
+        self.toast.set_anchor(self._toast_anchor)
         self.hotkeys = Win32HotkeyManager()
         self.gdrive = GoogleDriveClient()
         set_active_obs_mode(self.cfg.obs_mode)
@@ -263,7 +273,11 @@ class ClipVaultApp:
         apply_win11_glass(self._root_hwnd(), rounded=True, backdrop="none")
         self.root.bind("<KeyPress>", self._on_key_press)
 
-        self._pending_slot: tuple[int, float] | None = None
+        self._save_lock = threading.Lock()
+        self._save_queue: deque[int] = deque()
+        self._save_fired: deque[tuple[list[int], float]] = deque()
+        self._save_inflight = False
+        self._save_fire_ts = 0.0
         self._sync_replay_buffer_length(restart=False)
         self._mic_gate = MicGate(self.obs, lambda: self.cfg.mic_mode, lambda: self.cfg.hotkey_mic_ptt)
         self._mic_gate.start()
@@ -319,6 +333,28 @@ class ClipVaultApp:
                 pass
         self.root.after(25, self._drain_ui_queue)
 
+    def _pcfg(self, widget, **kw) -> None:
+        """place() in CTk logical units. Raw tk place_configure ignores the Windows DPI scale, while the
+        window itself (CTk geometry) is scaled - on a 125%/150% laptop that left a dead black strip."""
+        s = float(getattr(self, "_ui_scale", 1.0) or 1.0)
+        for k in ("x", "y", "width", "height"):
+            v = kw.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                kw[k] = int(round(v * s))
+        tk.Place.place_configure(widget, **kw)
+
+    def _toast_anchor(self, w: int, h: int) -> tuple[int, int]:
+        """Top-centre of the app window (also when it is full-screen); top-right corner of the
+        screen when the app is hidden, so a toast never covers a game."""
+        user32 = ctypes.windll.user32
+        sw = user32.GetSystemMetrics(0)
+        if self._overlay_visible:
+            rc = ctypes.wintypes.RECT()
+            hwnd = self._root_hwnd()
+            if hwnd and user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                return (rc.left + rc.right - w) // 2, rc.top + 28
+        return sw - w - 24, 28
+
     def _root_hwnd(self) -> int:
         try:
             wid = self.root.winfo_id()
@@ -357,8 +393,8 @@ class ClipVaultApp:
             self._wa_w = max(640, int(round((rc.right - rc.left) * sx / scale)))
             self._wa_h = max(480, int(round((rc.bottom - rc.top) * sy / scale)))
             want = self.SIDEBAR_W + 920
-            share = int(self._wa_w * 0.62)  # never more than ~62% of the screen width...
-            floor_w = self.SIDEBAR_W + 640  # ...unless the content would get too cramped
+            share = int(self._wa_w * 0.66)  # never more than ~66% of the screen width...
+            floor_w = self.SIDEBAR_W + 780  # ...unless the content would get too cramped (player toolbar needs ~780)
             self._expanded_w = max(640, min(want, max(share, floor_w), self._wa_w - 24))
         except Exception:
             pass
@@ -399,7 +435,7 @@ class ClipVaultApp:
             corner_radius=0,
         )
         self._sidebar.pack_propagate(False)
-        tk.Place.place_configure(self._sidebar, x=0, y=0, relwidth=1.0, relheight=1.0)
+        self._pcfg(self._sidebar, x=0, y=0, relwidth=1.0, relheight=1.0)
         self._build_sidebar()
 
         self._v_sep = ctk.CTkFrame(self._container, width=1, fg_color=BORDER_SUBTLE, corner_radius=0)
@@ -470,6 +506,12 @@ class ClipVaultApp:
         self._chip_buffer = chip(left)
         self._chip_disk = chip(left)
         self._chip_mic = chip(left)
+        # click the mic pill to flip between "always on" and push-to-talk
+        try:
+            self._chip_mic.configure(cursor="hand2")
+            self._chip_mic.bind("<Button-1>", lambda _e: self._toggle_mic_mode())
+        except Exception:
+            pass
 
         self._btn_top_save = ctk.CTkButton(
             bar, text="Save replay", width=150, height=26, corner_radius=13,
@@ -478,21 +520,51 @@ class ClipVaultApp:
         )
         self._btn_top_save.pack(side="right", padx=12, pady=7)
         ctk.CTkFrame(self._drawer, height=1, fg_color=BORDER_SUBTLE, corner_radius=0)  # keeps z-order stable
+        self._chip_left = left
+        self._chips_in_order = [self._chip_game, self._chip_buffer, self._chip_disk, self._chip_mic]
+        self._chips_shown: tuple = ()
+        bar.bind("<Configure>", lambda _e: self._fit_status_chips())
         self._refresh_status_bar()
+
+    def _fit_status_chips(self) -> None:
+        """Narrow window: drop the least important pills (disk, game) so the Save button never gets squeezed."""
+        try:
+            bar = self._status_bar
+            avail = bar.winfo_width() - self._btn_top_save.winfo_reqwidth() - 12 - 12 - 12 - 12
+            if avail < 60:
+                return
+            chips = self._chips_in_order  # game, buffer, disk, mic
+            widths = [c.winfo_reqwidth() + 6 for c in chips]
+            keep = [True, True, True, True]
+            for drop in (2, 0, 1):  # disk first, then game, then replay
+                if sum(w for w, k in zip(widths, keep) if k) <= avail:
+                    break
+                keep[drop] = False
+            shown = tuple(keep)
+            if shown == self._chips_shown:
+                return
+            self._chips_shown = shown
+            for c in chips:
+                c.pack_forget()
+            for c, k in zip(chips, keep):
+                if k:
+                    c.pack(side="left", padx=(0, 6), pady=8)
+        except Exception:
+            pass
 
     def _status_bar_visible(self) -> bool:
         return not (self._player_fullscreen or self._pip_mode)
 
     def _place_page(self, key: str) -> None:
         off = self.STATUS_H if self._status_bar_visible() else 0
-        tk.Place.place_configure(
+        self._pcfg(
             self._drawer_frames[key], x=0, y=off, relx=0, rely=0, relwidth=1.0, relheight=1.0, height=-off, width=""
         )
 
     def _apply_status_bar_layout(self) -> None:
         show = self._status_bar_visible()
         if show:
-            tk.Place.place_configure(self._status_bar, x=0, y=0, relwidth=1.0, height=self.STATUS_H, width="")
+            self._pcfg(self._status_bar, x=0, y=0, relwidth=1.0, height=self.STATUS_H, width="")
             self._status_bar.tkraise()
         else:
             self._status_bar.place_forget()
@@ -527,7 +599,18 @@ class ClipVaultApp:
             elif not st.connected:
                 txt, col = "Replay · connecting", "#FBBF24"
             elif st.is_replay_active:
-                txt, col = f"Replay · {self._fmt_buffer_len()}", "#A3E635"
+                if not getattr(self, "_rb_len_checked", False):
+                    self._rb_len_checked = True
+                    try:
+                        self.obs.ensure_replay_length(int(self.cfg.replay_seconds))
+                    except Exception:
+                        pass
+                slots = self._enabled_slots()
+                if len(slots) > 1:
+                    txt = f"Replay · {len(slots)} buttons"
+                else:
+                    txt = f"Replay · {self._fmt_secs(slots[0]['seconds'])}"
+                col = "#A3E635"
             elif st.last_error:
                 txt, col = "Replay · failed", "#F87171"
             else:
@@ -553,7 +636,10 @@ class ClipVaultApp:
             else:
                 self._chip_disk.configure(text="Disk ?", text_color="#8E92A0")
 
-            self._chip_mic.configure(text=self._mic_mode_text(), text_color="#D4D4D8")
+            self._chip_mic.configure(
+                text=self._mic_mode_text(),
+                text_color="#A3E635" if getattr(self.cfg, "mic_mode", "always") == "ptt" else "#D4D4D8",
+            )
             self._btn_top_save.configure(text=self._primary_save_label())
         except Exception:
             pass
@@ -583,8 +669,29 @@ class ClipVaultApp:
         out = [s for s in self._replay_slots() if s.get("enabled", True)]
         return out or [self._replay_slots()[0]]
 
+    def _primary_index(self) -> int:
+        """Position of the primary button among the enabled ones (the one the sidebar / top Save button use)."""
+        for i, sl in enumerate(self._enabled_slots()):
+            if sl.get("primary"):
+                return i
+        return 0
+
     def _primary_slot(self) -> dict:
-        return self._enabled_slots()[0]
+        return self._enabled_slots()[self._primary_index()]
+
+    def _refresh_replay_row(self) -> None:
+        """Sidebar "Instant Replay" subtitle + top Save button follow the primary button's time and key."""
+        try:
+            slot = self._primary_slot()
+            hk = (slot.get("hotkey") or "").upper().replace("+", " + ")
+            extra = len(self._enabled_slots()) - 1
+            self._row_rep_sub.configure(
+                text=f"Last {self._fmt_secs(slot['seconds'])}" + (f" \u00b7 {hk}" if hk else "")
+                + (f" \u00b7 +{extra} more" if extra > 0 else ""),
+            )
+            self._btn_top_save.configure(text=self._primary_save_label())
+        except Exception:
+            pass
 
     def _primary_save_label(self) -> str:
         slot = self._primary_slot()
@@ -594,7 +701,7 @@ class ClipVaultApp:
 
     def _sync_replay_buffer_length(self, restart: bool = True) -> None:
         """The OBS buffer must be at least as long as the longest enabled slot."""
-        need = max(int(s["seconds"]) for s in self._enabled_slots()) + 3
+        need = max(int(s["seconds"]) for s in self._enabled_slots()) + 1  # +1s: OBS cuts on a keyframe
         if int(getattr(self.cfg, "replay_seconds", 0) or 0) != need:
             self.cfg.replay_seconds = need
             save_config(self.cfg)
@@ -604,50 +711,107 @@ class ClipVaultApp:
                 pass
             if restart:
                 try:
-                    self.obs.restart_replay_buffer()
+                    self.obs.restart_replay_buffer(need)
                 except Exception:
                     pass
 
     def _save_replay_slot(self, idx: int = 0) -> None:
+        """Queue a "save the last N" request. Several buttons can be pressed back to back (last 20 min AND
+        last 1 min): each one becomes its own clip, and the replay buffer itself is never restarted."""
         slots = self._enabled_slots()
         slot = slots[min(idx, len(slots) - 1)]
         sec = int(slot["seconds"])
-        self._pending_slot = (sec, time.time())
         if self.cfg.toast_notifications:
             self._post_ui(
                 lambda: self.toast.show("Saving replay", f"Last {self._fmt_secs(sec)}", duration_ms=1500)
             )
+        with self._save_lock:
+            self._save_queue.append(sec)
+        self._pump_save_queue()
+
+    def _pump_save_queue(self) -> None:
+        """One OBS save serves every request queued at that moment (last 20 min + last 1 min = ONE write; the
+        shorter clips are cut from that file). The next save waits for OBS to report the previous one."""
+        with self._save_lock:
+            if not self._save_queue:
+                return
+            now = time.time()
+            if self._save_inflight and (now - self._save_fire_ts) < 15.0:
+                return
+            if (now - self._save_fire_ts) < 1.1:
+                wait_ms = int((1.1 - (now - self._save_fire_ts)) * 1000) + 30
+            else:
+                wait_ms = 0
+                secs = sorted(set(self._save_queue), reverse=True)
+                self._save_queue.clear()
+                self._save_fired.append((secs, now))
+                self._save_inflight = True
+                self._save_fire_ts = now
+        if wait_ms:
+            self._post_ui(lambda: self.root.after(wait_ms, self._pump_save_queue))
+            return
         self.obs.save_replay_buffer()
+        self._post_ui(lambda: self.root.after(15500, self._pump_save_queue))  # safety net
 
     def _save_primary_replay(self) -> None:
-        self._save_replay_slot(0)
+        self._save_replay_slot(self._primary_index())
 
-    def _take_pending_slot(self) -> int | None:
-        p = self._pending_slot
-        self._pending_slot = None
-        if p and (time.time() - p[1]) < 25.0:
-            return int(p[0])
-        return None
+    def _take_pending_slot(self) -> list[int]:
+        """OBS reported a finished replay: the "last N" lengths that were requested for it (longest first)."""
+        with self._save_lock:
+            self._save_inflight = False
+            secs: list[int] = []
+            while self._save_fired:
+                lst, ts = self._save_fired.popleft()
+                if time.time() - ts < 40.0:
+                    secs = [int(x) for x in lst]
+                    break
+        self._post_ui(lambda: self.root.after(1150, self._pump_save_queue))
+        return secs
+
+    def _cut_last_seconds(self, src: Path, seconds: int, dest: Path) -> bool:
+        """Write the last `seconds` of `src` to `dest` (all audio tracks kept, no re-encode). The cut sits on
+        a keyframe at or after the exact point, so the clip is never longer than asked (off by <= ~1 s)."""
+        try:
+            dur = media_duration_sec(src)
+            cut = dur - float(seconds)
+            if dur <= 0 or cut <= max(0.15, seconds * 0.001):
+                return False  # already as long as asked
+            kf = find_keyframe_at_or_after(src, cut)
+            start = kf if (kf is not None and kf - cut <= 3.0) else cut
+            start = max(0.0, start)
+            expected = dur - start
+            ok, _msg = trim_clip(src, start, dur, dest)
+            if ok and kf is not None:
+                got = media_duration_sec(dest)
+                if got > expected + 0.35:
+                    # some containers fall back to the keyframe BEFORE the seek point: seek a little later
+                    ok, _msg = trim_clip(src, start, dur, dest, seek_pad=0.6)
+            return bool(ok and dest.is_file() and dest.stat().st_size > 0)
+        except Exception:
+            try:
+                dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
 
     def _trim_replay_to_last(self, path: Path, seconds: int) -> Path:
-        """Keep only the last N seconds of a freshly saved replay (all audio tracks kept)."""
-        try:
-            probe = probe_and_thumbnail(
-                ClipInfo(path=path, name=path.stem, game="", size_bytes=path.stat().st_size, created_at=time.time())
-            )
-            dur = float(probe.duration_sec or 0.0)
-            if dur <= seconds + 2.0:
-                return path
-            tmp = path.with_name(f"{path.stem}__slot{path.suffix}")
-            ok, _msg = trim_clip(path, max(0.0, dur - seconds), dur, tmp)
-            if ok and tmp.is_file() and tmp.stat().st_size > 0:
+        """Keep only the last N seconds of a freshly saved replay."""
+        tmp = path.with_name(f"{path.stem}__slot{path.suffix}")
+        if self._cut_last_seconds(path, seconds, tmp):
+            try:
                 os.replace(tmp, path)
-                return path
-            if tmp.exists():
+            except Exception:
                 tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+        else:
+            tmp.unlink(missing_ok=True)
         return path
+
+    def _derive_replay_clips(self, path: Path, seconds_list: list[int]) -> None:
+        """Extra clips from the SAME saved file for the other buttons pressed together (e.g. the last 1 min)."""
+        for sec in seconds_list:
+            dest = path.with_name(f"{path.stem} [last {self._fmt_secs(sec).replace(':', '-')}]{path.suffix}")
+            self._cut_last_seconds(path, sec, dest)  # the folder watcher shows it in the gallery
 
     # -- microphone gate --------------------------------------------------------------------
     def _set_mic_mode(self, mode: str, notify: bool = True) -> None:
@@ -967,26 +1131,26 @@ class ClipVaultApp:
         if self._pip_mode:
             self._v_sep.place_forget()
             self._drawer.configure(width=self._current_width(), height=h)
-            tk.Place.place_configure(self._drawer, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
+            self._pcfg(self._drawer, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
             self._drawer.tkraise()
         elif self._player_fullscreen:
             self._v_sep.place_forget()
             self._drawer.configure(width=self._wa_w, height=h)
-            tk.Place.place_configure(self._drawer, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
+            self._pcfg(self._drawer, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
             self._drawer.tkraise()
         elif self._drawer_open:
             w = self._current_width()
             dw = max(320, w - self.SIDEBAR_W - 1)
-            tk.Place.place_configure(self._sidebar, x=0, y=0, width=self.SIDEBAR_W, relwidth="", relheight=1.0)
+            self._pcfg(self._sidebar, x=0, y=0, width=self.SIDEBAR_W, relwidth="", relheight=1.0)
             self._v_sep.configure(width=1, height=h)
-            tk.Place.place_configure(self._v_sep, x=self.SIDEBAR_W, y=0, width=1, relheight=1.0)
+            self._pcfg(self._v_sep, x=self.SIDEBAR_W, y=0, width=1, relheight=1.0)
             self._drawer.configure(width=dw, height=h)
-            tk.Place.place_configure(self._drawer, x=self.SIDEBAR_W + 1, y=0, width=dw, relwidth="", relheight=1.0)
+            self._pcfg(self._drawer, x=self.SIDEBAR_W + 1, y=0, width=dw, relwidth="", relheight=1.0)
             self._drawer.tkraise()
         else:
             self._v_sep.place_forget()
             self._drawer.place_forget()
-            tk.Place.place_configure(self._sidebar, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
+            self._pcfg(self._sidebar, x=0, y=0, width="", relwidth=1.0, relheight=1.0)
 
     def _on_player_fullscreen(self, enabled: bool) -> None:
         self._win_anim_token["cancelled"] = True
@@ -1405,14 +1569,13 @@ class ClipVaultApp:
         self._coll_bar.pack(side="left")
 
         self._sort_var = ctk.StringVar(value="Newest")
-        self._sort_bar = ctk.CTkOptionMenu(
+        self._sort_bar = ThemedDropdown(
             sub_bar,
             variable=self._sort_var,
             values=["Newest", "Largest", "Longest"],
-            width=104,
+            width=112,
             height=28,
             fg_color=BG_ELEVATED,
-            button_color="#383840",
             font=("Segoe UI", 11),
             command=self._on_sort_changed,
         )
@@ -1508,14 +1671,13 @@ class ClipVaultApp:
         self._btn_next_page.pack(side="right", padx=(6, 14), pady=7)
 
         self._per_page_var = ctk.StringVar(value="All" if self._page_size == 0 else str(self._page_size))
-        ctk.CTkOptionMenu(
+        ThemedDropdown(
             pager,
             variable=self._per_page_var,
             values=["6", "9", "12", "18", "24"],
-            width=72,
-            height=26,
+            width=76,
+            height=28,
             fg_color="#2E2E2E",
-            button_color="#3A3A3A",
             font=("Segoe UI", 11, "bold"),
             command=self._on_per_page_changed,
         ).pack(side="right", padx=(4, 6), pady=7)
@@ -1954,10 +2116,10 @@ class ClipVaultApp:
         menu = tk.Menu(
             self.root,
             tearoff=0,
-            bg="#242424",
-            fg="#F0F0F0",
-            activebackground="#76B900",
-            activeforeground="#0E1703",
+            bg=theme_engine.tc("#242424"),
+            fg=theme_engine.tc("#F0F0F0"),
+            activebackground=theme_engine.tc("#76B900"),
+            activeforeground=theme_engine.tc("#0E1703"),
             bd=0,
             relief="flat",
             font=("Segoe UI", 10),
@@ -1972,10 +2134,10 @@ class ClipVaultApp:
         menu = tk.Menu(
             self.root,
             tearoff=0,
-            bg="#242424",
-            fg="#F0F0F0",
-            activebackground="#76B900",
-            activeforeground="#0E1703",
+            bg=theme_engine.tc("#242424"),
+            fg=theme_engine.tc("#F0F0F0"),
+            activebackground=theme_engine.tc("#76B900"),
+            activeforeground=theme_engine.tc("#0E1703"),
             bd=0,
             relief="flat",
             font=("Segoe UI", 10),
@@ -2254,6 +2416,7 @@ class ClipVaultApp:
                 thumb_btn, text=format_duration(clip.duration_sec), fg_color="#0B0B0D",
                 text_color="#FFFFFF", corner_radius=5, font=("Segoe UI", 10, "bold"), padx=6, pady=1,
             )
+            dur_badge.__dict__["_smc_skip"] = True  # ink on top of a thumbnail stays black in every theme
             dur_badge.place(relx=0.97, rely=0.95, anchor="se")
         badge = self._clip_badge(clip)
         if badge:
@@ -2904,11 +3067,24 @@ class ClipVaultApp:
 
     def open_setup_wizard(self) -> None:
         self._modal_open = True
-        wiz = SetupWizardDialog(self.root, self.cfg, on_done=self._on_wizard_done)
-        wiz.bind("<Destroy>", lambda _e: setattr(self, "_modal_open", False))
+        wiz = SetupWizardDialog(self.root, self.cfg, on_done=self._on_wizard_done, hotkeys=self.hotkeys)
+        wiz.bind("<Destroy>", lambda e: setattr(self, "_modal_open", False) if e.widget is wiz else None)
 
     def _on_wizard_done(self) -> None:
         self._modal_open = False
+        try:
+            self._register_hotkeys()
+        except Exception:
+            pass
+        try:
+            if getattr(self.cfg, "theme_id", "") and self.cfg.theme_id != self._theme.get("id"):
+                self._apply_theme(self.cfg.theme_id)
+        except Exception:
+            pass
+        try:
+            self._refresh_replay_row()
+        except Exception:
+            pass
         try:
             self._ent_clips.delete(0, "end")
             self._ent_clips.insert(0, self.cfg.clips_dir)
@@ -3015,6 +3191,44 @@ class ClipVaultApp:
             pass
 
     def _apply_theme(self, theme_id: str, save: bool = True) -> None:
+        """User-driven switch: a quick fade-dip hides the repaint so it feels like one smooth change."""
+        if not save:
+            self._apply_theme_now(theme_id, save)
+            return
+        if getattr(self, "_theme_fading", False):
+            return
+        self._theme_fading = True
+        steps_out, steps_in = 5, 8
+
+        def _alpha(v):
+            try:
+                self.root.attributes("-alpha", max(0.0, min(1.0, v)))
+            except Exception:
+                pass
+
+        def _down(i=0):
+            if i < steps_out:
+                _alpha(1.0 - 0.30 * (i + 1) / steps_out)
+                self.root.after(14, _down, i + 1)
+            else:
+                try:
+                    self._apply_theme_now(theme_id, save)
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+                _up(0)
+
+        def _up(i=0):
+            if i < steps_in:
+                _alpha(0.70 + 0.30 * (i + 1) / steps_in)
+                self.root.after(16, _up, i + 1)
+            else:
+                _alpha(1.0)
+                self._theme_fading = False
+
+        _down()
+
+    def _apply_theme_now(self, theme_id: str, save: bool = True) -> None:
         old_pal = getattr(self, "_theme", get_theme("nvidia_night"))
         pal = set_active_theme(theme_id)
         self._theme = pal
@@ -3026,65 +3240,25 @@ class ClipVaultApp:
         except Exception:
             pass
 
-        # Build color translation map from old palette + baseline hardcoded hexes to new palette
-        cmap: dict[str, str] = {}
-        defaults = {
-            "#212121": pal["bg_surface"],
-            "#242424": pal["bg_surface"],
-            "#1E1E22": pal["bg_surface"],
-            "#202024": pal["bg_surface"],
-            "#181818": pal["bg_base"],
-            "#141416": pal["bg_base"],
-            "#1A1A1D": pal["bg_sidebar"],
-            "#1B1B1E": pal["bg_sidebar"],
-            "#2B2B2B": pal["bg_sidebar"],
-            "#171717": pal["bg_base"],
-            "#2A2A2F": pal["bg_elevated"],
-            "#2E2E2E": pal["bg_elevated"],
-            "#2E2E34": pal["bg_elevated"],
-            "#3A3A3A": pal["bg_hover"],
-            "#34343A": pal["bg_hover"],
-            "#353535": pal["border"],
-            "#323238": pal["border"],
-            "#76B900": pal["accent"],
-            "#5E9400": pal["accent_hover"],
-            "#24360E": pal["accent_soft"],
-            "#0E1703": pal["accent_text"],
-            "#F5F5F7": pal["text_primary"],
-            "#F0F0F0": pal["text_primary"],
-            "#FFFFFF": pal["text_primary"],
-            "#A1A1AA": pal["text_secondary"],
-            "#909090": pal["text_secondary"],
-            "#808080": pal["text_secondary"],
-            "#25252C": pal["bg_elevated"],
-            "#28282E": pal["bg_elevated"],
-            "#32323A": pal["bg_hover"],
-            "#383842": pal["bg_hover"],
-            "#24242A": pal["bg_elevated"],
-            "#CCCCCC": pal["text_primary"],
-            "#E4E4E7": pal["text_primary"],
-            "#8E92A0": pal["text_secondary"],
-            "#A0A0A0": pal["text_secondary"],
-        }
-        for k, v in defaults.items():
-            cmap[k.upper()] = v
-        for key in (
-            "bg_base", "bg_sidebar", "bg_surface", "bg_elevated", "bg_hover",
-            "border", "accent", "accent_hover", "accent_soft", "accent_text",
-            "text_primary", "text_secondary", "danger",
-        ):
-            ov = str(old_pal.get(key, "")).upper()
-            if ov:
-                cmap[ov] = str(pal[key])
-
         try:
             self.root.configure(fg_color=pal["bg_base"])
         except Exception:
             pass
+        for btn in self._theme_cards.values():  # theme preview tiles keep their own colours
+            btn.__dict__["_smc_skip"] = True
         try:
-            self._retheme_widget(self._container, cmap, pal)
+            theme_engine.retheme_tree(
+                self.root, pal, old_pal, skip_children_of=[self._clips_scroll]
+            )
         except Exception:
             pass
+        # widgets that paint themselves on canvases
+        for w in self._iter_widgets(self.root):
+            if isinstance(w, (iOSSwitch, SegmentedPillBar, HotkeyRecorder)):
+                try:
+                    w.apply_palette(pal)
+                except Exception:
+                    pass
         for name in ("player",):
             fr = self._drawer_frames.get(name)
             if fr is not None and hasattr(fr, "apply_palette"):
@@ -3111,13 +3285,14 @@ class ClipVaultApp:
             tpal = THEMES[tid]
             is_cur = tid == pal["id"]
             try:
-                btn.configure(
-                    fg_color=tpal["bg_surface"],
-                    hover_color=tpal["bg_hover"],
-                    text_color=tpal["accent"],
-                    border_width=2 if is_cur else 1,
-                    border_color=tpal["accent"] if is_cur else tpal["border"],
-                )
+                with theme_engine.suspend():
+                    btn.configure(
+                        fg_color=tpal["bg_surface"],
+                        hover_color=tpal["bg_hover"],
+                        text_color=tpal["accent"],
+                        border_width=2 if is_cur else 1,
+                        border_color=tpal["accent"] if is_cur else tpal["border"],
+                    )
             except Exception:
                 pass
         if save:
@@ -3125,27 +3300,15 @@ class ClipVaultApp:
             self._render_clips_grid()
             self.toast.show("Theme Applied ✓", f"{pal['name']} ({pal['mode'].title()})", duration_ms=2000)
 
-    def _retheme_widget(self, w, cmap: dict[str, str], pal: dict) -> None:
-        if w in self._theme_cards.values():
-            return
-        if isinstance(w, (iOSSwitch, SegmentedPillBar, HotkeyRecorder)):
+    def _iter_widgets(self, root):
+        stack = [root]
+        while stack:
+            w = stack.pop()
+            yield w
             try:
-                w.apply_palette(pal)
+                stack.extend(w.winfo_children())
             except Exception:
                 pass
-            return
-        for prop in ("fg_color", "hover_color", "border_color", "text_color", "progress_color", "button_color"):
-            try:
-                cur = w.cget(prop)
-                if isinstance(cur, str) and cur.upper() in cmap:
-                    w.configure(**{prop: cmap[cur.upper()]})
-            except Exception:
-                pass
-        try:
-            for ch in w.winfo_children():
-                self._retheme_widget(ch, cmap, pal)
-        except Exception:
-            pass
 
     def _toggle_explorer_menu(self) -> None:
         if self._var_explorer_ctx.get():
@@ -3336,13 +3499,7 @@ class ClipVaultApp:
             self._row_rec_sub.configure(text="Start / Stop recording", text_color="#909090")
             self._row_rec_btn.configure(text="Start", text_color=self._theme["accent"])
 
-        _slot = self._primary_slot()
-        _hk = (_slot.get("hotkey") or "").upper().replace("+", " + ")
-        _extra = len(self._enabled_slots()) - 1
-        self._row_rep_sub.configure(
-            text=f"Last {self._fmt_secs(_slot['seconds'])}" + (f" · {_hk}" if _hk else "") + (f" · +{_extra} more" if _extra > 0 else ""),
-            text_color="#808080",
-        )
+        self._refresh_replay_row()
         if st.is_replay_active:
             self._row_rep_btn.configure(text="Save", text_color="#E5E5EA")
         else:
@@ -3401,6 +3558,10 @@ class ClipVaultApp:
 
         if ev_type == "recording_started":
             self._rec_started_at = time.time()
+            if self.cfg.toast_notifications:
+                hk = (getattr(self.cfg, "hotkey_record", "") or "").upper().replace("+", " + ")
+                sub = f"Press {hk} again to stop" if hk else "Recording in progress"
+                self._post_ui(lambda s=sub: self.toast.show("Recording started", s, duration_ms=2600))
             return
 
         if ev_type == "folder_clip_removed":
@@ -3418,6 +3579,8 @@ class ClipVaultApp:
                 self.watcher.mark_handled(raw_path)
                 self.tracker.record_clip_saved()
 
+            event_slots = self._take_pending_slot() if ev_type == "replay_saved" else []
+
             def handle_saved() -> None:
                 final_path = Path(raw_path)
                 if ev_type != "folder_clip_detected" and self.cfg.auto_sort_by_game:
@@ -3433,10 +3596,15 @@ class ClipVaultApp:
                 if not is_video_file_ready(final_path):
                     return
                 if ev_type == "replay_saved":
-                    slot_sec = self._take_pending_slot()
-                    if slot_sec:
-                        final_path = self._trim_replay_to_last(final_path, slot_sec)
+                    if event_slots:
+                        # shorter buttons first (cut from the untouched file), then the longest in place
+                        self._derive_replay_clips(final_path, event_slots[1:])
+                        final_path = self._trim_replay_to_last(final_path, event_slots[0])
                 self.watcher.mark_handled(final_path)
+                for _ in range(40):  # the freshly cut file can stay locked for a moment (antivirus / muxer)
+                    if is_video_file_ready(final_path):
+                        break
+                    time.sleep(0.25)
 
                 st = final_path.stat()
                 try:
@@ -3482,9 +3650,16 @@ class ClipVaultApp:
                     if self.cfg.ui_sounds:
                         self._post_ui(lambda: play_ui_sound("save", True))
                     if self.cfg.toast_notifications:
-                        self._post_ui(
-                            lambda g=clean_g: self.toast.show("Clip Saved", f"{g} • {final_path.name}", style="nvidia")
-                        )
+                        if ev_type == "recording_stopped":
+                            self._post_ui(
+                                lambda g=clean_g: self.toast.show(
+                                    "Recording stopped \u2713", f"Saved: {g} \u2022 {final_path.name}", duration_ms=3600
+                                )
+                            )
+                        else:
+                            self._post_ui(
+                                lambda g=clean_g: self.toast.show("Clip Saved", f"{g} • {final_path.name}", style="nvidia")
+                            )
 
                 self._post_ui(lambda rp=str(raw_path): self._prepend_single_clip(new_clip, replace_path=rp))
 
@@ -3633,7 +3808,12 @@ class ClipVaultApp:
             self._click_poll_id = self.root.after(60, self._poll_click_outside)
 
     def _point_in_child_window(self, x: int, y: int) -> bool:
-        """True when (x, y) is inside the Audio card or the Studio window."""
+        """True when (x, y) is inside the Audio card, the Studio window or a toast."""
+        try:
+            if self.toast.contains_point(x, y):
+                return True
+        except Exception:
+            pass
         player = self._drawer_frames.get("player")
         if player is None:
             return False
@@ -3647,6 +3827,13 @@ class ClipVaultApp:
             pass
         return False
 
+    def _hotkey_toggle_record(self) -> None:
+        """Record shortcut: toggles OBS recording; the start / stop toasts come from the OBS bridge events."""
+        if not self.obs.status.connected:
+            self._post_ui(lambda: self.toast.show("Recorder not ready", "Give it a few seconds and try again", duration_ms=2200))
+            return
+        self.obs.toggle_record()
+
     def _register_hotkeys(self) -> None:
         items = []
         if self.cfg.hotkey_overlay:
@@ -3657,7 +3844,7 @@ class ClipVaultApp:
         if getattr(self.cfg, "hotkey_mic_mode", ""):
             items.append((self.cfg.hotkey_mic_mode, lambda: self._post_ui(self._toggle_mic_mode)))
         if getattr(self.cfg, "hotkey_record", ""):
-            items.append((self.cfg.hotkey_record, self.obs.toggle_record))
+            items.append((self.cfg.hotkey_record, self._hotkey_toggle_record))
         if getattr(self.cfg, "hotkey_replay_toggle", ""):
             items.append((self.cfg.hotkey_replay_toggle, self.obs.toggle_replay_buffer))
         if getattr(self.cfg, "hotkey_marker", ""):

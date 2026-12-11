@@ -22,6 +22,7 @@ from core.obs_config import (
     estimate_mb_per_minute,
     read_obs_settings_summary,
 )
+from ui import theme_engine
 from ui.apple_theme import iOSSwitch
 
 _AUDIO_NAMES = {
@@ -107,8 +108,8 @@ class OBSStudioControlPanel(ctk.CTkFrame):
         more.pack(side="right", padx=2)
 
         def show_menu() -> None:
-            m = tk.Menu(self, tearoff=0, bg="#26262B", fg="#F5F5F7", activebackground="#76B900",
-                        activeforeground="#0E1703", bd=0, relief="flat")
+            m = tk.Menu(self, tearoff=0, bg=theme_engine.tc("#26262B"), fg=theme_engine.tc("#F5F5F7"), activebackground=theme_engine.tc("#76B900"),
+                        activeforeground=theme_engine.tc("#0E1703"), bd=0, relief="flat")
             m.add_command(label="Refresh this page", command=self.refresh_state)
             m.add_command(label="Restart the capture engine", command=self.obs.restart_obs)
             try:

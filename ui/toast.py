@@ -8,6 +8,15 @@ from typing import Callable
 from ui.apple_theme import ACCENT, BG_SURFACE, TEXT_PRIMARY, TEXT_SECONDARY, animate_value, apply_win11_glass
 
 
+def mix_hex(a: str, b: str, t: float) -> str:
+    try:
+        ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+        cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02X%02X%02X" % tuple(int(round(x + (y - x) * t)) for x, y in zip(ca, cb))
+    except Exception:
+        return a
+
+
 class ToastNotification:
     """Floating iPhone Dynamic Island Pill HUD with spring morphing, live progress bar & action."""
 
@@ -27,6 +36,8 @@ class ToastNotification:
         self._text_col = TEXT_PRIMARY
         self._sub_col = TEXT_SECONDARY
         self._btn_text_col = "#0E1703"
+        self._anchor_fn = None
+        self._pos = (0, 0)
 
     def apply_palette(self, pal: dict[str, str]) -> None:
         self._accent = pal.get("accent", ACCENT)
@@ -72,6 +83,41 @@ class ToastNotification:
 
         self.root.after(0, _upd)
 
+    def set_anchor(self, fn: Callable[[int, int], tuple[int, int]] | None) -> None:
+        """fn(width, height) -> (x, y) top-left where the toast should sit (centre of the app, etc.)."""
+        self._anchor_fn = fn
+
+    def contains_point(self, x: int, y: int) -> bool:
+        """True when a screen point lies on the visible toast (so clicking it never counts as 'outside')."""
+        win = self._win
+        try:
+            if not win or not win.winfo_exists():
+                return False
+            return (
+                win.winfo_rootx() <= x <= win.winfo_rootx() + win.winfo_width()
+                and win.winfo_rooty() <= y <= win.winfo_rooty() + win.winfo_height()
+            )
+        except Exception:
+            return False
+
+    def _place_xy(self, w: int, h: int) -> tuple[int, int]:
+        win = self._win
+        try:
+            if self._anchor_fn is not None:
+                x, y = self._anchor_fn(w, h)
+            else:
+                raise ValueError
+        except Exception:
+            sw = win.winfo_screenwidth() if win else 1920
+            x, y = sw - w - 24, 24
+        try:
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            x = max(8, min(int(x), sw - w - 8))
+            y = max(8, min(int(y), sh - h - 8))
+        except Exception:
+            pass
+        return int(x), int(y)
+
     def _show_on_ui(
         self,
         title: str,
@@ -82,66 +128,45 @@ class ToastNotification:
         progress: float | None = None,
         style: str = "island",
     ) -> None:
+        """Clean card: accent stripe on the left, centred title + soft subtitle, optional pill action."""
         self._destroy_now()
 
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
 
-        is_nvidia = style == "nvidia"
         bg = self._bg_col
         border = self._border_col
         accent = self._accent
         win.configure(bg=border, padx=1, pady=1)
 
-        if is_nvidia:
-            tk.Frame(win, bg=accent, width=4).pack(side="left", fill="y")
+        tk.Frame(win, bg=accent, width=5).pack(side="left", fill="y")
 
-        inner = tk.Frame(win, bg=bg, padx=16 if is_nvidia else 18, pady=10 if is_nvidia else 11)
+        inner = tk.Frame(win, bg=bg, padx=22, pady=14)
         inner.pack(side="left", fill="both", expand=True)
 
-        header = tk.Frame(inner, bg=bg)
-        header.pack(fill="x")
-
         tk.Label(
-            header,
-            text="◆" if is_nvidia else "●",
-            fg=accent,
-            bg=bg,
-            font=("Segoe UI", 11 if is_nvidia else 10, "bold"),
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Label(
-            header,
-            text=title,
-            fg=TEXT_PRIMARY,
-            bg=bg,
-            font=("Segoe UI", 11, "bold"),
-            anchor="w",
-            justify="left",
-        ).pack(side="left", fill="x", expand=True)
+            inner, text=title, fg=self._text_col, bg=bg, font=("Segoe UI Semibold", 12),
+            justify="center", wraplength=380,
+        ).pack(fill="x")
 
         self._sub_lbl = None
         if subtitle:
             self._sub_lbl = tk.Label(
-                inner,
-                text=subtitle,
-                fg=TEXT_SECONDARY,
-                bg=bg,
-                font=("Segoe UI", 9),
-                anchor="w",
-                justify="left",
+                inner, text=subtitle, fg=self._sub_col, bg=bg, font=("Segoe UI", 10),
+                justify="center", wraplength=380,
             )
             self._sub_lbl.pack(fill="x", pady=(3, 0))
 
         self._prog_bg = None
         self._prog_fill = None
         if progress is not None:
-            pg = tk.Canvas(inner, height=4, bg="#2C2C34", highlightthickness=0, bd=0)
-            pg.pack(fill="x", pady=(8, 0))
+            pg = tk.Canvas(inner, height=4, bg=mix_hex(bg, accent, 0.18), highlightthickness=0, bd=0)
+            pg.pack(fill="x", pady=(10, 0))
             self._prog_bg = pg
             self._prog_fill = pg.create_rectangle(
-                0, 0, int(280 * max(0.0, min(1.0, progress))), 4, fill=ACCENT, outline=""
+                0, 0, int(280 * max(0.0, min(1.0, progress))), 4, fill=accent, outline=""
             )
 
         if action_text and on_action:
@@ -153,59 +178,40 @@ class ToastNotification:
                     pass
 
             btn = tk.Label(
-                inner,
-                text=action_text,
-                fg="#0E1703",
-                bg=ACCENT,
-                font=("Segoe UI", 9, "bold"),
-                padx=12,
-                pady=4,
-                cursor="hand2",
+                inner, text=action_text, fg=self._btn_text_col, bg=accent,
+                font=("Segoe UI", 9, "bold"), padx=16, pady=4, cursor="hand2",
             )
-            btn.pack(anchor="e", pady=(8, 0))
+            btn.pack(pady=(10, 0))
             btn.bind("<Button-1>", _trigger)
             inner.bind("<Button-1>", _trigger)
 
         win.update_idletasks()
-        target_w = max(290 if is_nvidia else 320, win.winfo_reqwidth())
-        target_h = max(44, win.winfo_reqheight())
-        sw = win.winfo_screenwidth()
-        self._target_w = target_w
-        self._target_h = target_h
-
-        if is_nvidia:
-            target_x = sw - target_w - 24
-            start_x = sw + 12
-            win.geometry(f"{target_w}x{target_h}+{start_x}+24")
-        else:
-            start_w, start_h = 156, 30
-            win.geometry(f"{start_w}x{start_h}+{(sw - start_w) // 2}+16")
+        target_w = min(460, max(300, win.winfo_reqwidth()))
+        target_h = max(64, win.winfo_reqheight())
+        self._target_w, self._target_h = target_w, target_h
+        self._win = win
+        tx, ty = self._place_xy(target_w, target_h)
+        rise = 14
+        win.geometry(f"{target_w}x{target_h}+{tx}+{ty + rise}")
         try:
             win.attributes("-alpha", 0.0)
             apply_win11_glass(win.winfo_id(), rounded=True, backdrop="acrylic")
         except Exception:
             pass
+        win.deiconify()
+        self._pos = (tx, ty)
 
-        self._win = win
-
-        def morph_step(p: float) -> None:
+        def step(p: float) -> None:
             if not win.winfo_exists():
                 return
-            if is_nvidia:
-                t = max(0.0, min(1.0, p))
-                cx = int(round(start_x + (target_x - start_x) * t))
-                win.geometry(f"{target_w}x{target_h}+{cx}+24")
-            else:
-                t = max(0.0, min(1.08, p))
-                cw = max(140, int(round(start_w + (target_w - start_w) * t)))
-                ch = max(28, int(round(start_h + (target_h - start_h) * min(1.04, t))))
-                win.geometry(f"{cw}x{ch}+{(sw - cw) // 2}+16")
+            t = max(0.0, min(1.0, p))
+            win.geometry(f"{target_w}x{target_h}+{tx}+{int(round(ty + rise * (1.0 - t)))}")
             try:
-                win.attributes("-alpha", max(0.0, min(1.0, p * 1.35)))
+                win.attributes("-alpha", t)
             except Exception:
                 pass
 
-        animate_value(win, 0.0, 1.0, duration_ms=175, on_step=morph_step, curve="spring", state_token=self._morph_token)
+        animate_value(win, 0.0, 1.0, duration_ms=200, on_step=step, curve="ease_out", state_token=self._morph_token)
 
         if duration_ms > 0:
             if progress is None:
@@ -249,28 +255,19 @@ class ToastNotification:
             self._win = None
             return
 
-        sw = win.winfo_screenwidth()
-        tw, th = max(200, self._target_w), max(36, self._target_h)
-        ew, eh = 136, 26
+        tx, ty = getattr(self, "_pos", (win.winfo_x(), win.winfo_y()))
+        tw, th = self._target_w, self._target_h
 
-        def contract_step(p: float) -> None:
+        def fade_step(p: float) -> None:
             if not win.winfo_exists():
                 return
-            cw = max(120, int(round(tw + (ew - tw) * p)))
-            ch = max(24, int(round(th + (eh - th) * p)))
-            win.geometry(f"{cw}x{ch}+{(sw - cw) // 2}+16")
+            win.geometry(f"{tw}x{th}+{tx}+{int(round(ty + 8 * p))}")
             try:
                 win.attributes("-alpha", max(0.0, 1.0 - p))
             except Exception:
                 pass
 
         animate_value(
-            win,
-            0.0,
-            1.0,
-            duration_ms=125,
-            on_step=contract_step,
-            on_done=self._destroy_now,
-            curve="ease_out",
-            state_token=self._morph_token,
+            win, 0.0, 1.0, duration_ms=140, on_step=fade_step,
+            on_done=self._destroy_now, curve="ease_out", state_token=self._morph_token,
         )

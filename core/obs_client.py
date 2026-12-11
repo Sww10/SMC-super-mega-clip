@@ -787,8 +787,13 @@ class OBSWebSocketClient:
     def save_replay_buffer(self) -> None:
         self._fire("SaveReplayBuffer")
 
-    def restart_replay_buffer(self) -> None:
-        """Stop and start the replay buffer so a new length takes effect (no OBS restart)."""
+    def restart_replay_buffer(self, seconds: int | None = None) -> None:
+        """Stop and start the replay buffer so a new length takes effect (no OBS restart).
+
+        OBS reads RecRBTime / RecRBSize from its *in-memory* profile when the buffer starts, so editing
+        basic.ini alone changes nothing until OBS restarts (that is why a 10 min button kept saving the
+        old 5:03). With `seconds` the new values are pushed into the running OBS first.
+        """
         if not (self._loop and self.status.connected):
             return
 
@@ -796,11 +801,43 @@ class OBSWebSocketClient:
             try:
                 await self._request("StopReplayBuffer")
                 await asyncio.sleep(1.2)
+                if seconds:
+                    secs = max(10, min(3600, int(seconds)))
+                    rb_mb = max(512, min(6144, int((secs / 60.0) * 320)))
+                    for cat in ("SimpleOutput", "AdvOut"):
+                        for key, val in (("RecRB", "true"), ("RecRBTime", str(secs)), ("RecRBSize", str(rb_mb))):
+                            await self._request(
+                                "SetProfileParameter",
+                                {"parameterCategory": cat, "parameterName": key, "parameterValue": val},
+                            )
                 await self._request("StartReplayBuffer")
             except Exception:
                 pass
 
         asyncio.run_coroutine_threadsafe(_cycle(), self._loop)
+
+    def ensure_replay_length(self, seconds: int) -> None:
+        """Once per run: if the running OBS still holds a different buffer length, push the right one."""
+        if not (self._loop and self.status.connected and seconds):
+            return
+
+        async def _check() -> None:
+            try:
+                res = await self._request(
+                    "GetProfileParameter", {"parameterCategory": "AdvOut", "parameterName": "RecRBTime"}
+                )
+                cur = (res or {}).get("parameterValue")
+                if cur is None:
+                    res = await self._request(
+                        "GetProfileParameter", {"parameterCategory": "SimpleOutput", "parameterName": "RecRBTime"}
+                    )
+                    cur = (res or {}).get("parameterValue")
+                if cur is not None and str(cur).strip() != str(int(seconds)):
+                    self.restart_replay_buffer(int(seconds))
+            except Exception:
+                pass
+
+        asyncio.run_coroutine_threadsafe(_check(), self._loop)
 
     def restart_obs(self) -> None:
         """Close running capture engine cleanly and relaunch so profile/INI changes take effect."""

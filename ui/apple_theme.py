@@ -178,6 +178,8 @@ class iOSSwitch(ctk.CTkFrame):
         self._sw_h = height
         self._active_col = active_color
         self._prog = 1.0 if self._var.get() else 0.0
+        self._off_col = "#3A3A44"
+        self._knob_col = "#FFFFFF"
         self._anim_token: dict = {}
 
         # Pick nearest opaque dark canvas backdrop to avoid harsh box edges
@@ -218,6 +220,17 @@ class iOSSwitch(ctk.CTkFrame):
     def apply_palette(self, pal: dict[str, str]) -> None:
         if self._active_col != "#EF4444":
             self._active_col = pal.get("accent", ACCENT_IOS)
+        # off-track: a clear grey that works on both dark and light cards
+        _b, _t = pal.get("bg_hover", "#34343A"), pal.get("text_secondary", "#A1A1AA")
+        try:
+            def _m(a, b, t):
+                ar, ag, ab = (int(a[i:i + 2], 16) for i in (1, 3, 5))
+                br, bg_, bb = (int(b[i:i + 2], 16) for i in (1, 3, 5))
+                return "#%02X%02X%02X" % (round(ar + (br - ar) * t), round(ag + (bg_ - ag) * t), round(ab + (bb - ab) * t))
+
+            self._off_col = _m(_b, _t, 0.40 if pal.get("mode") == "light" else 0.0)
+        except Exception:
+            pass
         try:
             parent_bg = pal.get("bg_surface", BG_SURFACE)
             try:
@@ -265,7 +278,7 @@ class iOSSwitch(ctk.CTkFrame):
         self._canvas.delete("all")
         w, h = self._sw_w, self._sw_h
         pad = 2
-        track_col = lerp_color("#3A3A44", self._active_col, max(0.0, min(1.0, p)))
+        track_col = lerp_color(self._off_col, self._active_col, max(0.0, min(1.0, p)))
         # Draw smooth capsule track
         self._canvas.create_line(
             h / 2, h / 2, w - h / 2, h / 2, fill=track_col, width=h - 2, capstyle=tk.ROUND
@@ -602,6 +615,7 @@ _KEYCODE_NAMES = {
     **{0x60 + i: f"num{i}" for i in range(10)},
     **{0x70 + i: f"f{i + 1}" for i in range(24)},
 }
+_KEYCODE_NAMES.update({0x04: "mouse3", 0x05: "mouse4", 0x06: "mouse5"})  # middle / side buttons
 _POLL_VKS = list(range(0x41, 0x5B)) + list(range(0x30, 0x3A)) + list(_KEYCODE_NAMES.keys())
 
 _U32 = ctypes.windll.user32
@@ -636,8 +650,11 @@ def _vk_to_key_name(keycode: int, keysym: str = "") -> str:
     return ""
 
 
+_MOUSE_LABELS = {"MOUSE3": "🖱 MIDDLE BUTTON", "MOUSE4": "🖱 SIDE BUTTON 1", "MOUSE5": "🖱 SIDE BUTTON 2"}
+
+
 def _format_hotkey_display(hk: str) -> str:
-    parts = [p.strip().upper() for p in (hk or "").split("+") if p.strip()]
+    parts = [_MOUSE_LABELS.get(p.strip().upper(), p.strip().upper()) for p in (hk or "").split("+") if p.strip()]
     return " + ".join(parts) if parts else "Click to bind..."
 
 
@@ -732,7 +749,7 @@ class HotkeyRecorder(ctk.CTkFrame):
     def _refresh_visual(self) -> None:
         if self._listening:
             self._btn.configure(
-                text="⌨ Press keys... (Esc)",
+                text="⌨ Press a key or mouse button… (Esc)",
                 fg_color=self._soft_bg,
                 hover_color=self._soft_bg,
                 border_color=self._accent,
@@ -844,5 +861,5 @@ class HotkeyRecorder(ctk.CTkFrame):
         if mods:
             self._btn.configure(text=" + ".join(m.upper() for m in mods) + " + ...")
         else:
-            self._btn.configure(text="⌨ Press keys... (Esc)")
+            self._btn.configure(text="⌨ Press a key or mouse button… (Esc)")
         self._poll_job = self.after(20, self._poll_keys)

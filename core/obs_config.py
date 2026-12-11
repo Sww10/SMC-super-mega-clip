@@ -272,6 +272,15 @@ def update_obs_replay_duration(seconds: int, mode: str | None = None) -> tuple[b
             "AdvOut": {"RecRB": "true", "RecRBTime": str(secs), "RecRBSize": str(rb_size)},
         },
     )
+    try:  # 1 s keyframes: replay clips can then be cut to the requested length within about a second
+        enc_json = prof / "recordEncoder.json"
+        if enc_json.is_file():
+            data = json.loads(enc_json.read_text(encoding="utf-8"))
+            if int(data.get("keyint_sec", 0) or 0) != 1:
+                data["keyint_sec"] = 1
+                enc_json.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    except Exception:
+        pass
     return True, f"Replay Buffer set to {secs}s ({secs/60:.1f} min)."
 
 
@@ -336,7 +345,7 @@ def apply_obs_quality_settings(
     rc = rate_control.upper() if rate_control.upper() in ("CQP", "CBR", "VBR", "CRF") else "CBR"
     if use_nvenc:
         enc_data["rate_control"] = "CQP" if rc in ("CQP", "CRF") else rc
-        enc_data["keyint_sec"] = 2
+        enc_data["keyint_sec"] = 1
         enc_data["cqp"] = int(cqp)
         enc_data["bitrate"] = int(bitrate_kbps)
         enc_data["preset2"] = nvenc_preset if nvenc_preset in ("p4", "p5", "p6") else "p5"

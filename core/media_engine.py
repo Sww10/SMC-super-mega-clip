@@ -199,6 +199,8 @@ def apply_cached_meta(clip: ClipInfo) -> bool:
     if abs(float(entry.get("mtime", 0)) - clip.created_at) > 0.5 or entry.get("size") != clip.size_bytes:
         return False
 
+    if float(entry.get("duration_sec", 0.0) or 0.0) <= 0.0:
+        return False  # an earlier failed probe: look again
     clip.duration_sec = float(entry.get("duration_sec", 0.0))
     clip.width = int(entry.get("width", 0))
     clip.height = int(entry.get("height", 0))
@@ -374,8 +376,25 @@ def probe_and_thumbnail(clip: ClipInfo) -> ClipInfo:
     finally:
         cap.release()
 
+    if clip.duration_sec <= 0:  # OpenCV could not tell (some remuxed files): ask ffmpeg
+        clip.duration_sec = media_duration_sec(clip.path)
+    if not thumb.is_file() and clip.duration_sec > 0:
+        try:
+            subprocess.run(
+                [
+                    imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-y", "-ss", f"{clip.duration_sec * 0.15:.2f}",
+                    "-i", str(clip.path), "-frames:v", "1", "-vf", "scale=320:180", "-q:v", "4", str(thumb),
+                ],
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+            )
+        except Exception:
+            pass
+
     if thumb.is_file():
         clip.thumb_path = thumb
+
+    if clip.duration_sec <= 0:
+        return clip  # do not cache a failed probe: the next scan tries again
 
     cache = _load_meta_cache()
     with _META_LOCK:
@@ -411,8 +430,13 @@ def _trim_clip_raw(
     end_sec: float,
     output_path: Path,
     lossless: bool = True,
+    seek_pad: float = 0.0,
 ) -> tuple[bool, str]:
-    """Trim a video clip preserving all audio tracks (-map 0) using exact -ss + -t duration."""
+    """Trim a video clip preserving all audio tracks (-map 0) using exact -ss + -t duration.
+
+    `seek_pad` moves only the *seek* later (the length still counts from start_sec): with stream copy, ffmpeg
+    lands on the keyframe at or before the seek point, and a seek placed exactly on a keyframe can fall back to
+    the previous one when the file's timestamps start slightly negative."""
     if end_sec <= start_sec:
         return False, "End time must be greater than start time"
 
@@ -423,7 +447,7 @@ def _trim_clip_raw(
         "-nostdin",
         "-y",
         "-ss",
-        f"{start_sec:.3f}",
+        f"{start_sec + seek_pad:.3f}",
         "-i",
         str(input_path),
         "-t",
@@ -643,16 +667,54 @@ def _verify_audio_kept(source: Path, result: tuple[bool, str], what: str = "Cut"
     return result
 
 
+def media_duration_sec(path: Path) -> float:
+    """Container duration in seconds via `ffmpeg -i` (fast, no thumbnails). 0.0 when unknown."""
+    try:
+        proc = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=15,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return 0.0
+
+
+def find_keyframe_at_or_after(path: Path, t: float, window: float = 4.0) -> float | None:
+    """Time (seconds) of the first video keyframe at or after `t`, or None. Cheap: only keyframes are decoded."""
+    try:
+        proc = subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-skip_frame", "nokey",
+                "-ss", f"{max(0.0, t):.3f}", "-t", f"{window:.1f}", "-copyts", "-i", str(path),
+                "-map", "0:v:0", "-vf", "showinfo", "-an", "-f", "null", "-",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+        )
+        for m in re.finditer(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", proc.stderr or ""):
+            v = float(m.group(1))
+            if v >= t - 0.02:
+                return v
+    except Exception:
+        pass
+    return None
+
+
 def trim_clip(
     input_path: Path,
     start_sec: float,
     end_sec: float,
     output_path: Path,
     lossless: bool = True,
+    seek_pad: float = 0.0,
 ) -> tuple[bool, str]:
     """Trim one range, keeping every audio stream; fails loudly if any stream is lost."""
     return _verify_audio_kept(
-        input_path, _trim_clip_raw(input_path, start_sec, end_sec, output_path, lossless), "Trim"
+        input_path, _trim_clip_raw(input_path, start_sec, end_sec, output_path, lossless, seek_pad), "Trim"
     )
 
 
@@ -1066,6 +1128,9 @@ def wait_and_organize_clip(raw_path: str, clips_dir: str, game_name: str) -> Pat
     stem_clean = re.sub(r"^(?:pythonw|python|obs64|obs32|clipvault|smc)\s*[-•]\s*", "", src.stem, flags=re.IGNORECASE).strip()
     if stem_clean.lower().startswith("replay "):
         stem_clean = stem_clean[7:].strip()
+    _m = re.match(r"^(.+?)\s*[-\u2022]\s*(\d{4}-\d{2}-\d{2}.*)$", stem_clean)
+    if _m and _m.group(1).strip().lower() != pretty.lower() and clean_game_name(_m.group(1).strip()) == "Desktop":
+        stem_clean = _m.group(2).strip()  # "claude - 2026-..." -> "2026-..." (a program name is not a game name)
 
     if stem_clean.lower().startswith(safe_game.lower()):
         new_name = f"{stem_clean}{src.suffix}"

@@ -24,6 +24,7 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
+_MOUSE_VKS = (0x04, 0x05, 0x06)
 
 _SPECIAL_VK = {
     "backspace": 0x08,
@@ -47,6 +48,11 @@ _SPECIAL_VK = {
     "insert": 0x2D,
     "delete": 0x2E,
     "scrolllock": 0x91,
+    # mouse buttons (middle / side "back" / side "forward"): RegisterHotKey cannot take them,
+    # so they are watched by the polling thread instead
+    "mouse3": 0x04,
+    "mouse4": 0x05,
+    "mouse5": 0x06,
     ";": 0xBA,
     "=": 0xBB,
     ",": 0xBC,
@@ -184,7 +190,9 @@ class Win32HotkeyManager:
         callbacks: dict[int, Callable[[], None]] = {}
         failed_fb: list[tuple[int, int, Callable[[], None]]] = []
         for hk_id, mods, vk, cb in self._bindings:
-            if _user32.RegisterHotKey(None, hk_id, mods, vk):
+            if vk in _MOUSE_VKS:
+                failed_fb.append((mods, vk, cb))
+            elif _user32.RegisterHotKey(None, hk_id, mods, vk):
                 callbacks[hk_id] = cb
             else:
                 failed_fb.append((mods, vk, cb))
