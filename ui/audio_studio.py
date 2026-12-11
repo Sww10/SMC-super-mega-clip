@@ -9,10 +9,12 @@ from typing import Callable
 
 import customtkinter as ctk
 
+from ui.themes import get_theme as _P, mix as _mix
+
 from core.media_engine import ClipInfo, extract_audio_waveform, format_duration
 from ui.apple_theme import BG_BASE, BG_ELEVATED, BG_SURFACE, BORDER_SUBTLE, SegmentedPillBar
 
-_TRACK_COLORS = ["#76B900", "#818CF8", "#38BDF8", "#F59E0B", "#EC4899", "#A855F7"]
+_TRACK_COLORS = [_P()["accent"], "#818CF8", "#38BDF8", "#F59E0B", "#EC4899", "#A855F7"]
 
 
 def _parse_mmss(text: str) -> float | None:
@@ -31,8 +33,8 @@ def _parse_mmss(text: str) -> float | None:
         return None
 
 
-class AudioStudioWindow(ctk.CTkToplevel):
-    """Intuitive multi-track timeline editor: drag or enter timestamps to mute/lower any track."""
+class AudioStudioPanel(ctk.CTkFrame):
+    """Docked multi-track audio studio: per-track volume/mute/solo, play-one-track, drag to mute/lower zones."""
 
     def __init__(
         self,
@@ -49,8 +51,9 @@ class AudioStudioWindow(ctk.CTkToplevel):
         on_sync_audio: Callable[[], None],
         on_export_mix: Callable[[], None],
         is_playing_fn: Callable[[], bool],
+        on_close: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(master)
+        super().__init__(master, fg_color=BG_SURFACE, corner_radius=8)
         self.clip = clip
         self.duration_sec = max(1.0, float(duration_sec))
         self.tracks = tracks
@@ -63,6 +66,7 @@ class AudioStudioWindow(ctk.CTkToplevel):
         self.on_sync_audio = on_sync_audio
         self.on_export_mix = on_export_mix
         self.is_playing_fn = is_playing_fn
+        self.on_close = on_close
 
         self._brush_mult = 0.0  # 0.0 = Mute, 0.2 = Lower/Duck
         self._solo_idx: int | None = None
@@ -71,12 +75,6 @@ class AudioStudioWindow(ctk.CTkToplevel):
         self._ruler_canvas: tk.Canvas | None = None
         self._playhead_job: str | None = None
         self._drag_state: dict = {"idx": None, "t0": 0.0, "t1": 0.0}
-
-        self.title(f"Pro Audio Timeline Studio — {clip.name}")
-        self.geometry("1020x580")
-        self.minsize(820, 440)
-        self.configure(fg_color=BG_BASE)
-        self.attributes("-topmost", True)
 
         self._build_ui()
         self._load_waveforms_async()
@@ -95,138 +93,64 @@ class AudioStudioWindow(ctk.CTkToplevel):
         return self.track_labels.get(str(idx), tr.get("title", f"Track {idx + 1}"))
 
     def _build_ui(self) -> None:
-        # Top Header & Primary Actions
-        top = ctk.CTkFrame(self, fg_color=BG_SURFACE, height=54, corner_radius=0)
-        top.pack(fill="x")
-        top.pack_propagate(False)
+        # One compact toolbar: title | zone tools | export
+        tools = ctk.CTkFrame(self, fg_color="transparent", height=40)
+        tools.pack(fill="x", padx=10, pady=(8, 2))
 
         ctk.CTkLabel(
-            top,
-            text="🎛 Pro Audio Timeline Studio",
-            font=("Segoe UI", 15, "bold"),
-            text_color="#F5F5F7",
-        ).pack(side="left", padx=(16, 10))
-
-        ctk.CTkLabel(
-            top,
-            text="Drag across any audio track to silence/lower that part (e.g. 01:00 → 02:00)",
-            font=("Segoe UI", 11),
-            text_color="#A1A1AA",
-        ).pack(side="left", padx=6)
+            tools, text="🎛 Audio Studio", font=("Segoe UI", 13, "bold"), text_color=_P()["text_primary"]
+        ).pack(side="left", padx=(2, 12))
 
         ctk.CTkButton(
-            top,
-            text="💾 Export MP4 Mix",
-            width=145,
-            height=32,
-            fg_color="#76B900",
-            hover_color="#5E9400",
-            text_color="#0E1703",
-            font=("Segoe UI", 12, "bold"),
+            tools, text="✕", width=28, height=28, fg_color="transparent", hover_color=_P()["bg_hover"],
+            text_color=_P()["text_secondary"], font=("Segoe UI", 12, "bold"), command=self._handle_close,
+        ).pack(side="right", padx=(2, 0))
+
+        ctk.CTkButton(
+            tools, text="💾 Save mix as MP4", width=130, height=28, fg_color=_P()["accent"],
+            hover_color=_P()["accent_hover"], text_color=_P()["accent_text"], font=("Segoe UI", 11, "bold"),
             command=self._handle_export,
-        ).pack(side="right", padx=(6, 14), pady=11)
+        ).pack(side="right", padx=(6, 4))
 
-        self._play_btn = ctk.CTkButton(
-            top,
-            text="⏸ Pause" if self.is_playing_fn() else "▶ Preview Mix",
-            width=118,
-            height=32,
-            fg_color="#2C4212",
-            hover_color="#3D5C1A",
-            text_color="#A3E635",
-            font=("Segoe UI", 11, "bold"),
-            command=self._handle_play,
-        )
-        self._play_btn.pack(side="right", padx=4, pady=11)
+        ctk.CTkButton(
+            tools, text="✕ Clear zones", width=96, height=28, fg_color=_P()["bg_elevated"],
+            hover_color="#7F1D1D", text_color="#FCA5A5", font=("Segoe UI", 11),
+            command=self._clear_all_zones,
+        ).pack(side="right", padx=4)
 
-        # Quick Precision Tools Bar
-        tools = ctk.CTkFrame(self, fg_color="#1B1B1F", height=48, corner_radius=0)
-        tools.pack(fill="x", padx=12, pady=(8, 4))
-        tools.pack_propagate(False)
-
-        SegmentedPillBar(
-            tools,
-            options=["🔇 Mute (0%)", "🔉 Lower (20%)"],
-            initial="🔇 Mute (0%)",
-            on_change=lambda v: setattr(self, "_brush_mult", 0.0 if "Mute" in v else 0.2),
-            height=30,
-        ).pack(side="left", padx=(8, 12), pady=9)
-
-        names = [f"T{i + 1}: {self._track_display_name(i, tr)}" for i, tr in enumerate(self.tracks)]
-        self._target_track_var = ctk.StringVar(value=names[1] if len(names) > 1 else (names[0] if names else "T1"))
-        ctk.CTkOptionMenu(
-            tools,
-            variable=self._target_track_var,
-            values=names or ["T1"],
-            width=155,
-            height=28,
-            fg_color=BG_ELEVATED,
-            button_color="#3A3A44",
-            font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(
+            tools, text="Drag across a track to silence that part  ·  right-click a silenced part to bring it back",
+            font=("Segoe UI", 11), text_color=_P()["text_secondary"],
         ).pack(side="left", padx=4)
 
-        ctk.CTkLabel(tools, text="From:", font=("Segoe UI", 11), text_color="#A1A1AA").pack(side="left", padx=(8, 3))
-        self._ent_from = ctk.CTkEntry(tools, width=62, height=28, fg_color=BG_BASE, border_color=BORDER_SUBTLE)
-        self._ent_from.insert(0, format_duration(self.get_current_sec()))
-        self._ent_from.pack(side="left", padx=2)
-
-        ctk.CTkLabel(tools, text="To:", font=("Segoe UI", 11), text_color="#A1A1AA").pack(side="left", padx=(6, 3))
-        self._ent_to = ctk.CTkEntry(tools, width=62, height=28, fg_color=BG_BASE, border_color=BORDER_SUBTLE)
-        self._ent_to.insert(0, format_duration(min(self.duration_sec, self.get_current_sec() + 10.0)))
-        self._ent_to.pack(side="left", padx=2)
-
-        ctk.CTkButton(
-            tools,
-            text="+ Cut Audio Zone",
-            width=124,
-            height=28,
-            fg_color="#5A4212",
-            hover_color="#785818",
-            text_color="#FDE68A",
-            font=("Segoe UI", 11, "bold"),
-            command=self._add_manual_zone,
-        ).pack(side="left", padx=(8, 4))
-
-        ctk.CTkButton(
-            tools,
-            text="✕ Clear Zones",
-            width=96,
-            height=28,
-            fg_color="#2A2A2F",
-            hover_color="#7F1D1D",
-            text_color="#FCA5A5",
-            font=("Segoe UI", 11),
-            command=self._clear_all_zones,
-        ).pack(side="right", padx=8)
-
         # Shared Ruler Row aligned right above Lanes
-        ruler_row = ctk.CTkFrame(self, fg_color="#18181B", height=26, corner_radius=0)
-        ruler_row.pack(fill="x", padx=12, pady=(4, 0))
+        ruler_row = ctk.CTkFrame(self, fg_color=_P()["bg_sidebar"], height=26, corner_radius=0)
+        ruler_row.pack(fill="x", padx=10, pady=(4, 0))
         ruler_row.pack_propagate(False)
         ctk.CTkLabel(
             ruler_row,
             text="AUDIO TRACKS",
-            width=210,
+            width=232,
             font=("Segoe UI", 10, "bold"),
-            text_color="#7A7A85",
+            text_color=_P()["text_secondary"],
             anchor="w",
         ).pack(side="left", padx=(10, 8))
-        self._ruler_canvas = tk.Canvas(ruler_row, height=26, bg="#18181B", highlightthickness=0, bd=0, cursor="hand2")
+        self._ruler_canvas = tk.Canvas(ruler_row, height=26, bg=_P()["bg_sidebar"], highlightthickness=0, bd=0, cursor="hand2")
         self._ruler_canvas.pack(side="left", fill="both", expand=True)
         self._ruler_canvas.bind("<Configure>", lambda _e: self._draw_ruler())
         self._ruler_canvas.bind("<Button-1>", self._on_ruler_click)
         self._ruler_canvas.bind("<B1-Motion>", self._on_ruler_click)
 
         # Scrollable Track Lanes Container
-        self._lanes_scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self._lanes_scroll.pack(fill="both", expand=True, padx=12, pady=(4, 6))
+        self._lanes_scroll = ctk.CTkFrame(self, fg_color="transparent")
+        self._lanes_scroll.pack(fill="x", padx=10, pady=(2, 4))
         self._build_track_lanes()
 
         # Active Mute/Duck Zones Summary Pills at Bottom
         self._zones_bar = ctk.CTkScrollableFrame(
-            self, fg_color=BG_SURFACE, height=44, orientation="horizontal", corner_radius=8
+            self, fg_color=_P()["bg_sidebar"], height=40, orientation="horizontal", corner_radius=8
         )
-        self._zones_bar.pack(fill="x", padx=12, pady=(0, 10))
+        self._zones_bar.pack(fill="x", padx=10, pady=(0, 10))
         self._render_zone_pills()
 
     def _build_track_lanes(self) -> None:
@@ -236,44 +160,40 @@ class AudioStudioWindow(ctk.CTkToplevel):
             row = ctk.CTkFrame(
                 self._lanes_scroll, fg_color=BG_SURFACE, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
             )
-            row.pack(fill="x", pady=4)
+            row.pack(fill="x", pady=2)
 
             # Left Track Header (196px)
-            hdr = ctk.CTkFrame(row, fg_color="#1C1C20", width=204, corner_radius=6)
+            hdr = ctk.CTkFrame(row, fg_color=_P()["bg_surface"], width=226, height=54, corner_radius=6)
             hdr.pack(side="left", fill="y", padx=4, pady=4)
             hdr.pack_propagate(False)
 
             top_h = ctk.CTkFrame(hdr, fg_color="transparent")
             top_h.pack(fill="x", padx=6, pady=(6, 2))
-            tk.Canvas(top_h, width=8, height=8, bg="#1C1C20", highlightthickness=0).pack(side="left", padx=(0, 4))
+            tk.Canvas(top_h, width=8, height=8, bg=_P()["bg_surface"], highlightthickness=0).pack(side="left", padx=(0, 4))
             dot_cv = top_h.winfo_children()[-1]
             dot_cv.create_oval(1, 1, 7, 7, fill=color, outline="")
 
             t_name = self._track_display_name(idx, tr)
             ctk.CTkLabel(
-                top_h, text=f"T{idx + 1} • {t_name}"[:20], font=("Segoe UI", 11, "bold"), text_color="#F5F5F7"
+                top_h, text=f"{t_name}"[:14], font=("Segoe UI", 11, "bold"), text_color=_P()["text_primary"]
             ).pack(side="left")
 
             st = self.track_controls[idx]["state"] if idx < len(self.track_controls) else {"gain": 1.0, "muted": False}
 
-            solo_btn = ctk.CTkButton(
-                top_h,
-                text="S",
-                width=24,
-                height=22,
-                fg_color="#2A2A32",
-                hover_color="#3B3B48",
-                text_color="#FDE68A" if self._solo_idx == idx else "#A1A1AA",
-                font=("Segoe UI", 10, "bold"),
+            solo_btn = None
+            only_btn = ctk.CTkButton(
+                top_h, text="▶", width=24, height=22, fg_color=_P()["accent_soft"], hover_color=_P()["accent_hover"],
+                text_color=_P()["accent"], font=("Segoe UI", 10, "bold"),
+                command=lambda i=idx: self._play_only(i),
             )
-            solo_btn.pack(side="right", padx=(2, 0))
+            only_btn.pack(side="right", padx=(2, 0))
 
             mute_btn = ctk.CTkButton(
                 top_h,
                 text="🔇" if st["muted"] else "🔊",
                 width=26,
                 height=22,
-                fg_color="#7F1D1D" if st["muted"] else "#2A2A32",
+                fg_color="#7F1D1D" if st["muted"] else _P()["bg_elevated"],
                 font=("Segoe UI", 10),
             )
             mute_btn.pack(side="right", padx=2)
@@ -281,7 +201,7 @@ class AudioStudioWindow(ctk.CTkToplevel):
             bot_h = ctk.CTkFrame(hdr, fg_color="transparent")
             bot_h.pack(fill="x", padx=6, pady=(2, 6))
             pct_lbl = ctk.CTkLabel(
-                bot_h, text="0%" if st["muted"] else f"{int(round(st['gain'] * 100))}%", width=36, font=("Segoe UI", 10), text_color="#A1A1AA"
+                bot_h, text="0%" if st["muted"] else f"{int(round(st['gain'] * 100))}%", width=36, font=("Segoe UI", 10), text_color=_P()["text_secondary"]
             )
             sl = ctk.CTkSlider(
                 bot_h, from_=0, to=200, width=140, progress_color=color, button_color=color
@@ -297,7 +217,7 @@ class AudioStudioWindow(ctk.CTkToplevel):
                 s_ref["muted"] = not s_ref["muted"]
                 mb.configure(
                     text="🔇" if s_ref["muted"] else "🔊",
-                    fg_color="#7F1D1D" if s_ref["muted"] else "#2A2A32",
+                    fg_color="#7F1D1D" if s_ref["muted"] else _P()["bg_elevated"],
                 )
                 lbl.configure(text="0%" if s_ref["muted"] else f"{int(round(sl_ref.get()))}%")
                 self.on_sync_audio()
@@ -307,12 +227,11 @@ class AudioStudioWindow(ctk.CTkToplevel):
 
             sl.configure(command=on_sl)
             mute_btn.configure(command=on_mute)
-            solo_btn.configure(command=on_solo)
             sl.pack(side="left", fill="x", expand=True)
             pct_lbl.pack(side="right")
 
             # Right Interactive Waveform Canvas
-            cv = tk.Canvas(row, height=64, bg="#131317", highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
+            cv = tk.Canvas(row, height=54, bg=_P()["timeline_bg"], highlightthickness=0, bd=0, cursor="sb_h_double_arrow")
             cv.pack(side="left", fill="both", expand=True, padx=(4, 6), pady=4)
             cv.bind("<Configure>", lambda _e, i=idx: self._draw_lane(i))
             cv.bind("<ButtonPress-1>", lambda ev, i=idx: self._on_lane_press(ev, i))
@@ -327,10 +246,18 @@ class AudioStudioWindow(ctk.CTkToplevel):
                     "color": color,
                     "mute_btn": mute_btn,
                     "solo_btn": solo_btn,
+                    "only_btn": only_btn,
                     "pct_lbl": pct_lbl,
                     "slider": sl,
                 }
             )
+
+    def _play_only(self, idx: int) -> None:
+        """Hear just this track: solo it and start playback."""
+        if self._solo_idx != idx:
+            self._toggle_solo(idx)
+        if not self.is_playing_fn():
+            self.on_toggle_play()
 
     def _toggle_solo(self, idx: int) -> None:
         if self._solo_idx == idx:
@@ -338,8 +265,8 @@ class AudioStudioWindow(ctk.CTkToplevel):
             for i, lc in enumerate(self._lane_canvases):
                 st = self.track_controls[i]["state"]
                 st["muted"] = False
-                lc["mute_btn"].configure(text="🔊", fg_color="#2A2A32")
-                lc["solo_btn"].configure(fg_color="#2A2A32", text_color="#A1A1AA")
+                lc["mute_btn"].configure(text="🔊", fg_color=_P()["bg_elevated"])
+                lc["only_btn"].configure(fg_color=_P()["accent_soft"], text_color=_P()["accent"])
                 lc["pct_lbl"].configure(text=f"{int(round(st['gain'] * 100))}%")
         else:
             self._solo_idx = idx
@@ -347,11 +274,13 @@ class AudioStudioWindow(ctk.CTkToplevel):
                 st = self.track_controls[i]["state"]
                 is_m = i != idx
                 st["muted"] = is_m
-                lc["mute_btn"].configure(text="🔇" if is_m else "🔊", fg_color="#7F1D1D" if is_m else "#2A2A32")
-                lc["solo_btn"].configure(
-                    fg_color="#5A4212" if i == idx else "#2A2A32",
-                    text_color="#FDE68A" if i == idx else "#A1A1AA",
-                )
+                lc["mute_btn"].configure(text="🔇" if is_m else "🔊", fg_color="#7F1D1D" if is_m else _P()["bg_elevated"])
+                ob = lc.get("only_btn")
+                if ob is not None:
+                    ob.configure(
+                        fg_color=_P()["accent"] if i == idx else _P()["accent_soft"],
+                        text_color=_P()["accent_text"] if i == idx else _P()["accent"],
+                    )
                 lc["pct_lbl"].configure(text="0%" if is_m else f"{int(round(st['gain'] * 100))}%")
         self.on_sync_audio()
 
@@ -382,8 +311,6 @@ class AudioStudioWindow(ctk.CTkToplevel):
             return
         t = self._x_to_sec(self._ruler_canvas, ev.x)
         self.on_seek(t)
-        self._ent_from.delete(0, "end")
-        self._ent_from.insert(0, format_duration(t))
         self._draw_all_lanes()
 
     def _on_lane_press(self, ev, idx: int) -> None:
@@ -410,8 +337,6 @@ class AudioStudioWindow(ctk.CTkToplevel):
         if e - s < 0.35:
             # Single click seeks playhead cleanly
             self.on_seek(s)
-            self._ent_from.delete(0, "end")
-            self._ent_from.insert(0, format_duration(s))
             self._draw_all_lanes()
             return
         self._add_region_to_track(idx, s, e, self._brush_mult)
@@ -426,20 +351,6 @@ class AudioStudioWindow(ctk.CTkToplevel):
             self.on_sync_audio()
             self._draw_lane(idx)
             self._render_zone_pills()
-
-    def _add_manual_zone(self) -> None:
-        s = _parse_mmss(self._ent_from.get())
-        e = _parse_mmss(self._ent_to.get())
-        if s is None or e is None or e <= s + 0.1:
-            return
-        sel = self._target_track_var.get()
-        idx = 0
-        if sel.startswith("T"):
-            try:
-                idx = max(0, min(len(self.tracks) - 1, int(sel.split(":")[0][1:]) - 1))
-            except ValueError:
-                idx = 0
-        self._add_region_to_track(idx, s, min(self.duration_sec, e), self._brush_mult)
 
     def _add_region_to_track(self, idx: int, s: float, e: float, mult: float) -> None:
         regs = self.track_regions.setdefault(idx, [])
@@ -508,7 +419,7 @@ class AudioStudioWindow(ctk.CTkToplevel):
                 self._zones_bar,
                 text="No audio mute zones yet — drag on any track above (or set From/To timestamps) to silence specific moments.",
                 font=("Segoe UI", 11),
-                text_color="#80808D",
+                text_color=_P()["text_secondary"],
             ).pack(side="left", padx=10, pady=6)
 
     def _draw_ruler(self) -> None:
@@ -522,8 +433,8 @@ class AudioStudioWindow(ctk.CTkToplevel):
             frac = i / steps
             x = max(16, min(w - 18, int(frac * w)))
             sec = frac * self.duration_sec
-            cv.create_line(x, 16, x, 26, fill="#4B4B57", width=1)
-            cv.create_text(x, 8, text=format_duration(sec), fill="#A1A1AA", font=("Segoe UI", 8))
+            cv.create_line(x, 16, x, 26, fill=_P()["border"], width=1)
+            cv.create_text(x, 8, text=format_duration(sec), fill=_P()["text_secondary"], font=("Segoe UI", 8))
 
     def _draw_all_lanes(self) -> None:
         for i in range(len(self._lane_canvases)):
@@ -543,7 +454,7 @@ class AudioStudioWindow(ctk.CTkToplevel):
 
         # Waveform
         peaks = self._waveforms.get(idx) or []
-        cv.create_line(0, mid, w, mid, fill="#27272E", width=1)
+        cv.create_line(0, mid, w, mid, fill=_P()["border"], width=1)
         if peaks:
             n = len(peaks)
             bar_count = max(40, min(n, w // 4))
@@ -576,19 +487,33 @@ class AudioStudioWindow(ctk.CTkToplevel):
 
         # Live Playhead
         px = self._sec_to_x(cv, self.get_current_sec())
-        cv.create_line(px, 0, px, h, fill="#FFFFFF", width=2)
+        cv.create_line(px, 0, px, h, fill="#FFFFFF", width=2, tags="ph")
 
     def _tick_playhead(self) -> None:
         if not self.winfo_exists():
             return
-        self._play_btn.configure(text="⏸ Pause" if self.is_playing_fn() else "▶ Preview Mix")
-        self._draw_all_lanes()
-        self._playhead_job = self.after(120, self._tick_playhead)
+        try:
+            for info in self._lane_canvases:
+                cv = info["canvas"]
+                px = self._sec_to_x(cv, self.get_current_sec())
+                h = max(48, cv.winfo_height())
+                if cv.find_withtag("ph"):
+                    cv.coords("ph", px, 0, px, h)
+                else:
+                    self._draw_lane(info["idx"])
+        except Exception:
+            pass
+        self._playhead_job = self.after(80, self._tick_playhead)
 
     def _handle_play(self) -> None:
         self.on_toggle_play()
-        self._play_btn.configure(text="⏸ Pause" if self.is_playing_fn() else "▶ Preview Mix")
 
     def _handle_export(self) -> None:
-        self.destroy()
         self.on_export_mix()
+
+    def _handle_close(self) -> None:
+        if self.on_close:
+            self.on_close()
+
+
+AudioStudioWindow = AudioStudioPanel  # old name kept for imports

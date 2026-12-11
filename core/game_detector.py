@@ -24,6 +24,10 @@ IGNORED_EXES = {
     "textinputhost", "widgets", "runtimebroker", "dllhost",
     "nvidia overlay", "nvcontainer", "dwm", "taskmgr", "cmd", "powershell", "pwsh",
     "windowsterminal", "code", "conhost", "smartscreen", "lockapp", "svchost",
+    # overlays / helper tools that sit on top of games (never the game itself)
+    "ultimatecrosshairpro", "ultimatecrosshairoverlay", "wallpaper64", "wallpaper32",
+    "steelseriessonar", "steelseriesgg", "steelseriesengine3core", "msiafterburner", "rtss",
+    "overwolf", "overwolfbrowser", "medal", "nvidia share", "gamebar", "gamebarftserver",
 }
 
 KNOWN_GAMES: dict[str, str] = {

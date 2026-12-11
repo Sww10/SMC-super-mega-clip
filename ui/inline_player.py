@@ -166,6 +166,9 @@ def _set_pid_audio_volume(pid: int, volume_0_to_100: float, muted: bool) -> None
         pass
 
 
+from .widgets_extra import attach_tip  # noqa: E402
+
+
 class InlinePlayerPanel(ctk.CTkFrame):
     """Thread-safe embedded MPC-HC player with multi-track audio mixer, trim, Drive & Discord share."""
 
@@ -219,6 +222,15 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._is_fullscreen = False
         self._is_pip = False
         self._tracks_visible = False
+        self._cinema = False
+        self._video_revealed = True
+        self._reveal_job = None
+        self._scrubbing = False
+        self._scrub_job = None
+        self._scrub_target = None
+        self._scrub_sent = -1.0
+        self._tracks_panel = None
+        self._track_rows: list[dict] = []
         self._tracks_pinned = False
         self._tracks_popover: tk.Toplevel | None = None
         self._trim_expanded = False
@@ -228,6 +240,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._track_regions: dict[int, list[tuple[float, float, float]]] = {}
         self._audio_studio_win: AudioStudioWindow | None = None
         self._cut_segments: list[tuple[float, float]] = []
+        self._open_start: float | None = None  # Start pressed, End not pressed yet
+        self._sel_seg: int | None = None
         self._last_time_text = ""
         self._speed_steps = [0.5, 1.0, 1.5, 2.0]
         self._speed_idx = 1
@@ -310,19 +324,21 @@ class InlinePlayerPanel(ctk.CTkFrame):
             command=lambda: self._navigate_adjacent(1),
         ).pack(side="left", padx=(2, 6), pady=9)
 
-        ctk.CTkButton(
+        snap_b = ctk.CTkButton(
             self._top_bar,
-            text="📸 Snap",
-            width=64,
+            text="📸 Photo",
+            width=72,
             height=30,
             fg_color=pal["bg_elevated"],
             hover_color=pal["bg_hover"],
             text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._snap_current_frame,
-        ).pack(side="right", padx=(2, 10), pady=9)
+        )
+        snap_b.pack(side="right", padx=(2, 10), pady=9)
+        attach_tip(snap_b, "Save the current frame as a picture (also copied, ready to paste)")
 
-        ctk.CTkButton(
+        drive_b = ctk.CTkButton(
             self._top_bar,
             text="☁ Drive",
             width=66,
@@ -332,31 +348,37 @@ class InlinePlayerPanel(ctk.CTkFrame):
             text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._upload_to_drive,
-        ).pack(side="right", padx=2, pady=9)
+        )
+        drive_b.pack(side="right", padx=2, pady=9)
+        attach_tip(drive_b, "Upload this clip to your Google Drive")
 
-        ctk.CTkButton(
+        disc_b = ctk.CTkButton(
             self._top_bar,
             text="💬 Discord",
-            width=78,
+            width=84,
             height=30,
             fg_color="#313358",
             hover_color="#4752C4",
             text_color="#E0E4FF",
             font=("Segoe UI", 11, "bold"),
             command=self._export_discord_menu,
-        ).pack(side="right", padx=2, pady=9)
+        )
+        disc_b.pack(side="right", padx=2, pady=9)
+        attach_tip(disc_b, "Shrink the clip under Discord's upload limit and copy it, ready to paste")
 
-        ctk.CTkButton(
+        copy_b = ctk.CTkButton(
             self._top_bar,
-            text="📋 MP4",
-            width=64,
+            text="📋 Copy",
+            width=70,
             height=30,
             fg_color=pal["bg_elevated"],
             hover_color=pal["bg_hover"],
             text_color=pal["text_primary"],
             font=("Segoe UI", 11, "bold"),
             command=self._copy_clip_as_mp4,
-        ).pack(side="right", padx=2, pady=9)
+        )
+        copy_b.pack(side="right", padx=2, pady=9)
+        attach_tip(copy_b, "Copy the video file — then paste it (Ctrl+V) in Discord, WhatsApp, etc.")
 
         self._title_lbl = ctk.CTkLabel(
             self._top_bar,
@@ -367,7 +389,12 @@ class InlinePlayerPanel(ctk.CTkFrame):
         )
         self._title_lbl.pack(side="left", fill="x", expand=True, padx=4)
 
-        self._video_box = ctk.CTkFrame(self, fg_color="#050505", corner_radius=8)
+        # The stage takes all spare space; the video box inside it is sized to the clip's real
+        # aspect ratio, so the picture fills it (no huge black bars above and below).
+        self._stage = ctk.CTkFrame(self, fg_color="transparent")
+        self._video_box = ctk.CTkFrame(self._stage, fg_color="#050505", corner_radius=8)
+        self._video_box.pack_propagate(False)
+        self._video_box.grid_propagate(False)
 
         # Hidden dummy containers kept for backwards internal cleanup refs; real Audio UI uses floating Medal popover
         self._tracks_drawer = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8, height=1)
@@ -375,15 +402,17 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
         # 1) Visual Filmstrip + Ruler + Multi-Track Waveform Timeline Bar (bottom-most dock)
         self._tl_box = ctk.CTkFrame(self, fg_color=pal["timeline_bg"], corner_radius=8)
-        self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-
         self._timeline = TimelineBar(
             self._tl_box,
             on_seek=self._on_timeline_seek,
             on_range_change=self._on_range_changed,
             on_hover_time=self._on_timeline_hover,
             on_hover_leave=self._hide_scrub_preview,
-            height=78,
+            on_segments_change=self._on_segments_dragged,
+            on_segment_select=self._select_segment,
+            on_scrub=self._on_timeline_scrub,
+            on_scrub_end=self._on_timeline_scrub_end,
+            height=96,
             bg=pal["timeline_bg"],
         )
         self._timeline.set_palette(pal)
@@ -391,189 +420,76 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
         self._cuts_bar = ctk.CTkFrame(self._tl_box, fg_color="transparent", height=28)
 
-        # 2) Collapsible Trim Controls Drawer (toggled via '✂ Trim' button — clean by default like Medal)
+        # 2) ONE toolbar: transport | cutting | save.  (The old second "trim drawer" row is gone;
+        #    the hidden frame below only keeps legacy references alive.)
         self._trim_drawer = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8)
-        trim_inner = ctk.CTkFrame(self._trim_drawer, fg_color="transparent")
-        trim_inner.pack(fill="x", padx=10, pady=6)
+        self._range_lbl = ctk.CTkLabel(self._trim_drawer, text="", font=("Segoe UI", 10), text_color=pal["accent"])
 
-        ctk.CTkButton(
-            trim_inner,
-            text="I • Start",
-            width=66,
-            height=28,
-            fg_color=pal["accent_soft"],
-            hover_color=pal["accent"],
-            text_color=pal["accent"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._mark_start,
-        ).pack(side="left", padx=(0, 4))
-
-        ctk.CTkButton(
-            trim_inner,
-            text="O • End",
-            width=66,
-            height=28,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["accent_secondary"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._mark_end,
-        ).pack(side="left", padx=4)
-
-        ctk.CTkButton(
-            trim_inner,
-            text="+ Cut (N)",
-            width=76,
-            height=28,
-            fg_color="#5A4212",
-            hover_color="#785818",
-            text_color="#FDE68A",
-            font=("Segoe UI", 11, "bold"),
-            command=self._add_cut_segment,
-        ).pack(side="left", padx=4)
-
-        self._clear_cuts_btn = ctk.CTkButton(
-            trim_inner,
-            text="✕ Clear",
-            width=64,
-            height=28,
-            fg_color=pal["bg_elevated"],
-            hover_color="#7F1D1D",
-            text_color=pal["text_secondary"],
-            font=("Segoe UI", 10, "bold"),
-            command=self._clear_cut_segments,
-        )
-        self._clear_cuts_btn.pack(side="left", padx=4)
-
-        self._range_lbl = ctk.CTkLabel(
-            trim_inner,
-            text="Active: 00:00 → 00:00",
-            font=("Segoe UI", 11, "bold"),
-            text_color=pal["accent"],
-        )
-        self._range_lbl.pack(side="left", padx=12)
-
-        self._trim_btn = ctk.CTkButton(
-            trim_inner,
-            text="✂ Save MP4",
-            width=102,
-            height=28,
-            fg_color=pal["accent"],
-            hover_color=pal["accent_hover"],
-            text_color=pal["accent_text"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._do_trim,
-        )
-        self._trim_btn.pack(side="right", padx=(6, 0))
-
-        self._replace_var = ctk.BooleanVar(value=False)
-        iOSSwitch(
-            trim_inner,
-            text="Overwrite",
-            variable=self._replace_var,
-            width=36,
-            height=20,
-            active_color="#EF4444",
-        ).pack(side="right", padx=8)
-
-        # 3) Medal-Style Center Transport Bar (Trim Toggle + Bookmark | -5s Play +5s | Audio Popover)
-        self._ctrl_bar = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8, height=42)
-        self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+        self._ctrl_bar = ctk.CTkFrame(self, fg_color=pal["bg_surface"], corner_radius=8, height=46)
         self._ctrl_bar.pack_propagate(False)
         ctrl = self._ctrl_bar
 
+        def tb_btn(parent, text, command, width, kind="neutral"):
+            colors = {
+                "neutral": (pal["bg_elevated"], pal["bg_hover"], pal["text_primary"]),
+                "accent": (pal["accent"], pal["accent_hover"], pal["accent_text"]),
+                "cut": (pal["accent_soft"], pal["accent"], pal["accent"]),
+                "mark": ("#3A2F0D", "#5A4712", "#FBBF24"),
+                "quiet": ("transparent", pal["bg_hover"], pal["text_secondary"]),
+            }[kind]
+            btn = ctk.CTkButton(
+                parent, text=text, width=width, height=30, corner_radius=8,
+                fg_color=colors[0], hover_color=colors[1], text_color=colors[2],
+                font=("Segoe UI", 11, "bold"), command=command,
+            )
+            return btn
+
+        def divider(parent):
+            ctk.CTkFrame(parent, width=1, height=22, fg_color=pal["border"]).pack(side="left", padx=8)
+
         left_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
-        left_ctrl.pack(side="left", padx=8, pady=5)
+        left_ctrl.pack(side="left", padx=(8, 0), pady=7)
 
-        self._trim_toggle_btn = ctk.CTkButton(
-            left_ctrl,
-            text="✂ Trim",
-            width=74,
-            height=30,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["text_primary"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._toggle_trim_drawer,
-        )
-        self._trim_toggle_btn.pack(side="left", padx=(0, 5))
-
-        ctk.CTkButton(
-            left_ctrl,
-            text="★ Mark (M)",
-            width=84,
-            height=30,
-            fg_color="#3A2F0D",
-            hover_color="#5A4712",
-            text_color="#FBBF24",
-            font=("Segoe UI", 11, "bold"),
-            command=self._add_current_marker,
-        ).pack(side="left", padx=(0, 8))
-
-        self._status_lbl = ctk.CTkLabel(
-            left_ctrl, text="", font=("Segoe UI", 11, "bold"), text_color=pal["accent"]
-        )
-        self._status_lbl.pack(side="left", padx=4)
+        # (play / ±5s live in the video bar right under the picture; this stays as an unseen ref)
+        self._play_btn = tb_btn(left_ctrl, "\u25b6", self._toggle_play, 44, "accent")
+        self._cut_btn = tb_btn(left_ctrl, "\u2702  Start cut", self._cut_toggle, 112, "cut")
+        self._cut_btn.pack(side="left", padx=2)
+        attach_tip(self._cut_btn, "Click once where the part you want to keep begins, move on, click again where it ends  (keys: I / O)")
+        _db = tb_btn(left_ctrl, "Delete", self._delete_segment, 58, "quiet")
+        _db.pack(side="left", padx=2)
+        attach_tip(_db, "Remove the selected cut")
+        _cb = tb_btn(left_ctrl, "Clear", self._clear_cut_segments, 50, "quiet")
+        _cb.pack(side="left", padx=2)
+        attach_tip(_cb, "Remove all cuts")
+        divider(left_ctrl)
+        tb_btn(left_ctrl, "\u2605 Mark", self._add_current_marker, 76, "mark").pack(side="left", padx=2)
 
         right_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
-        right_ctrl.pack(side="right", padx=8, pady=5)
+        right_ctrl.pack(side="right", padx=8, pady=7)
 
-        self._tracks_btn = ctk.CTkButton(
-            right_ctrl,
-            text="🔊 Audio",
-            width=92,
-            height=30,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["text_primary"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._toggle_tracks_drawer,
+        self._trim_btn = tb_btn(right_ctrl, "Save cuts", self._do_trim, 96, "accent")
+        self._trim_btn.pack(side="right", padx=(6, 0))
+        self._tracks_btn = tb_btn(right_ctrl, "\U0001f50a Audio", self._toggle_tracks_drawer, 84)
+        self._tracks_btn.pack(side="right", padx=(6, 0))
+        attach_tip(self._tracks_btn, "Audio Studio: play each track alone, change volume, silence parts")
+        self._wave_on = True
+        self._wave_btn = tb_btn(right_ctrl, "〰 Wave", self._toggle_wave, 70, "quiet")
+        self._wave_btn.pack(side="right", padx=(6, 0))
+        attach_tip(self._wave_btn, "Show / hide the sound wave strip on the timeline")
+        self._replace_var = ctk.BooleanVar(value=False)
+        iOSSwitch(
+            right_ctrl, text="Replace", variable=self._replace_var,
+            width=34, height=20, active_color="#EF4444",
+        ).pack(side="right", padx=(6, 2))
+
+        self._status_lbl = ctk.CTkLabel(
+            ctrl, text="", font=("Segoe UI", 11, "bold"), text_color=pal["accent"], anchor="w"
         )
-        self._tracks_btn.pack(side="right", padx=(4, 0))
-
-        center_ctrl = ctk.CTkFrame(ctrl, fg_color="transparent")
-        center_ctrl.place(relx=0.5, rely=0.5, anchor="center")
-
-        ctk.CTkButton(
-            center_ctrl,
-            text="↺ 5s",
-            width=46,
-            height=30,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["text_primary"],
-            font=("Segoe UI", 11, "bold"),
-            command=lambda: self.seek_relative(-5.0),
-        ).pack(side="left", padx=3)
-
-        self._play_btn = ctk.CTkButton(
-            center_ctrl,
-            text="▶",
-            width=44,
-            height=30,
-            fg_color=pal["accent"],
-            hover_color=pal["accent_hover"],
-            text_color=pal["accent_text"],
-            font=("Segoe UI", 13, "bold"),
-            command=self._toggle_play,
-        )
-        self._play_btn.pack(side="left", padx=4)
-
-        ctk.CTkButton(
-            center_ctrl,
-            text="5s ↻",
-            width=46,
-            height=30,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["text_primary"],
-            font=("Segoe UI", 11, "bold"),
-            command=lambda: self.seek_relative(5.0),
-        ).pack(side="left", padx=3)
+        self._status_lbl.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        self._trim_toggle_btn = ctk.CTkButton(self._trim_drawer, text="", width=1)  # legacy ref, never shown
 
         # 4) Sleek Video Transport Bar directly under Video Viewport (like Medal Screenshot #1)
         self._vid_bar = ctk.CTkFrame(self, fg_color=pal["bg_sidebar"], corner_radius=6, height=44)
-        self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
         self._vid_bar.pack_propagate(False)
 
         self._vid_prog_cv = tk.Canvas(
@@ -597,7 +513,17 @@ class InlinePlayerPanel(ctk.CTkFrame):
             font=("Segoe UI", 12, "bold"),
             command=self._toggle_play,
         )
-        self._vid_play_btn.pack(side="left", padx=(0, 4))
+        self._vid_play_btn.pack(side="left", padx=(0, 2))
+        _b5 = ctk.CTkButton(vid_row, text="↺5", width=30, height=24, fg_color="transparent",
+                            hover_color=pal["bg_hover"], text_color=pal["text_secondary"],
+                            font=("Segoe UI", 10, "bold"), command=lambda: self.seek_relative(-5.0))
+        _f5 = ctk.CTkButton(vid_row, text="5↻", width=30, height=24, fg_color="transparent",
+                            hover_color=pal["bg_hover"], text_color=pal["text_secondary"],
+                            font=("Segoe UI", 10, "bold"), command=lambda: self.seek_relative(5.0))
+        _b5.pack(side="left", padx=(0, 0))
+        _f5.pack(side="left", padx=(0, 6))
+        attach_tip(_b5, "Back 5 seconds  (←)")
+        attach_tip(_f5, "Forward 5 seconds  (→)")
 
         self._time_lbl = ctk.CTkLabel(
             vid_row, text="00:00 / 00:00", font=("Segoe UI", 11, "bold"), text_color=pal["text_primary"]
@@ -662,8 +588,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
         self._speed_btn = ctk.CTkButton(
             vid_row,
-            text="⚡ 1.0x",
-            width=56,
+            text="⚡ Speed 1.0x",
+            width=96,
             height=24,
             fg_color=pal["bg_elevated"],
             hover_color=pal["bg_hover"],
@@ -675,8 +601,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
 
         self._zoom_btn = ctk.CTkButton(
             vid_row,
-            text="🔍 100%",
-            width=62,
+            text="🔍 Zoom 100%",
+            width=108,
             height=24,
             fg_color=pal["bg_elevated"],
             hover_color=pal["bg_hover"],
@@ -685,9 +611,16 @@ class InlinePlayerPanel(ctk.CTkFrame):
             command=self.reset_zoom,
         )
         self._zoom_btn.pack(side="right", padx=3)
+        attach_tip(self._zoom_btn, "Picture zoom. Scroll the mouse wheel on the video to zoom in, drag to move. Click here to reset to 100%.")
+        attach_tip(self._speed_btn, "Playback speed — click to cycle 0.5x / 1x / 1.5x / 2x")
+        attach_tip(self._pip_btn, "Small floating player (Picture-in-Picture)")
+        attach_tip(self._fs_btn, "Full screen  (double-click the video)")
 
         # Video host fills remaining space neatly
-        self._video_box.pack(fill="both", expand=True, padx=12, pady=(8, 4))
+        self._compact_layout = True
+        self._apply_layout()
+        self._stage.bind("<Configure>", lambda _e: self._fit_stage())
+        self.bind("<Configure>", lambda _e: self._schedule_fit(), add="+")
 
         self._video_host = tk.Frame(self._video_box, bg="#050505", bd=0, highlightthickness=0)
         self._video_host.pack(fill="both", expand=True, padx=2, pady=2)
@@ -732,14 +665,21 @@ class InlinePlayerPanel(ctk.CTkFrame):
         except Exception:
             pass
 
+    def _toggle_wave(self) -> None:
+        self._wave_on = not self._wave_on
+        self._timeline.set_wave_visible(self._wave_on)
+        self._wave_btn.configure(
+            text_color=self._pal["text_secondary"] if self._wave_on else "#EF4444",
+            text="〰 Wave" if self._wave_on else "〰 Off",
+        )
+
     def _toggle_trim_drawer(self) -> None:
         self._trim_expanded = not self._trim_expanded
         self._timeline.set_trim_visible(self._trim_expanded)
+        self._apply_layout()
         if self._trim_expanded:
-            self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
             self._trim_toggle_btn.configure(fg_color=self._pal["accent"], text_color=self._pal["accent_text"])
         else:
-            self._trim_drawer.pack_forget()
             self._trim_toggle_btn.configure(fg_color=self._pal["bg_elevated"], text_color=self._pal["text_primary"])
         self.sync_resize_now()
 
@@ -765,6 +705,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self._time_lbl.configure(text_color=pal["text_primary"])
         except Exception:
             pass
+        self._sync_cut_btn()
 
     # ------------------------------------------------------------------ Non-Blocking Win32 IPC
     def _ensure_wndproc_hook(self) -> None:
@@ -899,6 +840,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         elif cmd_id == CMD_CURRENTPOSITION:
             try:
                 sec = max(0.0, float(data))
+                if self._scrubbing:
+                    return
                 self._current_sec = sec
                 self._post_ui(lambda s=sec: self._update_pos_ui(s))
             except ValueError:
@@ -907,7 +850,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
     def _schedule_attach(self) -> None:
         if not self._mpc_hwnd:
             return
-        self._missing_lbl.place_forget()
+        if self._video_revealed:
+            self._missing_lbl.place_forget()
         host_hwnd = self._video_host.winfo_id()
         self._cmd_queue.put(("attach", host_hwnd))
 
@@ -951,6 +895,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         _user32.SetWindowLongW(hwnd, GWL_STYLE, style)
         _user32.SetMenu(hwnd, 0)
         _user32.SetParent(hwnd, host_hwnd)
+        if not self._video_revealed:
+            _user32.ShowWindow(hwnd, 0)  # keep MPC's logo/black splash hidden until the first frame
         # Lock MPC-HC mouse hits so video cannot fly/drag out of place; _video_host handles zoom/pan/click cleanly
         _user32.EnableWindow(hwnd, 0)
         _user32.PostMessageW(hwnd, WM_COMMAND, MPC_VIEW_PRESET_MINIMAL, 0)
@@ -960,6 +906,102 @@ class InlinePlayerPanel(ctk.CTkFrame):
         # Re-apply Fit-Inside after MPC finishes parsing video dimensions
         self.after(140, lambda hh=host_hwnd: self._cmd_queue.put(("refit", hh)))
         self.after(420, lambda hh=host_hwnd: self._cmd_queue.put(("refit", hh)))
+
+    def _clip_aspect(self) -> float:
+        c = self._clip
+        try:
+            if c is not None and c.width > 0 and c.height > 0:
+                return max(0.4, min(3.5, c.width / c.height))
+        except Exception:
+            pass
+        return 16 / 9
+
+    def _schedule_fit(self) -> None:
+        if getattr(self, "_fit_job", None) is not None:
+            return
+        self._fit_job = self.after(30, self._run_fit)
+
+    def _run_fit(self) -> None:
+        self._fit_job = None
+        self._fit_stage()
+
+    def _apply_layout(self) -> None:
+        """Lay the player out like YouTube: picture first, its control bar glued underneath,
+        then the cut toolbar and timeline. Fullscreen/PiP keep the old fill-the-window layout."""
+        widgets = [self._top_bar, self._stage, self._vid_bar, self._ctrl_bar, self._tl_box, self._trim_drawer]
+        if self._tracks_panel is not None:
+            widgets.append(self._tracks_panel)
+        for w in widgets:
+            try:
+                w.pack_forget()
+            except Exception:
+                pass
+        hidden = self._fs_controls_hidden
+        show_bars = (not self._is_pip) and (not hidden)
+        if not hidden:
+            self._top_bar.pack(side="top", fill="x")
+        self._compact_layout = show_bars
+        if self._compact_layout:
+            self._stage.pack(side="top", fill="x", padx=12, pady=(8, 2))
+            self._vid_bar.pack(side="top", fill="x", padx=12, pady=(0, 4))
+            self._ctrl_bar.pack(side="top", fill="x", padx=12, pady=(0, 4))
+            if self._trim_expanded:
+                self._trim_drawer.pack(side="top", fill="x", padx=12, pady=(0, 4))
+            self._tl_box.pack(side="top", fill="x", padx=12, pady=(0, 6))
+            if self._tracks_panel is not None:
+                self._tracks_panel.pack(side="top", fill="x", padx=12, pady=(0, 8))
+        else:
+            if show_bars:
+                self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+                self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+                if self._trim_expanded:
+                    self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+                self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+            self._stage.pack(side="top", fill="both", expand=True, padx=12, pady=(8, 4))
+        self._schedule_fit()
+
+    def _fit_stage(self) -> None:
+        """Size the video to the clip's aspect ratio. In the normal layout the stage is exactly
+        as tall as the picture, so the control bar sits right under it (no big gaps)."""
+        ar = self._clip_aspect()
+        try:
+            if self._compact_layout:
+                total_w = max(320, self.winfo_width() - 24)
+                total_h = self.winfo_height()
+                if total_h < 200:
+                    return
+                below = 0
+                for w in (self._vid_bar, self._ctrl_bar, self._tl_box):
+                    below += w.winfo_reqheight() + 8
+                if self._trim_expanded:
+                    below += self._trim_drawer.winfo_reqheight() + 4
+                if self._tracks_visible and self._tracks_panel is not None:
+                    below += self._tracks_panel.winfo_reqheight() + 4
+                avail = total_h - self._top_bar.winfo_reqheight() - below - 14
+                h = int(round(min(total_w / ar, avail)))
+                h = max(160, h)
+                w = int(round(h * ar))
+                if w > total_w:
+                    w = total_w
+                    h = int(round(w / ar))
+                if int(self._stage.cget("height")) != h:
+                    self._stage.configure(height=h)
+            else:
+                sw = max(160, self._stage.winfo_width())
+                sh = max(120, self._stage.winfo_height())
+                w = sw
+                h = int(round(w / ar))
+                if h > sh:
+                    h = sh
+                    w = int(round(h * ar))
+        except Exception:
+            return
+        # CTk widgets reject width/height in place(); size them through configure() instead.
+        try:
+            self._video_box.configure(width=max(160, w), height=max(90, h))
+            self._video_box.place(relx=0.5, rely=0.5, anchor="center")
+        except Exception:
+            pass
 
     def _on_host_resize(self, _event=None) -> None:
         if not self._mpc_hwnd:
@@ -972,7 +1014,62 @@ class InlinePlayerPanel(ctk.CTkFrame):
         # Coalesce Configure storms (fullscreen/PiP toggle) into one smooth GPU swapchain resize
         self._resize_debounce_id = self.after(16, self.sync_resize_now)
 
+    def _show_loading_poster(self, clip: ClipInfo) -> None:
+        """While MPC opens, show the clip's own thumbnail instead of a black box."""
+        try:
+            tp = clip.thumb_path
+            if tp and Path(tp).is_file():
+                from PIL import ImageTk
+
+                w = max(320, int(self._video_box.cget("width")) - 8)
+                h = max(180, int(self._video_box.cget("height")) - 8)
+                im = Image.open(tp).convert("RGB")
+                im.thumbnail((w, h))
+                self._poster = ImageTk.PhotoImage(im)
+                self._missing_lbl.configure(image=self._poster, text="")
+                self._missing_lbl.place(relx=0.5, rely=0.5, anchor="center")
+                return
+        except Exception:
+            pass
+        try:
+            self._missing_lbl.configure(image="", text="Opening…")
+            self._missing_lbl.place(relx=0.5, rely=0.5, anchor="center")
+        except Exception:
+            pass
+
+    def _hide_video_until_ready(self) -> None:
+        """Hide MPC while it opens a clip so the user never sees its logo / a black flash."""
+        self._video_revealed = False
+        hwnd = self._mpc_hwnd
+        if hwnd and _user32.IsWindow(hwnd):
+            _user32.ShowWindow(hwnd, 0)
+        if self._reveal_job is not None:
+            try:
+                self.after_cancel(self._reveal_job)
+            except Exception:
+                pass
+        self._reveal_job = self.after(2600, self._reveal_video)  # safety net
+
+    def _reveal_video(self) -> None:
+        self._reveal_job = None
+        self._video_revealed = True
+        hwnd = self._mpc_hwnd
+        if hwnd and _user32.IsWindow(hwnd):
+            _user32.ShowWindow(hwnd, 5)
+            try:
+                self._missing_lbl.place_forget()
+                self._missing_lbl.configure(image="")
+            except Exception:
+                pass
+
     def _on_duration_received(self, dur: float) -> None:
+        if not self._video_revealed:
+            if self._reveal_job is not None:
+                try:
+                    self.after_cancel(self._reveal_job)
+                except Exception:
+                    pass
+            self._reveal_job = self.after(140, self._reveal_video)
         # Never wipe [Start / End] / cut segments if CMD_NOWPLAYING fires again during playback!
         if not self._duration_locked or abs(dur - self._duration) > 1.0:
             self._duration = dur
@@ -1006,6 +1103,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
             pass
         if not is_play and self.live_mixer.is_running:
             self.live_mixer.stop()
+        elif is_play:
+            self._ensure_live_audio()
 
     def reset_zoom(self) -> None:
         self._zoom = 1.0
@@ -1019,14 +1118,14 @@ class InlinePlayerPanel(ctk.CTkFrame):
         pct = int(round(self._zoom * 100))
         if self._zoom > 1.01:
             self._zoom_btn.configure(
-                text=f"🔍 {pct}% ↺",
+                text=f"🔍 Zoom {pct}% ↺",
                 fg_color="#5A4212",
                 hover_color="#785818",
                 text_color="#FDE68A",
             )
         else:
             self._zoom_btn.configure(
-                text="🔍 100%",
+                text="🔍 Zoom 100%",
                 fg_color="#2A2A2A",
                 hover_color="#3A3A3A",
                 text_color="#B8B8B8",
@@ -1096,6 +1195,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
     def load_clip(self, clip: ClipInfo, auto_play: bool = True) -> None:
         self.live_mixer.stop()
         self._live_mix_mode = False
+        if self._tracks_panel is not None:
+            self._close_tracks_popover()
         self._tracks = []
         self._track_regions.clear()
         if self._audio_studio_win is not None and self._audio_studio_win.winfo_exists():
@@ -1106,6 +1207,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self._audio_studio_win = None
         self._duration_locked = False
         self._cut_segments.clear()
+        self._open_start = None
+        self._sel_seg = None
         self._markers: list[float] = list(clip.markers or get_clip_markers(clip.path))
         self._zoom = 1.0
         self._pan_rx = 0.5
@@ -1122,9 +1225,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._status_lbl.configure(text="")
         self._timeline.set_duration(self._duration, reset_markers=True)
         self._timeline.set_markers(self._markers)
-        self._render_cut_pills()
-        self._trim_btn.configure(text="✂ Save MP4")
-        self._on_range_changed(0.0, self._duration)
+        self._refresh_cut_ui()
+        self._fit_stage()
         self._update_pos_ui(0.0)
 
         # Inspect clip audio tracks, extract cached waveform & scrub preview frames in background
@@ -1144,7 +1246,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._timeline.set_filmstrip([])
         self._hide_scrub_preview()
         self._speed_idx = 1
-        self._speed_btn.configure(text="⚡ 1.0x")
+        self._speed_btn.configure(text="⚡ Speed 1.0x")
         threading.Thread(target=probe_tracks, daemon=True).start()
 
         mpc_exe = self.cfg.mpc_path
@@ -1158,10 +1260,8 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._ensure_wndproc_hook()
 
         if self._mpc_proc is not None and self._mpc_proc.poll() is None and self._mpc_hwnd and _user32.IsWindow(self._mpc_hwnd):
-            try:
-                _user32.ShowWindow(self._mpc_hwnd, 5)  # SW_SHOW
-            except Exception:
-                pass
+            self._hide_video_until_ready()
+            self._show_loading_poster(clip)
             self._queue_cmd(CMD_OPENFILE, str(clip.path))
             if not auto_play:
                 self.after(250, lambda: self._queue_cmd(CMD_PAUSE))
@@ -1174,8 +1274,9 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self.after(220, lambda h=hh: self._cmd_queue.put(("refit", h)))
         else:
             self._mpc_hwnd = 0
-            self._missing_lbl.configure(text="Starting MPC-HC Hardware Player...")
-            self._missing_lbl.place(relx=0.5, rely=0.5, anchor="center")
+            self._show_loading_poster(clip)
+            self._video_revealed = False
+            self._reveal_job = self.after(3500, self._reveal_video)  # safety net
             self._mpc_proc = subprocess.Popen(
                 [mpc_exe, str(clip.path), "/new", "/nofocus", "/slave", str(self._ipc_hwnd)],
                 creationflags=subprocess.CREATE_NO_WINDOW,
@@ -1187,188 +1288,92 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 self.after(700, lambda: self._queue_cmd(CMD_PAUSE))
 
     def _close_tracks_popover(self) -> None:
-        if self._tracks_popover is not None:
+        """Close the docked Audio Studio panel (name kept for the many callers)."""
+        was = self._tracks_visible
+        self._tracks_visible = False
+        if self._tracks_panel is not None:
             try:
-                self._tracks_popover.destroy()
+                self._tracks_panel.destroy()
             except Exception:
                 pass
-            self._tracks_popover = None
-        self._tracks_visible = False
+            self._tracks_panel = None
         try:
             self._tracks_btn.configure(
                 fg_color=self._pal["bg_elevated"], text_color=self._pal["text_primary"]
             )
         except Exception:
             pass
+        if was:
+            self._apply_layout()
 
     def _toggle_tracks_drawer(self) -> None:
-        if self._tracks_visible and self._tracks_popover is not None and self._tracks_popover.winfo_exists():
+        if self._tracks_visible:
             self._close_tracks_popover()
             return
-        self._tracks_visible = True
-        self._tracks_btn.configure(fg_color=self._pal["accent_soft"], text_color=self._pal["accent"])
-        if self._track_controls and not self._live_mix_mode:
-            self._activate_live_mix_mode()
-        self._open_tracks_popover()
+        if not self._clip or not self._tracks:
+            self._flash("No audio tracks in this clip", "#EF4444")
+            return
+        self._open_audio_studio()
 
-    def _open_tracks_popover(self) -> None:
-        if self._tracks_popover is not None and self._tracks_popover.winfo_exists():
-            try:
-                self._tracks_popover.destroy()
-            except Exception:
-                pass
-        pal = self._pal
-        win = tk.Toplevel(self)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.configure(bg=pal["border"], padx=1, pady=1)
-
-        card = ctk.CTkFrame(win, fg_color=pal["bg_sidebar"], corner_radius=10, width=320)
-        card.pack(fill="both", expand=True)
-
-        hdr = ctk.CTkFrame(card, fg_color="transparent")
-        hdr.pack(fill="x", padx=12, pady=(10, 6))
-        ctk.CTkLabel(
-            hdr, text="Audio", font=("Segoe UI", 13, "bold"), text_color=pal["text_primary"]
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            hdr,
-            text="✕",
-            width=24,
-            height=22,
-            fg_color="transparent",
-            hover_color=pal["bg_hover"],
-            text_color=pal["text_secondary"],
-            font=("Segoe UI", 11, "bold"),
-            command=self._close_tracks_popover,
-        ).pack(side="right")
-
-        ctk.CTkButton(
-            hdr,
-            text="🎛 Studio",
-            width=72,
-            height=22,
-            fg_color=pal["bg_elevated"],
-            hover_color=pal["bg_hover"],
-            text_color=pal["accent_secondary"],
-            font=("Segoe UI", 10, "bold"),
-            command=self._open_audio_studio,
-        ).pack(side="right", padx=(0, 4))
-
-        if not self._tracks:
-            ctk.CTkLabel(
-                card,
-                text="No audio tracks found in this clip.",
-                font=("Segoe UI", 11),
-                text_color=pal["text_secondary"],
-            ).pack(padx=14, pady=12)
-        else:
-            icons = ["🎮", "💬", "🎙", "🌐"]
-            for idx, (tr, tc) in enumerate(zip(self._tracks, self._track_controls)):
-                row = ctk.CTkFrame(card, fg_color=pal["bg_surface"], corner_radius=8)
-                row.pack(fill="x", padx=10, pady=3)
-                st = tc["state"]
-                default_name = self.cfg.track_labels.get(str(idx), tr["title"])
-                ico = icons[idx] if idx < len(icons) else "🔊"
-
-                top_r = ctk.CTkFrame(row, fg_color="transparent")
-                top_r.pack(fill="x", padx=8, pady=(6, 0))
-                ctk.CTkLabel(
-                    top_r,
-                    text=f"{ico}  {default_name}",
-                    font=("Segoe UI", 11, "bold"),
-                    text_color=pal["text_primary"],
-                    anchor="w",
-                ).pack(side="left")
-
-                pct_lbl = ctk.CTkLabel(
-                    top_r,
-                    text="0%" if st["muted"] else f"{int(round(st['gain'] * 100))}%",
-                    font=("Segoe UI", 11, "bold"),
-                    text_color=pal["text_secondary"],
-                )
-                pct_lbl.pack(side="right")
-
-                bot_r = ctk.CTkFrame(row, fg_color="transparent")
-                bot_r.pack(fill="x", padx=6, pady=(2, 6))
-
-                sl = ctk.CTkSlider(
-                    bot_r,
-                    from_=0,
-                    to=200,
-                    height=14,
-                    progress_color=pal["accent"],
-                    button_color=pal["text_primary"],
-                    button_hover_color=pal["accent"],
-                )
-                sl.set(int(round(st["gain"] * 100)))
-
-                def on_sl(val: float, state_ref=st, lbl=pct_lbl) -> None:
-                    state_ref["gain"] = float(val) / 100.0
-                    lbl.configure(text="0%" if state_ref["muted"] else f"{int(round(val))}%")
-                    self._sync_live_mixer_gains()
-
-                sl.configure(command=on_sl)
-                sl.pack(side="left", fill="x", expand=True, padx=(2, 6))
-
-                m_btn = ctk.CTkButton(
-                    bot_r,
-                    text="🔇" if st["muted"] else "🔊",
-                    width=28,
-                    height=22,
-                    fg_color="#7F1D1D" if st["muted"] else pal["bg_elevated"],
-                    hover_color=pal["bg_hover"],
-                    font=("Segoe UI", 11),
-                )
-
-                def on_mute(state_ref=st, btn=m_btn, lbl=pct_lbl, s_w=sl) -> None:
-                    state_ref["muted"] = not state_ref["muted"]
-                    btn.configure(
-                        text="🔇" if state_ref["muted"] else "🔊",
-                        fg_color="#7F1D1D" if state_ref["muted"] else self._pal["bg_elevated"],
-                    )
-                    lbl.configure(text="0%" if state_ref["muted"] else f"{int(round(s_w.get()))}%")
-                    self._sync_live_mixer_gains()
-
-                m_btn.configure(command=on_mute)
-                m_btn.pack(side="right")
-
-            ctk.CTkButton(
-                card,
-                text="💾 Export Mix MP4",
-                height=28,
-                fg_color=pal["accent"],
-                hover_color=pal["accent_hover"],
-                text_color=pal["accent_text"],
-                font=("Segoe UI", 11, "bold"),
-                command=lambda: (self._close_tracks_popover(), self._save_audio_mix()),
-            ).pack(fill="x", padx=10, pady=(6, 10))
-
-        win.update_idletasks()
-        pw = max(310, win.winfo_reqwidth())
-        ph = max(120, win.winfo_reqheight())
-        bx = self._tracks_btn.winfo_rootx() + self._tracks_btn.winfo_width() - pw
-        by = self._tracks_btn.winfo_rooty() - ph - 8
-        sw = self.winfo_screenwidth()
-        bx = max(8, min(sw - pw - 8, bx))
-        by = max(8, by)
-        win.geometry(f"{pw}x{ph}+{bx}+{by}")
-        try:
-            apply_win11_glass(win.winfo_id(), rounded=True, backdrop="acrylic")
-        except Exception:
-            pass
-        self._tracks_popover = win
+    def _effective_gains(self) -> list[float]:
+        solo_any = any(tc["state"].get("solo") for tc in self._track_controls)
+        out = []
+        for tc in self._track_controls:
+            st = tc["state"]
+            if st["muted"] or (solo_any and not st.get("solo")):
+                out.append(0.0)
+            else:
+                out.append(st["gain"])
+        return out
 
     def _activate_live_mix_mode(self) -> None:
         self._live_mix_mode = True
         self._apply_mpc_volume_async()  # Mutes MPC-HC so LiveAudioMixer handles audio cleanly
         self._sync_live_mixer_gains()
-        if self._playing and self._clip and not self.live_mixer.is_running:
-            self.live_mixer.start(self._clip.path, len(self._track_controls), start_sec=self._current_sec)
+        self._ensure_live_audio()
+
+    def _ensure_live_audio(self) -> None:
+        """Make sure sound is always audible while playing.
+
+        MPC-HC is muted while the live mixer drives the tracks, so if the mixer is not
+        running (never started, died, or the sound device failed) we start it, and if it
+        keeps failing we hand sound back to MPC-HC instead of staying silent.
+        """
+        if not (self._playing and self._clip and self._live_mix_mode and self._track_controls):
+            return
+        if self._scrubbing:
+            return
+        if self.live_mixer.is_running:
+            return
+        if getattr(self.live_mixer, "failed", False):
+            self._leave_live_mix_mode()
+            return
+        self.live_mixer.start(self._clip.path, len(self._track_controls), start_sec=self._current_sec)
+        self.after(900, self._audio_watchdog)
+
+    def _audio_watchdog(self) -> None:
+        if not (self._playing and self._clip and self._live_mix_mode):
+            return
+        if self.live_mixer.is_running:
+            self.after(1500, self._audio_watchdog)
+            return
+        if getattr(self.live_mixer, "failed", False):
+            self._leave_live_mix_mode()
+        elif self._current_sec < max(0.0, self._duration - 0.6):
+            self._ensure_live_audio()
+
+    def _leave_live_mix_mode(self) -> None:
+        """Fallback: give sound back to MPC-HC (first audio track) so a clip is never silent."""
+        self._live_mix_mode = False
+        self.live_mixer.failed = False
+        self._apply_mpc_volume_async()
+        try:
+            self._status_lbl.configure(text="Playing the main audio track (mixer unavailable)")
+        except Exception:
+            pass
 
     def _sync_live_mixer_gains(self) -> None:
-        gains = [0.0 if tc["state"]["muted"] else tc["state"]["gain"] for tc in self._track_controls]
+        gains = self._effective_gains()
         self.live_mixer.set_gains(gains)
         self.live_mixer.set_track_regions(self._track_regions)
         self.live_mixer.set_master(self._volume_pct / 100.0, not self._audio_enabled)
@@ -1376,13 +1381,13 @@ class InlinePlayerPanel(ctk.CTkFrame):
     def _open_audio_studio(self) -> None:
         if not self._clip or not self._tracks:
             return
-        if self._audio_studio_win is not None and self._audio_studio_win.winfo_exists():
-            self._audio_studio_win.lift()
-            self._audio_studio_win.focus_force()
+        if self._tracks_panel is not None:
             return
-        if not self._live_mix_mode:
+        if not self._live_mix_mode and self._track_controls:
             self._activate_live_mix_mode()
-        self._audio_studio_win = AudioStudioWindow(
+        self._tracks_visible = True
+        self._tracks_btn.configure(fg_color=self._pal["accent_soft"], text_color=self._pal["accent"])
+        self._tracks_panel = AudioStudioWindow(
             self,
             clip=self._clip,
             duration_sec=self._duration,
@@ -1396,7 +1401,9 @@ class InlinePlayerPanel(ctk.CTkFrame):
             on_sync_audio=self._sync_live_mixer_gains,
             on_export_mix=self._save_audio_mix,
             is_playing_fn=lambda: self._playing,
+            on_close=self._close_tracks_popover,
         )
+        self._apply_layout()
 
     def _populate_audio_tracks(self, tracks: list[dict], clip: ClipInfo) -> None:
         if self._clip is None or str(self._clip.path) != str(clip.path):
@@ -1451,11 +1458,13 @@ class InlinePlayerPanel(ctk.CTkFrame):
         # Automatically enable Live Multi-Track Audio whenever clip has >1 track
         if len(tracks) > 1 or self._tracks_visible:
             self._activate_live_mix_mode()
+        if self._tracks_visible and self._tracks_panel is None:
+            self._open_audio_studio()
 
     def _save_audio_mix(self) -> None:
         if not self._clip or not self._track_controls:
             return
-        gains = [0.0 if tc["state"]["muted"] else tc["state"]["gain"] for tc in self._track_controls]
+        gains = self._effective_gains()
         if self._cut_segments:
             segments = list(self._cut_segments)
         else:
@@ -1512,7 +1521,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
         if not self._clip:
             return
         clip = self._clip
-        gains = [0.0 if tc["state"]["muted"] else tc["state"]["gain"] for tc in self._track_controls] if self._track_controls else None
+        gains = self._effective_gains() if self._track_controls else None
         regions = {k: list(v) for k, v in self._track_regions.items() if v} or None
         self._status_lbl.configure(text="Mixing edited audio & preparing MP4...", text_color="#38BDF8")
 
@@ -1770,7 +1779,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
     def _cycle_speed(self) -> None:
         self._speed_idx = (self._speed_idx + 1) % len(self._speed_steps)
         rate = self._speed_steps[self._speed_idx]
-        self._speed_btn.configure(text=f"⚡ {rate:.1f}x")
+        self._speed_btn.configure(text=f"⚡ Speed {rate:.1f}x")
         hwnd = self._mpc_hwnd
         if not hwnd or not _user32.IsWindow(hwnd):
             return
@@ -1843,7 +1852,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
         if not self._clip:
             return
         clip = self._clip
-        gains = [0.0 if tc["state"]["muted"] else tc["state"]["gain"] for tc in self._track_controls] if self._track_controls else None
+        gains = self._effective_gains() if self._track_controls else None
         regions = {k: list(v) for k, v in self._track_regions.items() if v} or None
         MP4_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
         tag = "10mb" if target_mb < 15 else "50mb"
@@ -1851,6 +1860,23 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._status_lbl.configure(text=f"Mixing edited audio & compressing (<{int(target_mb + 1)}MB)...", text_color="#818CF8")
         if self.on_notify:
             self.on_notify("Discord Compress", f"Encoding {clip.name} (<{int(target_mb + 1)}MB)...", progress=0.35)
+
+        last_pct = [-1]
+
+        def on_prog(frac: float) -> None:
+            pct = int(frac * 100)
+            if pct == last_pct[0]:
+                return
+            last_pct[0] = pct
+
+            def ui() -> None:
+                self._status_lbl.configure(
+                    text=f"Compressing for Discord… {pct}%", text_color="#818CF8"
+                )
+                if self.on_notify and pct % 10 == 0:
+                    self.on_notify("Discord Compress", f"{clip.name} — {pct}%", progress=frac)
+
+            self._post_ui(ui)
 
         def worker() -> None:
             ok, msg = compress_for_discord(
@@ -1860,6 +1886,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 target_mb=target_mb,
                 track_gains=gains,
                 track_regions=regions,
+                on_progress=on_prog,
             )
             def done() -> None:
                 if ok and out.is_file():
@@ -1889,23 +1916,45 @@ class InlinePlayerPanel(ctk.CTkFrame):
         )
         if enabled:
             self._close_tracks_popover()
-            self._tl_box.pack_forget()
-            self._trim_drawer.pack_forget()
-            self._ctrl_bar.pack_forget()
-            self._vid_bar.pack_forget()
-        else:
-            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            if self._trim_expanded:
-                self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
-            self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+        self._apply_layout()
         if self.on_pip_change:
             self.on_pip_change(enabled)
         self.sync_resize_now()
 
-    def shutdown(self) -> None:
+    def floating_window_hwnds(self) -> list[int]:
+        """Native handles of the Audio card / Studio, so a click inside them is not 'outside SMC'."""
+        import ctypes
+
+        out: list[int] = []
+        for w in (self._tracks_popover, self._audio_studio_win):
+            try:
+                if w is not None and w.winfo_exists():
+                    h = ctypes.windll.user32.GetAncestor(w.winfo_id(), 2)  # GA_ROOT
+                    if h:
+                        out.append(int(h))
+            except Exception:
+                pass
+        return out
+
+    def close_floating_windows(self) -> None:
+        """Destroy every borderless child window (Audio card, Studio, scrub preview).
+
+        They are topmost, so they would otherwise stay on the desktop after the
+        overlay slides away or SMC quits.
+        """
         self._close_tracks_popover()
         self._hide_scrub_preview()
+        win = self._audio_studio_win
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            self._audio_studio_win = None
+
+    def shutdown(self) -> None:
+        self.close_floating_windows()
         self._stop_worker.set()
         self.live_mixer.stop()
         self._release_capture_safely(async_kill=True)
@@ -1963,6 +2012,39 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._update_pos_ui(target)
         if self._playing and self._live_mix_mode and self._track_controls:
             self.live_mixer.start(self._clip.path, len(self._track_controls), start_sec=target)
+
+    def _on_timeline_scrub(self, sec: float) -> None:
+        """Dragging the bar: follow the finger frame by frame, sound resumes on release."""
+        self._scrubbing = True
+        self._current_sec = max(0.0, min(self._duration, sec))
+        self._update_pos_ui(self._current_sec)
+        if self.live_mixer.is_running:
+            self.live_mixer.stop()
+        self._scrub_target = self._current_sec
+        if self._scrub_job is None:
+            self._scrub_job = self.after(28, self._flush_scrub)
+
+    def _flush_scrub(self) -> None:
+        self._scrub_job = None
+        t = self._scrub_target
+        if t is None:
+            return
+        if self._scrubbing:
+            self._queue_cmd(CMD_SETPOSITION, f"{t:.3f}")
+            self._scrub_sent = t
+            self._scrub_job = self.after(45, self._flush_scrub_tail)
+
+    def _flush_scrub_tail(self) -> None:
+        self._scrub_job = None
+        if self._scrubbing and self._scrub_target is not None and self._scrub_target != self._scrub_sent:
+            self._flush_scrub()
+
+    def _on_timeline_scrub_end(self) -> None:
+        self._scrubbing = False
+        if self._scrub_target is not None:
+            self._queue_cmd(CMD_SETPOSITION, f"{self._scrub_target:.3f}")
+            self._scrub_target = None
+        self.after(120, self._ensure_live_audio)
 
     def _on_timeline_seek(self, sec: float) -> None:
         self._current_sec = max(0.0, min(self._duration, sec))
@@ -2027,6 +2109,12 @@ class InlinePlayerPanel(ctk.CTkFrame):
         if k == "f":
             self.toggle_fullscreen()
             return True
+        if k == "h" and self._is_fullscreen:
+            self._cinema = not self._cinema  # cinema: tools fade away when the mouse rests
+            self._set_fs_controls_hidden(False)
+            self._flash("Cinema mode ON — tools hide when idle (H to turn off)" if self._cinema else "Cinema mode off")
+            self._bump_fs_controls()
+            return True
         if k == "bracketleft":
             self._step_frame(-1)
             return True
@@ -2071,7 +2159,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
             self._hud_hide_job = None
         if self._fs_controls_hidden:
             self._set_fs_controls_hidden(False)
-        if self._is_fullscreen and self._playing and not self._is_pip:
+        if self._is_fullscreen and self._playing and not self._is_pip and self._cinema:
             self._hud_hide_job = self.after(3200, self._on_fs_idle_timeout)
 
     def _on_fs_idle_timeout(self) -> None:
@@ -2085,18 +2173,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._fs_controls_hidden = hidden
         if hidden:
             self._close_tracks_popover()
-            self._top_bar.pack_forget()
-            self._tl_box.pack_forget()
-            self._trim_drawer.pack_forget()
-            self._ctrl_bar.pack_forget()
-            self._vid_bar.pack_forget()
-        elif not self._is_pip:
-            self._tl_box.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
-            self._ctrl_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            if self._trim_expanded:
-                self._trim_drawer.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._ctrl_bar)
-            self._vid_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            self._top_bar.pack(side="top", fill="x", before=self._video_box)
+        self._apply_layout()
 
     def set_fullscreen(self, enabled: bool) -> None:
         if self._is_fullscreen == enabled:
@@ -2113,6 +2190,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 self._hud_hide_job = None
         else:
             self._bump_fs_controls()
+        self._apply_layout()
         # Never disable Back button — clicking Back in fullscreen cleanly exits fullscreen & goes back!
         if self.on_fullscreen_change:
             self.on_fullscreen_change(enabled)
@@ -2125,11 +2203,105 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._resize_debounce_id = self.after(15, self.sync_resize_now)
 
     # ------------------------------------------------------------------ LosslessCut-Style Multi-Cut & Trim
+    # -- cut model: committed segments (non-overlapping, sorted) + one pending Start ------------
+    def _flash(self, text: str, color: str = "") -> None:
+        self._status_lbl.configure(text=text, text_color=color or self._pal["accent"])
+
+    def _segment_index_at(self, sec: float) -> int | None:
+        for i, (a, b) in enumerate(self._cut_segments):
+            if a <= sec < b:
+                return i
+        return None
+
+    def _cut_toggle(self) -> None:
+        """One button: first click opens a cut, second click closes it."""
+        if self._open_start is None:
+            self._mark_start()
+        else:
+            self._mark_end()
+
+    def _sync_cut_btn(self) -> None:
+        btn = getattr(self, "_cut_btn", None)
+        if btn is None:
+            return
+        pal = self._pal
+        try:
+            if self._open_start is not None:
+                btn.configure(
+                    text="\u2702  End cut",
+                    fg_color=pal["accent"], hover_color=pal["accent_hover"], text_color=pal["accent_text"],
+                )
+            else:
+                btn.configure(
+                    text="\u2702  Start cut",
+                    fg_color=pal["accent_soft"], hover_color=pal["bg_hover"], text_color=pal["accent"],
+                )
+        except Exception:
+            pass
+
     def _mark_start(self) -> None:
-        self._timeline.set_start(self._current_sec)
+        """Start: open a new segment at the playhead, or move the start of the segment it is inside."""
+        if not self._clip:
+            return
+        t = round(float(self._current_sec), 2)
+        i = self._segment_index_at(t)
+        if i is not None:
+            a, b = self._cut_segments[i]
+            if b - t < 0.25:
+                self._flash("Start is too close to the end of cut #%d" % (i + 1), "#EF4444")
+                return
+            self._cut_segments[i] = (t, b)
+            self._sel_seg = i
+            self._open_start = None
+            self._flash(f"Cut #{i + 1} now starts at {format_duration(t)}", "#FDE68A")
+        else:
+            self._open_start = t
+            self._sel_seg = None
+            self._flash(f"Start {format_duration(t)}  \u2192  move on and click End cut", self._pal["accent"])
+        self._refresh_cut_ui()
 
     def _mark_end(self) -> None:
-        self._timeline.set_end(self._current_sec)
+        """End: close the pending segment at the playhead (or move the end of the segment it is in)."""
+        if not self._clip:
+            return
+        t = round(float(self._current_sec), 2)
+        if self._open_start is not None:
+            s0 = self._open_start
+            if t <= s0 + 0.2:
+                self._flash("End must be after Start", "#EF4444")
+                return
+            for i, (a, b) in enumerate(self._cut_segments):
+                if a < t and b > s0:
+                    self._flash(f"That range overlaps cut #{i + 1}", "#EF4444")
+                    return
+            self._cut_segments.append((s0, t))
+            self._cut_segments.sort(key=lambda seg: seg[0])
+            self._sel_seg = self._cut_segments.index((s0, t))
+            self._open_start = None
+            self._flash(
+                f"Cut #{self._sel_seg + 1}  {format_duration(s0)} \u2192 {format_duration(t)}", "#FDE68A"
+            )
+            self._refresh_cut_ui()
+            return
+        target = next((i for i, (a, b) in enumerate(self._cut_segments) if a < t <= b + 0.001), None)
+        if target is None and self._sel_seg is not None and 0 <= self._sel_seg < len(self._cut_segments):
+            if self._cut_segments[self._sel_seg][0] < t:
+                target = self._sel_seg  # playhead is past the selected cut: extend its end
+        for i, (a, b) in enumerate(self._cut_segments):
+            if i == target:
+                nxt = self._cut_segments[i + 1][0] if i + 1 < len(self._cut_segments) else self._duration
+                if t - a < 0.25:
+                    self._flash("End is too close to the start of that cut", "#EF4444")
+                    return
+                if t > nxt:
+                    self._flash(f"That would overlap cut #{i + 2}", "#EF4444")
+                    return
+                self._cut_segments[i] = (a, t)
+                self._sel_seg = i
+                self._flash(f"Cut #{i + 1} now ends at {format_duration(t)}", "#FDE68A")
+                self._refresh_cut_ui()
+                return
+        self._flash("Press Start first", "#EF4444")
 
     def _add_current_marker(self) -> None:
         if not self._clip:
@@ -2154,27 +2326,80 @@ class InlinePlayerPanel(ctk.CTkFrame):
         self._timeline.set_current(target)
         self._on_timeline_seek(target)
 
+    def _refresh_cut_ui(self) -> None:
+        n = len(self._cut_segments)
+        self._timeline.set_cut_state(self._cut_segments, self._sel_seg, self._open_start)
+        self._sync_cut_btn()
+        self._render_cut_pills()
+        self._trim_btn.configure(text=f"Save cuts ({n})" if n else "Save cuts")
+
+    def _on_segments_dragged(self, segments: list[tuple[float, float]]) -> None:
+        self._cut_segments = list(segments)
+        self._render_cut_pills()
+
+    def _select_segment(self, idx: int) -> None:
+        if 0 <= idx < len(self._cut_segments):
+            self._sel_seg = idx
+            self._render_cut_pills()
+
     def _render_cut_pills(self) -> None:
+        """Segment list (and highlight markers) under the timeline."""
         for child in self._cuts_bar.winfo_children():
             child.destroy()
         n = len(self._cut_segments)
         markers = list(getattr(self, "_markers", []))
-        self._clear_cuts_btn.configure(
-            text=f"✕ Clear ({n})" if n else "✕ Clear",
-            text_color="#FDE68A" if n else "#A0A0A0",
-        )
-        self._trim_btn.configure(text=f"✂ Merge ({n})" if n else "✂ Save MP4")
-        if not self._cut_segments and not markers:
+        if not n and not markers and self._open_start is None:
             self._cuts_bar.pack_forget()
             return
         self._cuts_bar.pack(fill="x", padx=10, pady=(0, 4))
+        pal = self._pal
+
+        if self._open_start is not None:
+            ctk.CTkLabel(
+                self._cuts_bar,
+                text=f"Cut starts {format_duration(self._open_start)} \u2192 click End cut",
+                font=("Segoe UI", 10, "bold"),
+                text_color=pal["accent"],
+            ).pack(side="left", padx=(0, 8))
+
+        for idx, (s, e) in enumerate(self._cut_segments):
+            selected = idx == self._sel_seg
+            pill = ctk.CTkFrame(
+                self._cuts_bar,
+                fg_color="#4A3A12" if selected else "#33270E",
+                border_width=2 if selected else 1,
+                border_color="#FBBF24" if selected else "#8A5D0B",
+                corner_radius=6,
+            )
+            pill.pack(side="left", padx=(0, 6), pady=2)
+            ctk.CTkButton(
+                pill,
+                text=f"#{idx + 1}  {format_duration(s)} \u2192 {format_duration(e)}  ({format_duration(e - s)})",
+                height=22,
+                fg_color="transparent",
+                hover_color="#4B3914",
+                text_color="#FDE68A",
+                font=("Segoe UI", 10, "bold"),
+                command=lambda i=idx: self._pick_segment(i),
+            ).pack(side="left", padx=(4, 0))
+            ctk.CTkButton(
+                pill,
+                text="\u2715",
+                width=22,
+                height=22,
+                fg_color="transparent",
+                hover_color="#7F1D1D",
+                text_color="#F87171",
+                font=("Segoe UI", 10, "bold"),
+                command=lambda i=idx: self._remove_cut_segment(i),
+            ).pack(side="left", padx=(0, 2))
 
         for m_sec in markers:
             mpill = ctk.CTkFrame(self._cuts_bar, fg_color="#2E240B", border_width=1, border_color="#FBBF24", corner_radius=6)
             mpill.pack(side="left", padx=(0, 6), pady=2)
             ctk.CTkButton(
                 mpill,
-                text=f"★ {format_duration(m_sec)}",
+                text=f"\u2605 {format_duration(m_sec)}",
                 height=22,
                 width=68,
                 fg_color="transparent",
@@ -2185,7 +2410,7 @@ class InlinePlayerPanel(ctk.CTkFrame):
             ).pack(side="left", padx=(4, 0))
             ctk.CTkButton(
                 mpill,
-                text="×",
+                text="\u00d7",
                 width=20,
                 height=22,
                 fg_color="transparent",
@@ -2195,172 +2420,198 @@ class InlinePlayerPanel(ctk.CTkFrame):
                 command=lambda ms=m_sec: self._remove_marker(ms),
             ).pack(side="left", padx=(0, 2))
 
-        for idx, (s, e) in enumerate(self._cut_segments):
-            pill = ctk.CTkFrame(self._cuts_bar, fg_color="#33270E", border_width=1, border_color="#F59E0B", corner_radius=6)
-            pill.pack(side="left", padx=(0, 6), pady=2)
-
-            lbl = ctk.CTkButton(
-                pill,
-                text=f"#{idx + 1}  {format_duration(s)}→{format_duration(e)}",
-                height=22,
-                width=110,
-                fg_color="transparent",
-                hover_color="#4B3914",
-                text_color="#FDE68A",
+        if n >= 2:
+            ctk.CTkButton(
+                self._cuts_bar,
+                text=f"Merge {n} cuts into one",
+                height=24,
+                fg_color=pal["bg_elevated"],
+                hover_color=pal["bg_hover"],
+                text_color=pal["text_primary"],
                 font=("Segoe UI", 10, "bold"),
-                command=lambda seg_s=s, seg_e=e: self._jump_to_segment(seg_s, seg_e),
-            )
-            lbl.pack(side="left", padx=(4, 0))
+                command=self._do_merge,
+            ).pack(side="right", padx=(6, 0), pady=2)
 
-            rm = ctk.CTkButton(
-                pill,
-                text="✕",
-                width=22,
-                height=22,
-                fg_color="transparent",
-                hover_color="#7F1D1D",
-                text_color="#F87171",
-                font=("Segoe UI", 10, "bold"),
-                command=lambda i=idx: self._remove_cut_segment(i),
-            )
-            rm.pack(side="left", padx=(0, 2))
+    def _pick_segment(self, idx: int) -> None:
+        if 0 <= idx < len(self._cut_segments):
+            self._sel_seg = idx
+            s, _e = self._cut_segments[idx]
+            self._timeline.set_cut_state(self._cut_segments, self._sel_seg, self._open_start)
+            self._render_cut_pills()
+            self._timeline.set_current(s)
+            self._on_timeline_seek(s)
 
     def _jump_to_segment(self, seg_s: float, seg_e: float) -> None:
-        self._timeline.set_end(seg_e)
-        self._timeline.set_start(seg_s)
+        self._timeline.set_current(seg_s)
         self._on_timeline_seek(seg_s)
 
     def _remove_cut_segment(self, idx: int) -> None:
         if 0 <= idx < len(self._cut_segments):
             self._cut_segments.pop(idx)
-            self._timeline.set_segments(self._cut_segments)
-            self._render_cut_pills()
-            s, e = self._timeline.get_range()
-            self._on_range_changed(s, e)
+            self._sel_seg = None
+            self._refresh_cut_ui()
+            self._flash(f"Removed cut #{idx + 1}", "#A0A0A0")
+
+    def _delete_segment(self) -> None:
+        """Delete the selected cut, else the one under the playhead, else cancel a pending Start."""
+        idx = self._sel_seg
+        if idx is None or not (0 <= idx < len(self._cut_segments)):
+            idx = self._segment_index_at(self._current_sec)
+        if idx is not None:
+            self._remove_cut_segment(idx)
+            return
+        if self._open_start is not None:
+            self._open_start = None
+            self._refresh_cut_ui()
+            self._flash("Pending Start cancelled", "#A0A0A0")
+            return
+        self._flash("No cut selected", "#EF4444")
 
     def _add_cut_segment(self) -> None:
-        s, e = self._timeline.get_range()
-        if e - s < 0.25:
-            self._status_lbl.configure(text="Cut too short", text_color="#EF4444")
-            return
-        self._cut_segments.append((s, e))
-        self._cut_segments.sort(key=lambda seg: seg[0])
-        self._timeline.set_segments(self._cut_segments)
-        self._render_cut_pills()
-        self._status_lbl.configure(
-            text=f"Added Cut #{len(self._cut_segments)} ({format_duration(s)}→{format_duration(e)})",
-            text_color="#FDE68A",
-        )
-        nxt_start = min(max(0.0, self._duration - 0.5), e)
-        self._timeline.set_end(self._duration)
-        self._timeline.set_start(nxt_start)
+        """N key: same as End (kept so the old shortcut still works)."""
+        self._mark_end()
 
     def _clear_cut_segments(self) -> None:
         self._cut_segments.clear()
-        self._timeline.set_segments([])
-        self._render_cut_pills()
-        s, e = self._timeline.get_range()
-        self._on_range_changed(s, e)
-        self._status_lbl.configure(text="Cuts cleared", text_color="#A0A0A0")
+        self._open_start = None
+        self._sel_seg = None
+        self._refresh_cut_ui()
+        self._flash("Cuts cleared", "#A0A0A0")
 
     def _on_range_changed(self, start_sec: float, end_sec: float) -> None:
-        dur = max(0.0, end_sec - start_sec)
-        prefix = f"Cuts: {len(self._cut_segments)} | " if self._cut_segments else ""
-        self._range_lbl.configure(
-            text=f"{prefix}Active: {format_duration(start_sec)} → {format_duration(end_sec)} ({format_duration(dur)})"
+        # legacy drag handles of the single active range (hidden in the new flow)
+        try:
+            self._range_lbl.configure(text=f"{format_duration(start_sec)} \u2192 {format_duration(end_sec)}")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ Saving
+    def _segments_to_save(self) -> list[tuple[float, float]]:
+        if self._cut_segments:
+            return sorted(self._cut_segments, key=lambda seg: seg[0])
+        s, e = self._timeline.get_range()
+        if (s > 0.15 or e < self._duration - 0.15) and e - s >= 0.25:
+            return [(s, e)]
+        return []
+
+    def _new_output_path(self, src: Path, tag: str) -> Path:
+        out = src.with_name(f"{src.stem}_{tag}.mp4")
+        if out.exists():
+            out = src.with_name(f"{src.stem}_{tag}_{int(time.time())}.mp4")
+        return out
+
+    def _probe_new_clip(self, path: Path, game: str) -> ClipInfo | None:
+        if not path.is_file():
+            return None
+        st = path.stat()
+        info = probe_and_thumbnail(
+            ClipInfo(path=path, name=path.stem, game=game, size_bytes=st.st_size, created_at=st.st_mtime)
         )
+        save_meta_cache()
+        return info
 
     def _do_trim(self) -> None:
+        """Save cuts: one file per segment through trim_clip(). Never merges, never drops audio tracks."""
         if not self._clip:
             return
-        if self._cut_segments:
-            segments = sorted(self._cut_segments, key=lambda seg: seg[0])
-        else:
-            s, e = self._timeline.get_range()
-            if e - s < 0.2:
-                self._status_lbl.configure(text="Trim range too short", text_color="#EF4444")
-                return
-            segments = [(s, e)]
-
+        segments = self._segments_to_save()
+        if not segments:
+            self._flash("Press Start, then End, to mark a cut", "#EF4444")
+            return
         src = self._clip.path
         game_name = self._clip.game
-        replace = self._replace_var.get()
+        replace = bool(self._replace_var.get()) and len(segments) == 1
+        note = ""
+        if self._replace_var.get() and len(segments) > 1:
+            note = " (Replace ignored: several cuts)"
         mp4_target = src.with_suffix(".mp4")
-        out = (
-            src.with_name(f"{src.stem}_tmp_trim.mp4")
+        outs = (
+            [src.with_name(f"{src.stem}_tmp_trim.mp4")]
             if replace
-            else src.with_name(f"{src.stem}_trim_{int(time.time())}.mp4")
+            else [self._new_output_path(src, f"cut_{i}") for i in range(1, len(segments) + 1)]
         )
 
         self.stop_playback()
         self._trim_btn.configure(state="disabled", text="Saving...")
-        self._status_lbl.configure(
-            text=f"Merging {len(segments)} cuts to MP4..." if len(segments) > 1 else "Saving MP4 (lossless FFmpeg)...",
-            text_color="#FBBF24",
-        )
-        regions_snapshot = {k: list(v) for k, v in self._track_regions.items() if v}
-        gains_snapshot = (
-            [0.0 if tc["state"]["muted"] else tc["state"]["gain"] for tc in self._track_controls]
-            if regions_snapshot
-            else None
-        )
+        self._flash(f"Saving {len(segments)} cut(s)...{note}", "#FBBF24")
 
         def worker() -> None:
             if replace:
                 self._release_capture_safely(async_kill=False)
-
-            ok, msg = trim_and_merge_segments(
-                src, segments, out, track_gains=gains_snapshot, track_regions=regions_snapshot or None
-            )
-            final_clip: ClipInfo | None = None
-            if ok and replace:
-                try:
-                    src.unlink(missing_ok=True)
-                    if mp4_target.exists() and mp4_target != src:
-                        mp4_target.unlink(missing_ok=True)
-                    out.rename(mp4_target)
-                    msg = str(mp4_target)
-                except Exception as exc:
-                    ok = False
-                    msg = str(exc)
-
-            if ok:
-                target_path = Path(msg)
-                if target_path.is_file():
-                    st = target_path.stat()
-                    final_clip = probe_and_thumbnail(
-                        ClipInfo(
-                            path=target_path,
-                            name=target_path.stem,
-                            game=game_name,
-                            size_bytes=st.st_size,
-                            created_at=st.st_mtime,
-                        )
-                    )
-                    save_meta_cache()
-
-            self._post_ui(lambda: self._on_trim_done(ok, msg, final_clip, replace))
+            saved: list[ClipInfo] = []
+            failures: list[str] = []
+            for i, ((s, e), out) in enumerate(zip(segments, outs), start=1):
+                self._post_ui(lambda i=i: self._flash(f"Saving cut {i} of {len(segments)}...", "#FBBF24"))
+                ok, msg = trim_clip(src, s, e, out, lossless=True)
+                if ok and replace:
+                    try:
+                        src.unlink(missing_ok=True)
+                        if mp4_target.exists() and mp4_target != src:
+                            mp4_target.unlink(missing_ok=True)
+                        out.rename(mp4_target)
+                        msg = str(mp4_target)
+                    except Exception as exc:
+                        ok, msg = False, str(exc)
+                if not ok:
+                    failures.append(f"cut #{i}: {msg[:60]}")
+                    continue
+                info = self._probe_new_clip(Path(msg), game_name)
+                if info is not None:
+                    saved.append(info)
+            self._post_ui(lambda: self._on_cuts_saved(saved, failures, replace))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_trim_done(
-        self, ok: bool, msg: str, final_clip: ClipInfo | None, replaced: bool
+    def _do_merge(self) -> None:
+        """Merge cuts: explicit second action that joins every segment into ONE file."""
+        if not self._clip or len(self._cut_segments) < 2:
+            return
+        segments = sorted(self._cut_segments, key=lambda seg: seg[0])
+        src = self._clip.path
+        game_name = self._clip.game
+        out = self._new_output_path(src, "merged")
+        self.stop_playback()
+        self._trim_btn.configure(state="disabled", text="Merging...")
+        self._flash(f"Merging {len(segments)} cuts...", "#FBBF24")
+
+        def worker() -> None:
+            ok, msg = trim_and_merge_segments(src, segments, out)
+            saved: list[ClipInfo] = []
+            failures: list[str] = []
+            if ok:
+                info = self._probe_new_clip(Path(msg), game_name)
+                if info is not None:
+                    saved.append(info)
+            else:
+                failures.append(msg[:80])
+            self._post_ui(lambda: self._on_cuts_saved(saved, failures, False, merged=True))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cuts_saved(
+        self, saved: list[ClipInfo], failures: list[str], replaced: bool, merged: bool = False
     ) -> None:
-        self._trim_btn.configure(
-            state="normal",
-            text=f"✂ Merge ({len(self._cut_segments)})" if self._cut_segments else "✂ Save MP4",
-        )
-        if ok and final_clip is not None:
-            self.on_clip_updated(final_clip)
-            if replaced:
-                self.load_clip(final_clip, auto_play=False)
-            if self.on_notify:
-                self.on_notify(
-                    "MP4 Saved ✓",
-                    final_clip.name,
-                    action_text="Open Clip →",
-                    on_action=(lambda c=final_clip: self.on_open_clip(c)) if self.on_open_clip else None,
-                )
-            self._status_lbl.configure(text="Saved MP4 ✓", text_color="#76B900")
-        else:
-            self._status_lbl.configure(text=f"Error: {msg[:38]}", text_color="#EF4444")
+        self._trim_btn.configure(state="normal")
+        self._refresh_cut_ui()
+        for info in saved:
+            self.on_clip_updated(info)
+        if replaced and saved:
+            self.load_clip(saved[0], auto_play=False)
+        if saved and self.on_notify:
+            first = saved[0]
+            if merged:
+                title = "Cuts merged \u2713"
+            elif len(saved) == 1:
+                title = "Cut saved \u2713"
+            else:
+                title = f"{len(saved)} cuts saved \u2713"
+            self.on_notify(
+                title,
+                first.name if len(saved) == 1 else f"{first.name} \u2026 {saved[-1].name}",
+                action_text="Open clip \u2192",
+                on_action=(lambda c=first: self.on_open_clip(c)) if self.on_open_clip else None,
+            )
+        if failures:
+            self._flash("Failed: " + "; ".join(failures)[:90], "#EF4444")
+        elif saved:
+            self._flash("Saved \u2713", "#76B900")

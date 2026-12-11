@@ -241,6 +241,7 @@ def scan_clips(
     clips_dir: str,
     auto_folder: bool = True,
     imported_paths: list[str] | None = None,
+    extra_folders: list[str] | None = None,
 ) -> list[ClipInfo]:
     """Fast scan using os.scandir + smart game name cleanup + optional manual-import filtering."""
     clips: list[ClipInfo] = []
@@ -270,6 +271,37 @@ def scan_clips(
                 clips.append(clip)
             except Exception:
                 continue
+
+    # Folders the user added in Settings > Library (files are only read, never moved).
+    for raw_folder in extra_folders or []:
+        try:
+            froot = Path(raw_folder)
+            if not froot.is_dir():
+                continue
+            for p, st in _fast_walk_videos(froot):
+                try:
+                    sp = str(p.resolve())
+                    if sp in seen:
+                        continue
+                    if not is_video_file_ready(p):
+                        continue
+                    seen.add(sp)
+                    rel = p.relative_to(froot)
+                    raw_game = rel.parts[0] if len(rel.parts) > 1 else froot.name
+                    clip = ClipInfo(
+                        path=p,
+                        name=p.stem,
+                        game=clean_game_name(raw_game, p.name),
+                        size_bytes=st.st_size,
+                        created_at=st.st_mtime,
+                        markers=get_clip_markers(p),
+                    )
+                    apply_cached_meta(clip)
+                    clips.append(clip)
+                except Exception:
+                    continue
+        except Exception:
+            continue
 
     for raw_imp in imported_paths or []:
         try:
@@ -373,7 +405,7 @@ def launch_in_mpc(clip_path: Path, mpc_path: str, fullscreen: bool = False) -> b
     return True
 
 
-def trim_clip(
+def _trim_clip_raw(
     input_path: Path,
     start_sec: float,
     end_sec: float,
@@ -463,7 +495,7 @@ def trim_clip(
         return False, str(exc)
 
 
-def trim_and_merge_segments(
+def _trim_and_merge_segments_raw(
     input_path: Path,
     segments: list[tuple[float, float]],
     output_path: Path,
@@ -476,7 +508,7 @@ def trim_and_merge_segments(
         return False, "No valid cut segments"
     has_audio_edits = track_gains is not None or bool(track_regions)
     if len(valid) == 1 and not has_audio_edits:
-        return trim_clip(input_path, valid[0][0], valid[0][1], output_path, lossless=True)
+        return _trim_clip_raw(input_path, valid[0][0], valid[0][1], output_path, lossless=True)
     if len(valid) == 1 and has_audio_edits:
         gains = track_gains if track_gains is not None else [1.0]
         return export_audio_mix(
@@ -541,7 +573,7 @@ def trim_and_merge_segments(
                 [
                     ffmpeg_exe, "-nostdin", "-y",
                     "-f", "concat", "-safe", "0", "-i", str(list_txt),
-                    "-c", "copy", "-movflags", "+faststart", str(output_path),
+                    "-map", "0", "-c", "copy", "-movflags", "+faststart", str(output_path),
                 ],
                 capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=180,
             )
@@ -549,20 +581,30 @@ def trim_and_merge_segments(
                 return True, str(output_path)
 
         # Fallback: accurate re-encode concat if stream-copy TS failed
+        n_aud = max(1, len(inspect_audio_tracks(input_path)))
         filter_parts = []
         concat_inputs = []
         for idx, (s, e) in enumerate(valid):
-            filter_parts.append(
-                f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}];"
-                f"[0:a:0]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{idx}]"
-            )
-            concat_inputs.append(f"[v{idx}][a{idx}]")
-        fc = ";".join(filter_parts) + f";{''.join(concat_inputs)}concat=n={len(valid)}:v=1:a=1[vout][aout]"
+            parts = [f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}]"]
+            for a in range(n_aud):
+                parts.append(
+                    f"[0:a:{a}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{idx}_{a}]"
+                )
+            filter_parts.append(";".join(parts))
+            concat_inputs.append(f"[v{idx}]" + "".join(f"[a{idx}_{a}]" for a in range(n_aud)))
+        out_labels = "".join(f"[ao{a}]" for a in range(n_aud))
+        fc = (
+            ";".join(filter_parts)
+            + f";{''.join(concat_inputs)}concat=n={len(valid)}:v=1:a={n_aud}[vout]{out_labels}"
+        )
+        aud_maps: list[str] = []
+        for a in range(n_aud):
+            aud_maps.extend(["-map", f"[ao{a}]"])
         fb = subprocess.run(
             [
                 ffmpeg_exe, "-nostdin", "-y", "-i", str(input_path),
                 "-filter_complex", fc,
-                "-map", "[vout]", "-map", "[aout]",
+                "-map", "[vout]", *aud_maps,
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(output_path),
             ],
@@ -571,6 +613,62 @@ def trim_and_merge_segments(
         if fb.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 1024:
             return True, str(output_path)
         return False, fb.stderr[-300:] if fb.stderr else "Multi-cut merge failed"
+
+
+def _audio_stream_count(path: Path) -> int:
+    try:
+        return len(inspect_audio_tracks(path))
+    except Exception:
+        return 0
+
+
+def _verify_audio_kept(source: Path, result: tuple[bool, str], what: str = "Cut") -> tuple[bool, str]:
+    """Never hand back a file that lost audio tracks the source had.
+
+    A 4-track recording that comes back with 1 track is a silent data loss, so the
+    output is deleted, the source stays untouched, and the failure is reported.
+    """
+    ok, msg = result
+    if not ok:
+        return result
+    out = Path(msg)
+    want = _audio_stream_count(source)
+    got = _audio_stream_count(out)
+    if want and got < want:
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False, f"{what} dropped audio ({got} of {want} tracks kept). Original is untouched."
+    return result
+
+
+def trim_clip(
+    input_path: Path,
+    start_sec: float,
+    end_sec: float,
+    output_path: Path,
+    lossless: bool = True,
+) -> tuple[bool, str]:
+    """Trim one range, keeping every audio stream; fails loudly if any stream is lost."""
+    return _verify_audio_kept(
+        input_path, _trim_clip_raw(input_path, start_sec, end_sec, output_path, lossless), "Trim"
+    )
+
+
+def trim_and_merge_segments(
+    input_path: Path,
+    segments: list[tuple[float, float]],
+    output_path: Path,
+    track_gains: list[float] | None = None,
+    track_regions: dict[int, list[tuple[float, float, float]]] | None = None,
+) -> tuple[bool, str]:
+    """Merge several ranges into one file. Without mix edits every audio stream must survive."""
+    res = _trim_and_merge_segments_raw(input_path, segments, output_path, track_gains, track_regions)
+    if track_gains is not None or track_regions:
+        return res  # explicit mixdown: a single mixed stream is the intended result
+    return _verify_audio_kept(input_path, res, "Merge")
+
 
 
 def inspect_audio_tracks(clip_path: Path) -> list[dict]:
@@ -749,8 +847,13 @@ def compress_for_discord(
     target_mb: float = 9.2,
     track_gains: list[float] | None = None,
     track_regions: dict[int, list[tuple[float, float, float]]] | None = None,
+    on_progress=None,
 ) -> tuple[bool, str]:
-    """Compress a clip to fit cleanly under Discord's file upload limit, preserving all edited audio tracks."""
+    """Compress a clip to fit under Discord's upload limit, keeping the edited audio mix.
+
+    Runs ffmpeg with live progress (on_progress(fraction 0..1)); 60 fps is dropped to 30 for the
+    small targets so it finishes in a fraction of the time.
+    """
     dur = max(1.0, float(duration_sec or 15.0))
     total_kbps = max(250, int((target_mb * 8192.0) / dur))
     audio_kbps = 96 if total_kbps > 400 else 64
@@ -758,43 +861,66 @@ def compress_for_discord(
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     fc = _resolve_mix_filter_for_clip(input_path, track_gains, track_regions)
-    cmd = [ffmpeg_exe, "-nostdin", "-y", "-i", str(input_path)]
+    cmd = [ffmpeg_exe, "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats",
+           "-i", str(input_path)]
     if fc:
         cmd.extend(["-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+    vf = "scale='min(1280,iw)':-2"
+    if target_mb < 30:
+        vf += ",fps=30"
     cmd.extend([
-        "-vf",
-        "scale='min(1280,iw)':-2",
-        "-c:v",
-        "libx264",
-        "-b:v",
-        f"{video_kbps}k",
-        "-maxrate",
-        f"{int(video_kbps * 1.25)}k",
-        "-bufsize",
-        f"{int(video_kbps * 2)}k",
-        "-preset",
-        "veryfast",
-        "-c:a",
-        "aac",
-        "-b:a",
-        f"{audio_kbps}k",
-        "-ac",
-        "2",
-        "-movflags",
-        "+faststart",
+        "-vf", vf,
+        "-c:v", "libx264",
+        "-b:v", f"{video_kbps}k",
+        "-maxrate", f"{int(video_kbps * 1.25)}k",
+        "-bufsize", f"{int(video_kbps * 2)}k",
+        "-preset", "veryfast",
+        "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2",
+        "-movflags", "+faststart",
         str(output_path),
     ])
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=300,
         )
+        err_chunks: list[str] = []
+
+        def _drain_err() -> None:
+            try:
+                for line in proc.stderr:  # type: ignore[union-attr]
+                    err_chunks.append(line)
+            except Exception:
+                pass
+
+        import threading as _th
+        import time as _t
+
+        _th.Thread(target=_drain_err, daemon=True).start()
+        started = _t.time()
+        for line in proc.stdout:  # type: ignore[union-attr]
+            if line.startswith("out_time_ms="):
+                try:
+                    done = int(line.split("=", 1)[1]) / 1_000_000.0
+                    if on_progress:
+                        on_progress(max(0.0, min(0.99, done / dur)))
+                except (ValueError, ZeroDivisionError):
+                    pass
+            if _t.time() - started > 900:
+                proc.kill()
+                return False, "Took too long"
+        proc.wait(timeout=30)
         if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 1024:
+            if on_progress:
+                on_progress(1.0)
             return True, str(output_path)
-        return False, proc.stderr[-300:] if proc.stderr else "Compression failed"
+        err = "".join(err_chunks)[-300:]
+        return False, err or "Compression failed"
     except Exception as exc:
         return False, str(exc)
 
@@ -1189,7 +1315,7 @@ def merge_multiple_clips(clip_paths: list[Path], output_path: Path) -> tuple[boo
             proc = subprocess.run(
                 [
                     ffmpeg_exe, "-nostdin", "-y", "-i", str(p),
-                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-map", "0:v:0", "-map", "0:a?",
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                     "-f", "mpegts", str(ts),
                 ],

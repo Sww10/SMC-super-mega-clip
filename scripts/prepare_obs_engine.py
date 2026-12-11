@@ -112,6 +112,20 @@ def prepare_engine(src_dir: Path = DEFAULT_OBS_SRC, dest_dir: Path = ENGINE_DIR)
     # Empty obs-plugins/64bit folder (required by OBS module scanner when --only-bundled-plugins is used)
     (dest_dir / "obs-plugins" / "64bit").mkdir(parents=True, exist_ok=True)
 
+    # 3b. SMC native 4-track audio plugin (built from native/plugin). OBS runs with
+    #     OBS is launched WITHOUT --only-bundled-plugins (that flag made OBS ignore it), so it
+    #     lives in obs-plugins/64bit/.
+    for cand in (
+        ROOT / "native" / "plugin" / "build" / "Release" / "smc-audio-sources.dll",
+        ROOT / "native" / "bin" / "smc-audio-sources.dll",
+    ):
+        if cand.is_file():
+            plug_dst = dest_dir / "obs-plugins" / "64bit"
+            plug_dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cand, plug_dst / cand.name)
+            print(f"Installed SMC native audio plugin from {cand}")
+            break
+
     # 4. Copy bundled ClipVault Lua scripts
     scripts_dst = dest_dir / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)

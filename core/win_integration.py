@@ -145,6 +145,26 @@ def is_explorer_open_with_registered() -> bool:
         return False
 
 
+def register_default_app_capabilities() -> tuple[bool, str]:
+    """Make SMC appear in Windows 'Default apps' so the user can pick it for .mp4/.mkv."""
+    try:
+        import winreg
+
+        cmd, _exe = _launch_command_template()
+        cap = r"Software\SMC\Capabilities"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, cap) as k:
+            winreg.SetValueEx(k, "ApplicationName", 0, winreg.REG_SZ, "SMC")
+            winreg.SetValueEx(k, "ApplicationDescription", 0, winreg.REG_SZ, "SMC game clip player and recorder")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"{cap}\FileAssociations") as k:
+            for ext in VIDEO_EXTS:
+                winreg.SetValueEx(k, ext, 0, winreg.REG_SZ, _PROGID)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\RegisteredApplications") as k:
+            winreg.SetValueEx(k, "SMC", 0, winreg.REG_SZ, cap)
+        return True, "SMC can now be chosen as the default video app."
+    except Exception as exc:
+        return False, str(exc)
+
+
 def open_windows_default_apps_settings() -> None:
     try:
         os.startfile("ms-settings:defaultapps")
@@ -199,3 +219,37 @@ def start_open_clip_listener(on_open_clip: Callable[[str], None]) -> socket.sock
 
     threading.Thread(target=_accept_loop, daemon=True, name="ClipOpenIPC").start()
     return srv
+
+
+def send_to_recycle_bin(path) -> bool:
+    """Move a file to the Windows Recycle Bin (undo-able). Returns True on success."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 0x4, 0x10, 0x40, 0x400
+    try:
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = FO_DELETE
+        op.pFrom = str(path) + "\0"  # double-NUL terminated (ctypes adds the second)
+        op.pTo = None
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        from pathlib import Path as _P
+
+        return rc == 0 and not op.fAnyOperationsAborted and not _P(path).exists()
+    except Exception:
+        return False

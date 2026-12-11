@@ -276,3 +276,15 @@ def set_active_theme(theme_id: str | None) -> ThemePalette:
     pal = get_theme(theme_id)
     _ACTIVE_THEME_ID = pal["id"]
     return pal
+
+
+def mix(a: str, b: str, t: float) -> str:
+    """Blend colour a toward b by t (0..1); both '#RRGGBB'."""
+    try:
+        ar, ag, ab = (int(a[i:i + 2], 16) for i in (1, 3, 5))
+        br, bg, bb = (int(b[i:i + 2], 16) for i in (1, 3, 5))
+        return "#%02X%02X%02X" % (
+            round(ar + (br - ar) * t), round(ag + (bg - ag) * t), round(ab + (bb - ab) * t)
+        )
+    except Exception:
+        return a

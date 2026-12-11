@@ -27,6 +27,7 @@ from config import (
     detect_embedded_obs_path,
     is_windows_startup_enabled,
     load_config,
+    normalize_replay_slots,
     save_config,
     set_windows_startup,
 )
@@ -41,24 +42,29 @@ from core.media_engine import (
     compress_for_discord,
     convert_to_mp4,
     copy_file_to_clipboard,
+    extract_hover_scrub_frames,
     format_duration,
     format_size,
     get_storage_breakdown,
     is_video_file_ready,
+    launch_in_mpc,
     merge_multiple_clips,
     probe_and_thumbnail,
     rename_clip_markers,
     save_meta_cache,
     scan_clips,
     set_clip_markers,
+    trim_clip,
     wait_and_organize_clip,
 )
 from core.obs_client import OBSStatus, OBSWebSocketClient
-from core.obs_config import apply_capture_source_mode, set_active_obs_mode
+from core.mic_gate import MicGate
+from core.obs_config import apply_capture_source_mode, set_active_obs_mode, update_obs_replay_duration
 from core.time_tracker import TimeTracker, format_hm
 from core.ui_sounds import play_ui_sound
 from core.updater import apply_update_package, check_for_updates
 from core.win_integration import (
+    send_to_recycle_bin,
     is_explorer_open_with_registered,
     open_windows_default_apps_settings,
     register_explorer_open_with,
@@ -66,6 +72,9 @@ from core.win_integration import (
     unregister_explorer_open_with,
 )
 from ui.apple_theme import (
+    ACCENT,
+    ACCENT_DARK_TEXT,
+    ACCENT_HOVER,
     BG_BASE,
     BG_ELEVATED,
     BG_SIDEBAR,
@@ -80,11 +89,13 @@ from ui.apple_theme import (
     iOSSwitch,
     lerp_color,
 )
+from ui.game_picker import GamePicker, matches_game
+from ui.dialogs import ask_confirm, show_error
 from ui.inline_player import InlinePlayerPanel, _suppress_lav_tray_icons
 from ui.obs_studio_panel import OBSStudioControlPanel
 from ui.setup_wizard import SetupWizardDialog
 from ui.share_panel import ShareSettingsPanel
-from ui.themes import THEMES, get_theme, set_active_theme
+from ui.themes import THEMES, get_theme, mix, set_active_theme
 from ui.toast import ToastNotification
 
 
@@ -190,8 +201,11 @@ class ClipVaultApp:
         self._last_obs_sig: tuple | None = None
         self._gallery_dirty = True
         self._current_page = 0
-        self._page_size = int(getattr(self.cfg, "clips_per_page", 18))
+        self._page_size = int(getattr(self.cfg, "clips_per_page", 12) or 12)
+        if self._page_size <= 0 or self._page_size > 24:
+            self._page_size = 12  # a huge page makes scrolling tear; keep it light
         self._carousel_idx = 0
+        self._live_tooltips: set = set()
         self._carousel_img: ctk.CTkImage | None = None
         self._thumb_cache: dict[tuple[str, float], ctk.CTkImage] = {}
 
@@ -249,6 +263,10 @@ class ClipVaultApp:
         apply_win11_glass(self._root_hwnd(), rounded=True, backdrop="none")
         self.root.bind("<KeyPress>", self._on_key_press)
 
+        self._pending_slot: tuple[int, float] | None = None
+        self._sync_replay_buffer_length(restart=False)
+        self._mic_gate = MicGate(self.obs, lambda: self.cfg.mic_mode, lambda: self.cfg.hotkey_mic_ptt)
+        self._mic_gate.start()
         self._register_hotkeys()
         self._tray_icon: pystray.Icon | None = None
         self._start_tray()
@@ -397,6 +415,7 @@ class ClipVaultApp:
                 on_hotkeys_updated=self._register_hotkeys,
                 on_pause_hotkeys=self.hotkeys.pause,
                 on_resume_hotkeys=self.hotkeys.resume,
+                on_open_settings=lambda: self._open_drawer("settings"),
             ),
             "share": ShareSettingsPanel(
                 self._drawer,
@@ -410,6 +429,231 @@ class ClipVaultApp:
         }
         self._transition_curtain = ctk.CTkFrame(self._drawer, fg_color=BG_BASE, corner_radius=0)
         self._mounted_drawer_key: str | None = None
+        self._build_status_bar()
+
+    # ------------------------------------------------------------------ Top status bar (every page)
+    STATUS_H = 40
+
+    def _build_status_bar(self) -> None:
+        """Always-visible strip: detected game, replay buffer, free disk, mic mode, primary save."""
+        self._obs_status: OBSStatus | None = None
+        self._disk_cache: tuple[float, int] = (0.0, -1)
+        bar = ctk.CTkFrame(self._drawer, height=self.STATUS_H, fg_color=BG_SIDEBAR, corner_radius=0)
+        bar.pack_propagate(False)
+        self._status_bar = bar
+        self._status_bar_shown = False
+
+        def chip(parent) -> ctk.CTkLabel:
+            lbl = ctk.CTkLabel(
+                parent, text="", height=24, corner_radius=12, fg_color=BG_ELEVATED,
+                text_color="#D4D4D8", font=("Segoe UI", 11, "bold"), padx=10,
+            )
+            lbl.pack(side="left", padx=(0, 6), pady=8)
+            return lbl
+
+        left = ctk.CTkFrame(bar, fg_color="transparent")
+        left.pack(side="left", fill="y", padx=(12, 0))
+        self._chip_game = chip(left)
+        self._chip_buffer = chip(left)
+        self._chip_disk = chip(left)
+        self._chip_mic = chip(left)
+
+        self._btn_top_save = ctk.CTkButton(
+            bar, text="Save replay", width=150, height=26, corner_radius=13,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ACCENT_DARK_TEXT,
+            font=("Segoe UI", 11, "bold"), command=self._save_primary_replay,
+        )
+        self._btn_top_save.pack(side="right", padx=12, pady=7)
+        ctk.CTkFrame(self._drawer, height=1, fg_color=BORDER_SUBTLE, corner_radius=0)  # keeps z-order stable
+        self._refresh_status_bar()
+
+    def _status_bar_visible(self) -> bool:
+        return not (self._player_fullscreen or self._pip_mode)
+
+    def _place_page(self, key: str) -> None:
+        off = self.STATUS_H if self._status_bar_visible() else 0
+        tk.Place.place_configure(
+            self._drawer_frames[key], x=0, y=off, relx=0, rely=0, relwidth=1.0, relheight=1.0, height=-off, width=""
+        )
+
+    def _apply_status_bar_layout(self) -> None:
+        show = self._status_bar_visible()
+        if show:
+            tk.Place.place_configure(self._status_bar, x=0, y=0, relwidth=1.0, height=self.STATUS_H, width="")
+            self._status_bar.tkraise()
+        else:
+            self._status_bar.place_forget()
+        self._status_bar_shown = show
+        if self._mounted_drawer_key:
+            self._place_page(self._mounted_drawer_key)
+            if show:
+                self._status_bar.tkraise()
+
+    def _fmt_buffer_len(self) -> str:
+        sec = int(getattr(self.cfg, "replay_seconds", 60) or 60)
+        m, r = divmod(sec, 60)
+        return f"{m}:{r:02d}" if m else f"{r}s"
+
+    def _refresh_status_bar(self) -> None:
+        if self._stopping:
+            return
+        try:
+            # game (the audio engine keeps this fresh in the background)
+            from core.game_detector import get_recent_detected_game
+
+            name, _spec = get_recent_detected_game(max_age_sec=900.0)
+            self._chip_game.configure(
+                text=f"●  {name}" if name else "No game",
+                text_color="#A3E635" if name else "#8E92A0",
+            )
+
+            # replay buffer
+            st = self._obs_status
+            if st is None or not st.obs_running:
+                txt, col = "Replay · starting", "#FBBF24"
+            elif not st.connected:
+                txt, col = "Replay · connecting", "#FBBF24"
+            elif st.is_replay_active:
+                txt, col = f"Replay · {self._fmt_buffer_len()}", "#A3E635"
+            elif st.last_error:
+                txt, col = "Replay · failed", "#F87171"
+            else:
+                txt, col = "Replay · off", "#F87171"
+            self._chip_buffer.configure(text=txt, text_color=col)
+
+            # free disk (cached 30s)
+            now = time.monotonic()
+            if now - self._disk_cache[0] > 30.0 or self._disk_cache[1] < 0:
+                try:
+                    free = shutil.disk_usage(self.cfg.clips_dir or str(Path.home())).free
+                except Exception:
+                    free = -1
+                self._disk_cache = (now, free)
+            free = self._disk_cache[1]
+            if free >= 0:
+                gb = free / (1024 ** 3)
+                low = gb < 20
+                self._chip_disk.configure(
+                    text=f"{'⚠ ' if low else ''}{gb:.0f} GB free",
+                    text_color="#F87171" if low else "#D4D4D8",
+                )
+            else:
+                self._chip_disk.configure(text="Disk ?", text_color="#8E92A0")
+
+            self._chip_mic.configure(text=self._mic_mode_text(), text_color="#D4D4D8")
+            self._btn_top_save.configure(text=self._primary_save_label())
+        except Exception:
+            pass
+
+    def _mic_mode_text(self) -> str:
+        if getattr(self.cfg, "mic_mode", "always") == "ptt":
+            if not (self.cfg.hotkey_mic_ptt or "").strip():
+                return "Mic · pick a key"
+            return "Mic · Push-to-talk"
+        return "Mic · Always"
+
+    # -- instant replay slots (up to 5 "save the last N" buttons) ---------------------------
+    @staticmethod
+    def _fmt_secs(sec: int) -> str:
+        sec = int(sec)
+        h, rem = divmod(sec, 3600)
+        m, r = divmod(rem, 60)
+        if h:
+            return f"{h}:{m:02d}:{r:02d}"
+        return f"{m}:{r:02d}"
+
+    def _replay_slots(self) -> list[dict]:
+        self.cfg.replay_slots = normalize_replay_slots(getattr(self.cfg, "replay_slots", None))
+        return self.cfg.replay_slots
+
+    def _enabled_slots(self) -> list[dict]:
+        out = [s for s in self._replay_slots() if s.get("enabled", True)]
+        return out or [self._replay_slots()[0]]
+
+    def _primary_slot(self) -> dict:
+        return self._enabled_slots()[0]
+
+    def _primary_save_label(self) -> str:
+        slot = self._primary_slot()
+        key = (slot.get("hotkey") or "").upper().replace("+", " + ")
+        base = f"Save last {self._fmt_secs(slot['seconds'])}"
+        return f"{base}   {key}" if key else base
+
+    def _sync_replay_buffer_length(self, restart: bool = True) -> None:
+        """The OBS buffer must be at least as long as the longest enabled slot."""
+        need = max(int(s["seconds"]) for s in self._enabled_slots()) + 3
+        if int(getattr(self.cfg, "replay_seconds", 0) or 0) != need:
+            self.cfg.replay_seconds = need
+            save_config(self.cfg)
+            try:
+                update_obs_replay_duration(need, mode=self.cfg.obs_mode)
+            except Exception:
+                pass
+            if restart:
+                try:
+                    self.obs.restart_replay_buffer()
+                except Exception:
+                    pass
+
+    def _save_replay_slot(self, idx: int = 0) -> None:
+        slots = self._enabled_slots()
+        slot = slots[min(idx, len(slots) - 1)]
+        sec = int(slot["seconds"])
+        self._pending_slot = (sec, time.time())
+        if self.cfg.toast_notifications:
+            self._post_ui(
+                lambda: self.toast.show("Saving replay", f"Last {self._fmt_secs(sec)}", duration_ms=1500)
+            )
+        self.obs.save_replay_buffer()
+
+    def _save_primary_replay(self) -> None:
+        self._save_replay_slot(0)
+
+    def _take_pending_slot(self) -> int | None:
+        p = self._pending_slot
+        self._pending_slot = None
+        if p and (time.time() - p[1]) < 25.0:
+            return int(p[0])
+        return None
+
+    def _trim_replay_to_last(self, path: Path, seconds: int) -> Path:
+        """Keep only the last N seconds of a freshly saved replay (all audio tracks kept)."""
+        try:
+            probe = probe_and_thumbnail(
+                ClipInfo(path=path, name=path.stem, game="", size_bytes=path.stat().st_size, created_at=time.time())
+            )
+            dur = float(probe.duration_sec or 0.0)
+            if dur <= seconds + 2.0:
+                return path
+            tmp = path.with_name(f"{path.stem}__slot{path.suffix}")
+            ok, _msg = trim_clip(path, max(0.0, dur - seconds), dur, tmp)
+            if ok and tmp.is_file() and tmp.stat().st_size > 0:
+                os.replace(tmp, path)
+                return path
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return path
+
+    # -- microphone gate --------------------------------------------------------------------
+    def _set_mic_mode(self, mode: str, notify: bool = True) -> None:
+        mode = "ptt" if mode == "ptt" else "always"
+        self.cfg.mic_mode = mode
+        save_config(self.cfg)
+        if mode == "ptt" and not (self.cfg.hotkey_mic_ptt or "").strip():
+            if notify:
+                self.toast.show("Push-to-talk", "Choose a push-to-talk key in Settings > Microphone")
+        elif notify:
+            self.toast.show(
+                "Microphone",
+                "Mic is recorded only while push-to-talk is held." if mode == "ptt" else "Mic is always recorded.",
+                duration_ms=2200,
+            )
+        self._refresh_status_bar()
+
+    def _toggle_mic_mode(self) -> None:
+        self._set_mic_mode("always" if self.cfg.mic_mode == "ptt" else "ptt")
 
     def _divider(self, parent: ctk.CTkFrame, padx: int = 16, pady: int = 6) -> None:
         ctk.CTkFrame(parent, height=1, fg_color="#343434", corner_radius=0).pack(
@@ -478,24 +722,20 @@ class ClipVaultApp:
             command=lambda: self._start_remote_update(self._pending_update_info) if self._pending_update_info else None,
         )
 
-        gal_row = ctk.CTkFrame(self._sidebar, height=42, fg_color="transparent", corner_radius=8)
-        gal_row.pack(fill="x", padx=8, pady=(8, 2))
-        gal_row.pack_propagate(False)
-        gal_ico = ctk.CTkLabel(gal_row, text="🖼", width=30, font=("Segoe UI", 14), text_color="#CCCCCC")
-        gal_ico.pack(side="left", padx=(10, 6))
-        gal_lbl = ctk.CTkLabel(gal_row, text="Gallery", font=("Segoe UI", 13), text_color="#F0F0F0", anchor="w")
-        gal_lbl.pack(side="left", fill="x", expand=True)
-        gal_arr = ctk.CTkLabel(gal_row, text="›", width=26, font=("Segoe UI", 18), text_color="#A0A0A0")
-        gal_arr.pack(side="right", padx=(0, 10))
-        for _gw in (gal_row, gal_ico, gal_lbl, gal_arr):
-            _gw.bind("<Enter>", lambda _e, r=gal_row: r.configure(fg_color="#2B2B2B"))
-            _gw.bind("<Leave>", lambda _e, r=gal_row: r.configure(fg_color="transparent"))
-            _gw.bind("<ButtonRelease-1>", lambda _e: self._toggle_drawer("gallery"))
-        self._sidebar_rows["gallery"] = gal_row
+        self._row_gal_sub, _gal_btn, r_gal = self._make_menu_row(
+            icon="🖼",
+            title="Gallery",
+            subtitle="Your clips",
+            action_text="›",
+            on_row_click=lambda: self._toggle_drawer("gallery"),
+            on_action_click=lambda: self._toggle_drawer("gallery"),
+        )
+        self._sidebar_rows["gallery"] = r_gal
 
-        car = ctk.CTkFrame(self._sidebar, fg_color="transparent", height=94)
-        car.pack(fill="x", padx=14, pady=(2, 8))
+        # Latest-clips strip under the Gallery row (browse the newest clips with ‹ ›).
+        car = ctk.CTkFrame(self._sidebar, fg_color="transparent", height=92)
         car.pack_propagate(False)
+        car.pack(fill="x", padx=12, pady=(0, 6))
 
         ctk.CTkButton(
             car,
@@ -563,7 +803,7 @@ class ClipVaultApp:
             icon="⏺",
             title="Record",
             subtitle="Start / Stop recording",
-            action_text="▶",
+            action_text="Start",
             on_row_click=self.obs.toggle_record,
             on_action_click=self.obs.toggle_record,
             with_pulse=True,
@@ -575,8 +815,8 @@ class ClipVaultApp:
             title="Instant Replay",
             subtitle="",
             action_text="Save",
-            on_row_click=self.obs.save_replay_buffer,
-            on_action_click=self.obs.save_replay_buffer,
+            on_row_click=self._save_primary_replay,
+            on_action_click=self._save_primary_replay,
             with_pulse=False,
         )
         self._rep_pulse_canvas: tk.Canvas | None = None
@@ -603,20 +843,17 @@ class ClipVaultApp:
         )
         self._sidebar_rows["share"] = r_share
 
-        ctk.CTkFrame(self._sidebar, fg_color="transparent").pack(fill="both", expand=True)
-
-        self._divider(self._sidebar, padx=16, pady=6)
-
         self._row_stats_sub, _, r_stats = self._make_menu_row(
             icon="📊",
             title="Statistics",
-            subtitle="PC Today: 0s • Clips: 0",
+            subtitle="Screen time & storage",
             action_text="›",
             on_row_click=lambda: self._toggle_drawer("stats"),
             on_action_click=lambda: self._toggle_drawer("stats"),
         )
         self._sidebar_rows["stats"] = r_stats
-        ctk.CTkFrame(self._sidebar, height=8, fg_color="transparent").pack()
+
+        ctk.CTkFrame(self._sidebar, fg_color="transparent").pack(fill="both", expand=True)
 
         # Sliding vertical active indicator pill (#4)
         self._sidebar_pill = ctk.CTkFrame(
@@ -712,6 +949,7 @@ class ClipVaultApp:
         self._open_inline_player(clip)
 
     def _update_container_layout(self) -> None:
+        self._apply_status_bar_layout()
         h = self._current_height()
         if self._pip_mode:
             self._v_sep.place_forget()
@@ -783,7 +1021,7 @@ class ClipVaultApp:
                 {"icon": "☁", "title": "Google Drive Sync", "subtitle": "Connect Drive & auto-sync", "action": lambda: self._open_drawer("share")},
                 {"icon": "📊", "title": "Statistics & Storage", "subtitle": "Screen Time & Disk cleanup", "action": lambda: self._open_drawer("stats")},
                 {"icon": "⚙", "title": "Settings", "subtitle": "Hotkeys, folders & startup", "action": lambda: self._open_drawer("settings")},
-                {"icon": "⚡", "title": "Save Instant Replay", "subtitle": "Save replay buffer now", "action": self.obs.save_replay_buffer},
+                {"icon": "⚡", "title": "Save Instant Replay", "subtitle": "Save replay buffer now", "action": self._save_primary_replay},
                 {"icon": "⏺", "title": "Record Start / Stop", "subtitle": "Toggle recording", "action": self.obs.toggle_record},
             ]
             out = []
@@ -841,6 +1079,25 @@ class ClipVaultApp:
             state_token=self._pill_anim_token,
         )
 
+    def _animate_window_width(self, start_w: int, end_w: int, on_done=None, duration: int = 200) -> None:
+        """Slide the window edge so the drawer is revealed/hidden smoothly instead of popping."""
+        self._update_work_area()
+        h = self._current_height()
+        x, y = self._wa_left, self._wa_top
+
+        def step(v: float) -> None:
+            self.root.geometry(f"{int(round(v))}x{h}+{x}+{y}")
+
+        def done() -> None:
+            self._apply_geometry()
+            if on_done:
+                on_done()
+
+        animate_value(
+            self.root, float(start_w), float(end_w), duration,
+            on_step=step, on_done=done, curve="quart", state_token=self._win_anim_token,
+        )
+
     def _open_drawer(self, key: str) -> None:
         self._win_anim_token["cancelled"] = True
         if self._curtain_job is not None:
@@ -872,16 +1129,25 @@ class ClipVaultApp:
             self._drawer_frames["share"].refresh_status()
 
         if self._mounted_drawer_key != key:
-            self._drawer_frames[key].place(relx=0, rely=0, relwidth=1, relheight=1)
+            self._place_page(key)
             if self._mounted_drawer_key and self._mounted_drawer_key in self._drawer_frames:
                 self._drawer_frames[self._mounted_drawer_key].place_forget()
             self._mounted_drawer_key = key
 
         was_closed = not self._drawer_open
+        slide = False
         if was_closed:
             self._drawer_open = True
-            self._apply_geometry()
-            self._update_container_layout()
+            if self._pip_mode or self._player_fullscreen:
+                self._apply_geometry()
+                self._update_container_layout()
+            else:
+                # lay everything out for the final width first, then slide the window edge open
+                self._update_work_area()
+                self._update_container_layout()
+                slide = True
+        elif not (self._pip_mode or self._player_fullscreen):
+            self._apply_geometry()  # restores full width if a close animation was interrupted
 
         self._drawer_frames[key].tkraise()
         if use_curtain:
@@ -898,8 +1164,9 @@ class ClipVaultApp:
                 self._transition_curtain.place_forget()
 
             self._curtain_job = self.root.after(95, _drop_curtain)
-        elif was_closed:
-            animate_alpha(self.root, 0.88, 1.0, 170)
+        elif slide:
+            self._win_anim_token["cancelled"] = False
+            self._animate_window_width(self.SIDEBAR_W, self._expanded_w)
 
     def _close_drawer(self) -> None:
         self._win_anim_token["cancelled"] = True
@@ -915,13 +1182,24 @@ class ClipVaultApp:
             return
         if "player" in self._drawer_frames:
             self._drawer_frames["player"].stop_playback(hide_video=True, release_file=True)
-        self._drawer_open = False
         self._animate_sidebar_pill(None)
-        # Shrink root to sidebar width FIRST so drawer at x=366..1285 clips off-screen cleanly with zero flash
-        self._apply_geometry()
-        self._update_container_layout()
         self._transition_curtain.place_forget()
-        self.root.update_idletasks()
+        if self._pip_mode:
+            self._drawer_open = False
+            self._apply_geometry()
+            self._update_container_layout()
+            self.root.update_idletasks()
+            return
+
+        def finish_close() -> None:
+            self._drawer_open = False
+            self._apply_geometry()
+            self._update_container_layout()
+            self.root.update_idletasks()
+
+        # slide the window edge back to the sidebar, then switch layout (no popping)
+        self._win_anim_token["cancelled"] = False
+        self._animate_window_width(self.root.winfo_width(), self.SIDEBAR_W, on_done=finish_close, duration=170)
 
     # ------------------------------------------------------------------ Carousel
     def _shift_carousel(self, delta: int) -> None:
@@ -930,7 +1208,41 @@ class ClipVaultApp:
         self._carousel_idx = (self._carousel_idx + delta) % min(len(self._clips), 15)
         self._update_carousel()
 
+    def _library_clips(self) -> list[ClipInfo]:
+        """The one list every count uses: no temp edit outputs, no duplicate paths."""
+        seen: set[str] = set()
+        out: list[ClipInfo] = []
+        for c in self._clips:
+            if c.name.lower().endswith(("_tmp_trim", "_tri")):
+                continue
+            k = str(c.path).lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(c)
+        return out
+
+    def _gallery_count_text(self, shown: int) -> str:
+        lib = self._library_clips()
+        n = len(lib)
+        total = sum(int(getattr(c, "size_bytes", 0) or 0) for c in lib)
+        if shown != n:
+            return f"{shown} of {n} clips"
+        return f"{n} clips · {format_size(total)}"
+
+    def _library_summary(self) -> str:
+        lib = self._library_clips()
+        n = len(lib)
+        if not n:
+            return "No clips yet"
+        total = sum(int(getattr(c, "size_bytes", 0) or 0) for c in lib)
+        return f"{n} clip{'s' if n != 1 else ''} · {format_size(total)}"
+
     def _update_carousel(self) -> None:
+        try:
+            self._row_gal_sub.configure(text=self._library_summary())
+        except Exception:
+            pass
         if not self._clips:
             self._carousel_btn.configure(image=None, text="No clips yet")
             self._carousel_dur_lbl.place_forget()
@@ -990,15 +1302,18 @@ class ClipVaultApp:
         ).pack(side="left", padx=6, pady=12)
 
         self._game_filter_var = ctk.StringVar(value="All Games")
-        self._game_menu = ctk.CTkOptionMenu(
+        self._game_menu = GamePicker(
             top,
             variable=self._game_filter_var,
-            values=["All Games"],
-            width=140,
+            get_clips=lambda: self._clips,
+            on_change=self._on_filter_changed,
+            width=170,
             height=30,
+            corner_radius=8,
             fg_color=BG_ELEVATED,
-            button_color="#383840",
-            command=lambda _: self._on_filter_changed(),
+            hover_color="#383840",
+            text_color="#F5F5F7",
+            font=("Segoe UI", 12, "bold"),
         )
         self._game_menu.pack(side="left", padx=4, pady=12)
 
@@ -1015,13 +1330,13 @@ class ClipVaultApp:
 
         ctk.CTkButton(
             top,
-            text="+ Import",
-            width=72,
+            text="Import",
+            width=62,
             height=28,
-            fg_color="#2C4212",
-            hover_color="#3A5817",
-            text_color="#A3E635",
-            font=("Segoe UI", 11, "bold"),
+            fg_color=BG_ELEVATED,
+            hover_color="#3A3A40",
+            text_color="#D4D4D8",
+            font=("Segoe UI", 11),
             command=self._import_clips_from_disk,
         ).pack(side="right", padx=3)
 
@@ -1038,8 +1353,8 @@ class ClipVaultApp:
 
         self._btn_select_mode = ctk.CTkButton(
             top,
-            text="☑ Select",
-            width=76,
+            text="Select",
+            width=62,
             height=28,
             fg_color=BG_ELEVATED,
             hover_color="#3A3A40",
@@ -1065,7 +1380,8 @@ class ClipVaultApp:
 
         # Smart Collections + Apple Segmented Sort Bar (#14 & #19)
         sub_bar = ctk.CTkFrame(frame, fg_color=BG_BASE, height=40, corner_radius=0)
-        sub_bar.pack(fill="x", padx=12, pady=(6, 0))
+        sub_bar.pack(fill="x", padx=12, pady=(8, 4))
+        sub_bar.pack_propagate(False)
         self._coll_bar = SegmentedPillBar(
             sub_bar,
             options=["All", "Session", "Today", "★ Marked", "★ Favorites", "Edited"],
@@ -1076,14 +1392,21 @@ class ClipVaultApp:
         self._coll_bar.pack(side="left")
 
         self._sort_var = ctk.StringVar(value="Newest")
-        self._sort_bar = SegmentedPillBar(
+        self._sort_bar = ctk.CTkOptionMenu(
             sub_bar,
-            options=["Newest", "Largest", "Longest"],
-            initial="Newest",
-            on_change=self._on_sort_changed,
-            height=30,
+            variable=self._sort_var,
+            values=["Newest", "Largest", "Longest"],
+            width=104,
+            height=28,
+            fg_color=BG_ELEVATED,
+            button_color="#383840",
+            font=("Segoe UI", 11),
+            command=self._on_sort_changed,
         )
-        self._sort_bar.pack(side="right")
+        self._sort_bar.pack(side="right", pady=1)
+        ctk.CTkLabel(sub_bar, text="Sort", font=("Segoe UI", 11), text_color="#8E92A0").pack(
+            side="right", padx=(0, 6)
+        )
 
         # First-run Library Import Choice Banner (asks user whether to auto-load folder clips or import manually)
         self._import_prompt_card = ctk.CTkFrame(
@@ -1121,7 +1444,7 @@ class ClipVaultApp:
             self._import_prompt_card.pack(fill="x", padx=12, pady=(6, 0))
 
         self._clips_scroll = ctk.CTkScrollableFrame(frame, fg_color="transparent")
-        self._clips_scroll.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        self._clips_scroll.pack(fill="both", expand=True, padx=10, pady=(4, 4))
         for col in range(3):
             self._clips_scroll.grid_columnconfigure(col, weight=1, uniform="col")
         self._gallery_wheel_handler = self._install_smooth_scroll(self._clips_scroll, pixels_per_notch=110)
@@ -1175,7 +1498,7 @@ class ClipVaultApp:
         ctk.CTkOptionMenu(
             pager,
             variable=self._per_page_var,
-            values=["6", "9", "12", "18", "24", "36", "All"],
+            values=["6", "9", "12", "18", "24"],
             width=72,
             height=26,
             fg_color="#2E2E2E",
@@ -1190,7 +1513,7 @@ class ClipVaultApp:
         return frame
 
     def _on_per_page_changed(self, choice: str) -> None:
-        val = 0 if choice == "All" else int(choice)
+        val = int(choice) if choice.isdigit() else 12
         self._page_size = val
         self.cfg.clips_per_page = val
         save_config(self.cfg)
@@ -1198,9 +1521,7 @@ class ClipVaultApp:
         self._render_clips_grid()
 
     def _effective_page_size(self, total: int) -> int:
-        if self._page_size <= 0:
-            return max(1, total)
-        return max(1, self._page_size)
+        return max(1, min(24, self._page_size or 12))
 
     def _on_filter_changed(self) -> None:
         self._current_page = 0
@@ -1274,7 +1595,12 @@ class ClipVaultApp:
         imported = list(getattr(self.cfg, "imported_clips", []))
 
         def worker() -> None:
-            clips = scan_clips(self.cfg.clips_dir, auto_folder=auto_folder, imported_paths=imported)
+            clips = scan_clips(
+                self.cfg.clips_dir,
+                auto_folder=auto_folder,
+                imported_paths=imported,
+                extra_folders=list(getattr(self.cfg, "library_folders", []) or []),
+            )
             sig = tuple((str(c.path), c.created_at) for c in clips)
             if not force and sig == self._last_clips_sig:
                 return
@@ -1320,7 +1646,7 @@ class ClipVaultApp:
             if not clip:
                 continue
             dur_txt = format_duration(clip.duration_sec) if clip.duration_sec > 0 else "--:--"
-            item["meta_lbl"].configure(text=f"{dur_txt} • {format_size(clip.size_bytes)}")
+            item["meta_lbl"].configure(text=format_size(clip.size_bytes))
             if item["has_thumb"] is False and clip.thumb_path and clip.thumb_path.is_file():
                 try:
                     pil_img = Image.open(clip.thumb_path)
@@ -1338,7 +1664,7 @@ class ClipVaultApp:
         self._clips = clips
         games = sorted({c.game for c in clips})
         self._game_menu.configure(values=["All Games"] + games)
-        if self._game_filter_var.get() not in ["All Games"] + games:
+        if self._game_filter_var.get() not in ["All Games", "Other apps"] + games:
             self._game_filter_var.set("All Games")
         self._update_carousel()
         self._gallery_dirty = True
@@ -1375,7 +1701,7 @@ class ClipVaultApp:
             self._btn_select_mode.configure(fg_color="#2C4212", text_color="#A3E635", text="✕ Done")
             self._batch_bar.pack(fill="x", padx=12, pady=(0, 4), before=self._btn_prev_page.master)
         else:
-            self._btn_select_mode.configure(fg_color=BG_ELEVATED, text_color="#F5F5F7", text="☑ Select")
+            self._btn_select_mode.configure(fg_color=BG_ELEVATED, text_color="#F5F5F7", text="Select")
             self._batch_bar.pack_forget()
         self._update_batch_label()
         self._render_clips_grid()
@@ -1385,16 +1711,26 @@ class ClipVaultApp:
 
     def _toggle_card_select(self, clip: ClipInfo) -> None:
         key = str(clip.path)
-        if key in self._selected_paths:
+        shift = False
+        try:
+            shift = bool(ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000)
+        except Exception:
+            pass
+        last = getattr(self, "_last_selected_path", "")
+        if shift and last and last != key:
+            order = [str(c.path) for c in self._get_filtered_clips()]
+            if last in order and key in order:
+                i, j = sorted((order.index(last), order.index(key)))
+                self._selected_paths.update(order[i : j + 1])
+        elif key in self._selected_paths:
             self._selected_paths.remove(key)
         else:
             self._selected_paths.add(key)
+        self._last_selected_path = key
         self._update_batch_label()
         for item in self._rendered_cards:
-            if item["path"] == key:
-                sel = key in self._selected_paths
-                item["card"].configure(border_color="#76B900" if sel else "#303036")
-                break
+            sel = item["path"] in self._selected_paths
+            item["card"].configure(border_color="#76B900" if sel else BORDER_SUBTLE)
 
     def _select_all_visible(self) -> None:
         for item in self._rendered_cards:
@@ -1407,7 +1743,12 @@ class ClipVaultApp:
             return
         targets = [c for c in self._clips if str(c.path) in self._selected_paths]
         self._modal_open = True
-        ok = messagebox.askyesno("Delete Selected", f"Permanently delete {len(targets)} selected clips?")
+        total = sum(getattr(c, "size_bytes", 0) or 0 for c in targets)
+        ok = ask_confirm(
+            self.root, f"Delete {len(targets)} clips?",
+            "The selected clips will be moved to the Recycle Bin.",
+            detail=f"Frees about {total / 1024 ** 3:.2f} GB — you can restore them from the Recycle Bin.",
+        )
         self._modal_open = False
         if not ok:
             return
@@ -1508,8 +1849,16 @@ class ClipVaultApp:
         now_ts = time.time()
 
         filtered = []
+        seen_paths: set[str] = set()
         for c in self._clips:
-            if game_f != "All Games" and c.game != game_f:
+            low_name = c.name.lower()
+            if low_name.endswith(("_tmp_trim", "_tri")):
+                continue  # temp output of an unfinished edit: never a second clip
+            pkey = str(c.path).lower()
+            if pkey in seen_paths:
+                continue
+            seen_paths.add(pkey)
+            if not matches_game(game_f, c.game):
                 continue
             if query and query not in c.name.lower() and query not in c.game.lower():
                 continue
@@ -1523,7 +1872,9 @@ class ClipVaultApp:
                 continue
             elif coll == "★ Favorites" and not self._is_favorite(c):
                 continue
-            elif coll == "Edited" and not any(t in c.name.lower() for t in ("_trim_", "_mix_", "montage")):
+            elif coll == "Edited" and not any(
+                t in low_name for t in ("_trim", "_mix", "_cut_", "_merged", "montage")
+            ):
                 continue
             filtered.append(c)
 
@@ -1558,13 +1909,13 @@ class ClipVaultApp:
                 state["vel"] = 0.0
                 return
             canvas.yview_scroll(step, "units")
-            state["vel"] = v * 0.84
-            state["job"] = scroll_frame.after(12, tick)
+            state["vel"] = v * 0.90
+            state["job"] = scroll_frame.after(24, tick)
 
         def on_wheel(event) -> str:
             if getattr(event, "delta", 0):
                 notches = -float(event.delta) / 120.0
-                impulse = notches * (pixels_per_notch * 0.24)
+                impulse = notches * (pixels_per_notch * 0.16)
                 # Boost momentum smoothly on consecutive flicks
                 state["vel"] = max(-110.0, min(110.0, state["vel"] * 0.7 + impulse))
                 if state["job"] is None:
@@ -1715,18 +2066,123 @@ class ClipVaultApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # -- gallery card helpers -------------------------------------------------------------
+    @staticmethod
+    def _clip_badge(clip: ClipInfo) -> str:
+        low = clip.name.lower()
+        if "_mix" in low:
+            return "MIX"
+        if "_merged" in low or "montage" in low:
+            return "MERGED"
+        if "_cut_" in low or "_trim" in low:
+            return "CUT"
+        return ""
+
+    def _attach_tooltip(self, widget, text: str) -> None:
+        """Small tooltip for clipped text. It is destroyed on leave, click and when SMC hides."""
+        state: dict = {"job": None, "win": None}
+
+        def hide(_e=None) -> None:
+            if state["job"] is not None:
+                try:
+                    widget.after_cancel(state["job"])
+                except Exception:
+                    pass
+                state["job"] = None
+            win = state["win"]
+            state["win"] = None
+            if win is not None:
+                self._live_tooltips.discard(win)
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+        def show() -> None:
+            state["job"] = None
+            if not self._overlay_visible:
+                return
+            try:
+                x = widget.winfo_pointerx() + 12
+                y = widget.winfo_pointery() + 16
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                win.configure(bg="#3A3A44", padx=1, pady=1)
+                tk.Label(
+                    win, text=text, bg="#17171B", fg="#F5F5F7", font=("Segoe UI", 9), padx=8, pady=4,
+                    justify="left", wraplength=420,
+                ).pack()
+                win.geometry(f"+{x}+{y}")
+                state["win"] = win
+                self._live_tooltips.add(win)
+            except Exception:
+                state["win"] = None
+
+        def enter(_e=None) -> None:
+            hide()
+            state["job"] = widget.after(450, show)
+
+        widget.bind("<Enter>", enter, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress-1>", hide, add="+")
+        widget.bind("<Destroy>", hide, add="+")
+
+    @staticmethod
+    def _ellipsize(text: str, limit: int) -> str:
+        return text if len(text) <= limit else text[: max(1, limit - 1)].rstrip() + "…"
+
+    def _forget_missing_clip(self, clip: ClipInfo) -> None:
+        self._clips = [c for c in self._clips if str(c.path) != str(clip.path)]
+        self._gallery_dirty = True
+        self._update_carousel()
+        self._render_clips_grid()
+
+    def _start_hover_scrub(self, clip: ClipInfo, thumb_btn, state: dict) -> None:
+        """Extract (once, cached on disk) a few frames so moving over the thumbnail scrubs it."""
+        key = str(clip.path)
+        if key in self._scrub_cimg_cache or state.get("loading"):
+            return
+        state["loading"] = True
+
+        def worker() -> None:
+            try:
+                paths = extract_hover_scrub_frames(clip.path, count=8)
+            except Exception:
+                paths = []
+
+            def done() -> None:
+                state["loading"] = False
+                imgs: list[ctk.CTkImage] = []
+                for fp in paths:
+                    try:
+                        pil = Image.open(fp)
+                        imgs.append(ctk.CTkImage(light_image=pil, dark_image=pil, size=(272, 153)))
+                    except Exception:
+                        continue
+                if len(self._scrub_cimg_cache) >= 40:
+                    self._scrub_cimg_cache.clear()
+                self._scrub_cimg_cache[key] = imgs
+
+            self._post_ui(done)
+
+        threading.Thread(target=worker, daemon=True, name="CardScrub").start()
+
     def _build_single_card(self, clip: ClipInfo, row: int, col: int) -> dict:
         is_sel = str(clip.path) in self._selected_paths
+        missing = not clip.path.exists()
         card = ctk.CTkFrame(
             self._clips_scroll,
             fg_color=BG_SURFACE,
             border_width=1,
-            border_color="#76B900" if is_sel else BORDER_SUBTLE,
+            border_color="#76B900" if is_sel else ("#7F1D1D" if missing else BORDER_SUBTLE),
             corner_radius=10,
         )
         card.grid(row=row, column=col, padx=6, pady=6, sticky="nsew")
 
-        def on_card_click(c=clip) -> None:
+        def on_card_click(_e=None, c=clip) -> None:
+            if missing:
+                return
             if self._select_mode:
                 self._toggle_card_select(c)
             else:
@@ -1734,7 +2190,8 @@ class ClipVaultApp:
 
         cimg = None
         has_thumb = False
-        if clip.thumb_path and clip.thumb_path.is_file():
+        thumb_btn = None
+        if not missing and clip.thumb_path and clip.thumb_path.is_file():
             try:
                 t_key = (str(clip.thumb_path), float(clip.thumb_path.stat().st_mtime))
                 cimg = self._thumb_cache.get(t_key)
@@ -1745,164 +2202,160 @@ class ClipVaultApp:
                         self._thumb_cache.clear()
                     self._thumb_cache[t_key] = cimg
                 has_thumb = True
-                thumb_btn = ctk.CTkButton(
-                    card,
-                    image=cimg,
-                    text="",
-                    fg_color="#111113",
-                    hover_color="#2A2A30",
-                    corner_radius=8,
-                    command=on_card_click,
-                )
             except Exception:
-                thumb_btn = ctk.CTkButton(
-                    card,
-                    text="🎬",
-                    height=153,
-                    fg_color="#111113",
-                    font=("Segoe UI", 32),
-                    corner_radius=8,
-                    command=on_card_click,
-                )
+                cimg = None
+        if cimg is not None:
+            thumb_btn = ctk.CTkButton(
+                card, image=cimg, text="", fg_color="#111113", hover_color="#111113",
+                corner_radius=8, command=on_card_click, height=153,
+            )
         else:
             thumb_btn = ctk.CTkButton(
-                card,
-                text="🎬",
-                height=153,
-                fg_color="#111113",
-                font=("Segoe UI", 32),
-                corner_radius=8,
-                command=on_card_click,
+                card, text="⚠  File missing" if missing else "🎬", height=153,
+                fg_color="#241517" if missing else "#111113", hover_color="#111113",
+                text_color="#FCA5A5" if missing else "#8E92A0",
+                font=("Segoe UI", 13 if missing else 32), corner_radius=8, command=on_card_click,
             )
         thumb_btn.pack(fill="x", padx=6, pady=(6, 4))
 
-        # Favorite star pill overlay in top-right of thumbnail (#3) — zero heavy hover scrub extraction!
+        # --- always-visible badges on the thumbnail
         fav = self._is_favorite(clip)
-        fav_btn = ctk.CTkButton(
-            thumb_btn,
-            text="★" if fav else "☆",
-            width=26,
-            height=24,
-            corner_radius=6,
-            fg_color="#141416",
-            hover_color="#2A2A32",
-            text_color="#FBBF24" if fav else "#9CA3AF",
-            font=("Segoe UI", 13, "bold"),
+        ctk.CTkButton(
+            thumb_btn, text="★" if fav else "☆", width=26, height=24, corner_radius=6,
+            fg_color="#141416", hover_color="#2A2A32",
+            text_color="#FBBF24" if fav else "#9CA3AF", font=("Segoe UI", 13, "bold"),
             command=lambda c=clip: self._toggle_favorite(c),
-        )
-        fav_btn.place(relx=0.96, rely=0.06, anchor="ne")
+        ).place(relx=0.96, rely=0.06, anchor="ne")
 
         if getattr(clip, "markers", None):
             ctk.CTkLabel(
-                thumb_btn,
-                text=f"★ {len(clip.markers)}",
-                fg_color="#2E240B",
-                text_color="#FBBF24",
-                corner_radius=6,
-                font=("Segoe UI", 10, "bold"),
-                padx=6,
-                pady=1,
+                thumb_btn, text=f"★ {len(clip.markers)}", fg_color="#2E240B", text_color="#FBBF24",
+                corner_radius=6, font=("Segoe UI", 10, "bold"), padx=6, pady=1,
             ).place(relx=0.04, rely=0.06, anchor="nw")
 
-        meta = ctk.CTkFrame(card, fg_color="transparent")
-        meta.pack(fill="x", padx=10)
-        ctk.CTkLabel(
-            meta, text=clip.game, font=("Segoe UI", 10, "bold"), text_color="#76B900"
-        ).pack(side="left")
+        if clip.duration_sec > 0:
+            dur_badge = ctk.CTkLabel(
+                thumb_btn, text=format_duration(clip.duration_sec), fg_color="#0B0B0D",
+                text_color="#FFFFFF", corner_radius=5, font=("Segoe UI", 10, "bold"), padx=6, pady=1,
+            )
+            dur_badge.place(relx=0.97, rely=0.95, anchor="se")
+        badge = self._clip_badge(clip)
+        if badge:
+            ctk.CTkLabel(
+                thumb_btn, text=badge, fg_color="#1E3A5F", text_color="#BAE6FD", corner_radius=5,
+                font=("Segoe UI", 9, "bold"), padx=6, pady=1,
+            ).place(relx=0.03, rely=0.95, anchor="sw")
+        if self._select_mode:
+            ctk.CTkLabel(
+                thumb_btn, text="☑" if is_sel else "☐", fg_color="#0B0B0D",
+                text_color="#A3E635" if is_sel else "#D4D4D8", corner_radius=5,
+                font=("Segoe UI", 14, "bold"), padx=5, pady=0,
+            ).place(relx=0.03, rely=0.5, anchor="w")
 
-        dur_txt = format_duration(clip.duration_sec) if clip.duration_sec > 0 else "--:--"
+        # --- text: game, then one muted line (full text in a tooltip)
+        info = ctk.CTkFrame(card, fg_color="transparent")
+        info.pack(fill="x", padx=10, pady=(2, 8))
+        head = ctk.CTkFrame(info, fg_color="transparent")
+        head.pack(fill="x")
+        title_lbl = ctk.CTkLabel(
+            head, text=self._ellipsize(clip.game, 24), font=("Segoe UI", 13, "bold"),
+            text_color="#F5F5F7", anchor="w",
+        )
+        title_lbl.pack(side="left")
         meta_lbl = ctk.CTkLabel(
-            meta,
-            text=f"{dur_txt} • {format_size(clip.size_bytes)}",
-            font=("Segoe UI", 10),
-            text_color="#A1A1AA",
+            head, text=format_size(clip.size_bytes), font=("Segoe UI", 10), text_color="#A1A1AA"
         )
         meta_lbl.pack(side="right")
-
-        ctk.CTkLabel(
-            card,
-            text=clip.name[:32],
-            font=("Segoe UI", 12, "bold"),
-            text_color="#F5F5F7",
-            anchor="w",
-        ).pack(fill="x", padx=10, pady=(2, 0))
-
-        dt_str = datetime.fromtimestamp(clip.created_at).strftime("%Y-%m-%d  %I:%M %p")
-        ctk.CTkLabel(
-            card,
-            text=dt_str,
-            font=("Segoe UI", 10),
-            text_color="#7A7A85",
-            anchor="w",
-        ).pack(fill="x", padx=10, pady=(0, 6))
-
-        # Hover-reveal styling on bottom actions bar (#6)
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.pack(fill="x", padx=8, pady=(0, 8))
-
-        watch_btn = ctk.CTkButton(
-            actions,
-            text="✓ Select" if self._select_mode else "Watch & Trim",
-            height=28,
-            fg_color=BG_ELEVATED,
-            hover_color="#3A3A42",
-            font=("Segoe UI", 11, "bold"),
-            command=on_card_click,
+        dt_str = datetime.fromtimestamp(clip.created_at).strftime("%b %d · %I:%M %p")
+        sub_text = f"{dt_str}  ·  {clip.name}"
+        sub_lbl = ctk.CTkLabel(
+            info, text=self._ellipsize(sub_text, 40), font=("Segoe UI", 10),
+            text_color="#8E92A0", anchor="w",
         )
-        watch_btn.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        sub_lbl.pack(fill="x")
+        full_text = f"{clip.game}\n{clip.name}\n{datetime.fromtimestamp(clip.created_at):%Y-%m-%d %H:%M:%S}"
+        self._attach_tooltip(sub_lbl, full_text)
+        self._attach_tooltip(title_lbl, full_text)
 
-        mp4_btn = ctk.CTkButton(
-            actions,
-            text="📋 MP4",
-            width=54,
-            height=28,
-            fg_color="#25252A",
-            hover_color="#383840",
-            font=("Segoe UI", 10, "bold"),
-            command=lambda c=clip: self._quick_copy_mp4(c),
-        )
-        mp4_btn.pack(side="left", padx=2)
+        # --- action row: always visible, plain words, nothing hidden behind hover
+        acts = ctk.CTkFrame(card, fg_color="transparent")
+        acts.pack(fill="x", padx=10, pady=(0, 10))
 
-        drv_btn = ctk.CTkButton(
-            actions,
-            text="☁",
-            width=28,
-            height=28,
-            fg_color="#25252A",
-            hover_color="#383840",
-            command=lambda c=clip: self._quick_upload_drive(c),
-        )
-        drv_btn.pack(side="left", padx=2)
-
-        del_btn = ctk.CTkButton(
-            actions,
-            text="🗑",
-            width=30,
-            height=28,
-            fg_color="#321C1E",
-            hover_color="#DC2626",
-            text_color="#FCA5A5",
-            font=("Segoe UI", 12),
-            command=lambda c=clip: self._delete_clip(c),
-        )
-        del_btn.pack(side="right", padx=(2, 0))
-
-        def _card_hover(hovered: bool, crd=card, c=clip, wb=watch_btn) -> None:
-            if self._select_mode and str(c.path) in self._selected_paths:
-                return
-            crd.configure(
-                border_color="#5B5B68" if hovered else BORDER_SUBTLE,
-                fg_color="#24242A" if hovered else BG_SURFACE,
+        def act_btn(text, width, cmd, fg, hover, color, expand=False):
+            b = ctk.CTkButton(
+                acts, text=text, width=width, height=30, corner_radius=8, fg_color=fg,
+                hover_color=hover, text_color=color, font=("Segoe UI", 11, "bold"), command=cmd,
             )
-            wb.configure(fg_color="#76B900" if hovered else BG_ELEVATED, text_color="#0E1703" if hovered else "#F5F5F7")
+            b.pack(side="left", padx=(0, 6), fill="x" if expand else None, expand=expand)
+            return b
 
-        def _card_press(_e=None, crd=card) -> None:
-            crd.configure(border_color="#76B900")
+        if missing:
+            act_btn("Remove from list", 130, lambda c=clip: self._forget_missing_clip(c),
+                    "#7F1D1D", "#B91C1C", "#FFFFFF", expand=True)
+        else:
+            _pal = self._theme
+            act_btn("Select" if self._select_mode else "Open", 70, on_card_click,
+                    _pal["accent_soft"], _pal["accent"], _pal["accent"], expand=True)
+            act_btn("Copy", 58, lambda c=clip: self._quick_copy_mp4(c),
+                    _pal["bg_elevated"], _pal["bg_hover"], _pal["text_primary"])
+            act_btn("Delete", 58, lambda c=clip: self._delete_clip(c),
+                    _pal["bg_elevated"], mix(_pal["bg_elevated"], "#EF4444", 0.35), "#F87171")
+        if self._gallery_wheel_handler:
+            self._bind_tree_event(acts, "<MouseWheel>", self._gallery_wheel_handler)
 
-        card.bind("<Enter>", lambda _e: _card_hover(True))
-        card.bind("<Leave>", lambda _e: _card_hover(False))
-        thumb_btn.bind("<ButtonPress-1>", _card_press, add="+")
-        watch_btn.bind("<ButtonPress-1>", _card_press, add="+")
+        # the whole card opens the editor, not only one button
+        for w in (card, info, head, title_lbl, meta_lbl, sub_lbl):
+            w.bind("<ButtonRelease-1>", on_card_click, add="+")
+
+        hover_state: dict = {"loading": False, "on": False, "job": None}
+
+        def _pointer_inside() -> bool:
+            try:
+                px, py = card.winfo_pointerxy()
+                return (
+                    card.winfo_rootx() <= px < card.winfo_rootx() + card.winfo_width()
+                    and card.winfo_rooty() <= py < card.winfo_rooty() + card.winfo_height()
+                )
+            except Exception:
+                return False
+
+        def _card_enter(_e=None) -> None:
+            hover_state["on"] = True
+            if not (self._select_mode and str(clip.path) in self._selected_paths):
+                card.configure(border_color="#5B5B68", fg_color="#24242A")
+            if not missing:
+                self._start_hover_scrub(clip, thumb_btn, hover_state)
+
+        def _card_leave(_e=None) -> None:
+            if _pointer_inside():
+                return
+            hover_state["on"] = False
+            if not (self._select_mode and str(clip.path) in self._selected_paths):
+                card.configure(
+                    border_color="#7F1D1D" if missing else BORDER_SUBTLE, fg_color=BG_SURFACE
+                )
+            if cimg is not None:
+                try:
+                    thumb_btn.configure(image=cimg)
+                except Exception:
+                    pass
+
+        def _card_motion(e) -> None:
+            frames = self._scrub_cimg_cache.get(str(clip.path))
+            if not frames or not hover_state["on"]:
+                return
+            w = max(1, thumb_btn.winfo_width())
+            idx = min(len(frames) - 1, max(0, int(e.x / w * len(frames))))
+            try:
+                thumb_btn.configure(image=frames[idx])
+            except Exception:
+                pass
+
+        card.bind("<Enter>", _card_enter, add="+")
+        card.bind("<Leave>", _card_leave, add="+")
+        thumb_btn.bind("<Enter>", _card_enter, add="+")
+        thumb_btn.bind("<Leave>", _card_leave, add="+")
+        thumb_btn.bind("<Motion>", _card_motion, add="+")
 
         self._bind_tree_event(card, "<Button-3>", lambda e, c=clip: self._show_clip_context_menu(e, c))
         if self._gallery_wheel_handler:
@@ -1930,8 +2383,36 @@ class ClipVaultApp:
         except Exception:
             pass
 
+    def _gallery_render_sig(self) -> tuple:
+        try:
+            filtered = self._get_filtered_clips()
+            pg = self._effective_page_size(len(filtered))
+            items = filtered[self._current_page * pg : self._current_page * pg + pg]
+            return (
+                tuple((str(c.path), c.name, c.size_bytes, round(c.duration_sec or 0), bool(c.thumb_path),
+                       self._is_favorite(c), len(getattr(c, "markers", None) or ())) for c in items),
+                self._current_page, pg, self._gallery_cols, self._select_mode, len(filtered),
+                self._theme.get("accent"), self._theme.get("bg_base"),
+                hash(frozenset(self._selected_paths)), str(self._collection_mode),
+            )
+        except Exception:
+            return (time.time(),)
+
     def _render_clips_grid(self) -> None:
+        sig_before = self._gallery_render_sig()
+        if self._rendered_cards and sig_before == getattr(self, "_last_render_sig", None):
+            self._gallery_dirty = False  # identical cards already on screen: no rebuild, no flicker
+            return
+        self._last_render_sig = None
         self._gallery_dirty = False
+        covered = False
+        if self._drawer_open and self._active_drawer == "gallery" and self._curtain_job is None:
+            try:
+                self._transition_curtain.place(relx=0, rely=0, relwidth=1, relheight=1)
+                self._transition_curtain.tkraise()
+                covered = True
+            except Exception:
+                covered = False
         if self._batch_render_job:
             try:
                 self.root.after_cancel(self._batch_render_job)
@@ -1939,9 +2420,24 @@ class ClipVaultApp:
                 pass
             self._batch_render_job = None
 
+        try:
+            _y0 = float(self._clips_scroll._parent_canvas.yview()[0])
+        except Exception:
+            _y0 = 0.0
+        _ctx = (self._current_page, self._game_filter_var.get(), self._sort_var.get())
+        _keep_scroll = _y0 if (_ctx == getattr(self, "_scroll_ctx", None) and self._rendered_cards) else 0.0
+        self._scroll_ctx = _ctx
         for child in self._clips_scroll.winfo_children():
             child.destroy()
         self._rendered_cards.clear()
+        if _keep_scroll > 0.001:
+            def _restore_scroll(y=_keep_scroll) -> None:
+                try:
+                    self._clips_scroll._parent_canvas.yview_moveto(y)
+                except Exception:
+                    pass
+            self.root.after(30, _restore_scroll)
+            self.root.after(120, _restore_scroll)
 
         # Adaptive columns (#10) — also works accurately during off-screen idle pre-warm
         target_w = self._current_width() if self._drawer_open else self._expanded_w
@@ -1960,7 +2456,7 @@ class ClipVaultApp:
         start_i = self._current_page * pg_size
         page_items = filtered[start_i : start_i + pg_size]
 
-        self._clips_count_lbl.configure(text=f"{total} clips")
+        self._clips_count_lbl.configure(text=self._gallery_count_text(total))
         self._page_lbl.configure(text=f"Page {self._current_page + 1} / {total_pages}")
         self._btn_prev_page.configure(state="normal" if self._current_page > 0 else "disabled")
         self._btn_next_page.configure(
@@ -1982,7 +2478,7 @@ class ClipVaultApp:
         if use_month_groups:
             now_dt = datetime.now()
             month_counts: dict[str, int] = {}
-            for it in page_items:
+            for it in filtered:
                 mk = datetime.fromtimestamp(it.created_at).strftime("%Y-%m")
                 month_counts[mk] = month_counts.get(mk, 0) + 1
             cur_mk = ""
@@ -2033,6 +2529,14 @@ class ClipVaultApp:
             else:
                 self._rendered_cards.append(self._build_single_card(payload, r, col))  # type: ignore[arg-type]
 
+        if covered:
+            def _uncover() -> None:
+                self._curtain_job = None
+                self._transition_curtain.place_forget()
+
+            self.root.update_idletasks()
+            self._curtain_job = self.root.after(45, _uncover)
+
         # Micro-batch rendering keeps UI responsive even on large pages
         first_batch = min(len(slots), 24)
         for idx in range(first_batch):
@@ -2048,6 +2552,7 @@ class ClipVaultApp:
                     self._batch_render_job = self.root.after(12, lambda n=end_i: _append_batch(n))
 
             self._batch_render_job = self.root.after(12, _append_batch)
+        self._last_render_sig = self._gallery_render_sig()
 
     def _safe_delete_file(self, path: Path) -> bool:
         """Release any open player/mixer handle and delete path cleanly without WinError 32."""
@@ -2059,6 +2564,8 @@ class ClipVaultApp:
         gc.collect()
         for _ in range(8):
             try:
+                if path.exists() and send_to_recycle_bin(path):
+                    return True
                 path.unlink(missing_ok=True)
                 return not path.exists()
             except PermissionError:
@@ -2070,7 +2577,10 @@ class ClipVaultApp:
     def _delete_clip(self, clip: ClipInfo) -> None:
         """Delete a single clip and reflow remaining cards smoothly in-place without flashing."""
         self._modal_open = True
-        confirm = messagebox.askyesno("Delete Clip", f"Permanently delete this clip?\n{clip.name}")
+        confirm = ask_confirm(
+            self.root, "Delete this clip?", clip.name,
+            detail="It goes to the Recycle Bin, so you can still restore it.",
+        )
         self._modal_open = False
         if not confirm:
             return
@@ -2080,7 +2590,7 @@ class ClipVaultApp:
                 clip.path.unlink(missing_ok=True)
             except Exception as exc:
                 self._modal_open = True
-                messagebox.showerror("Error", str(exc))
+                show_error(self.root, "Couldn't delete", str(exc))
                 self._modal_open = False
                 return
 
@@ -2107,7 +2617,7 @@ class ClipVaultApp:
             self._render_clips_grid()
             return
 
-        self._clips_count_lbl.configure(text=f"{total} clips")
+        self._clips_count_lbl.configure(text=self._gallery_count_text(total))
         self._page_lbl.configure(text=f"Page {self._current_page + 1} / {total_pages}")
         self._btn_prev_page.configure(state="normal" if self._current_page > 0 else "disabled")
         self._btn_next_page.configure(
@@ -2242,487 +2752,135 @@ class ClipVaultApp:
 
     # ------------------------------------------------------------------ Apple Screen Time & Storage Drawer (#12, #22)
     def _build_stats_drawer(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        from ui.stats_page import build_stats_page
 
-        top = ctk.CTkFrame(frame, fg_color=BG_SURFACE, height=54, corner_radius=0)
-        top.pack(fill="x")
-        top.pack_propagate(False)
-        ctk.CTkLabel(
-            top, text="Screen Time & Storage", font=("Segoe UI", 15, "bold"), text_color="#F5F5F7"
-        ).pack(side="left", padx=16)
-        ctk.CTkButton(
-            top, text="‹", width=30, height=30, fg_color="transparent", hover_color="#3A3A3A",
-            font=("Segoe UI", 16), command=self._close_drawer,
-        ).pack(side="right", padx=10)
-
-        kpis = ctk.CTkFrame(frame, fg_color="transparent")
-        kpis.pack(fill="x", padx=14, pady=(12, 8))
-        for i in range(4):
-            kpis.grid_columnconfigure(i, weight=1, uniform="kpi")
-
-        self._kpi_pc = self._make_kpi_card(kpis, 0, "PC Active Today", "0s", "#F5F5F7")
-        self._kpi_week = self._make_kpi_card(kpis, 1, "Last 7 Days", "0s", "#38BDF8")
-        self._kpi_rec = self._make_kpi_card(kpis, 2, "Recording Today", "0s", "#F43F5E")
-        self._kpi_clips = self._make_kpi_card(kpis, 3, "Clips Today", "0", "#76B900")
-
-        # 7-Day Apple Screen Time Bar Chart
-        chart_card = ctk.CTkFrame(frame, fg_color=BG_SURFACE, corner_radius=10)
-        chart_card.pack(fill="x", padx=14, pady=(0, 8))
-        chart_hdr = ctk.CTkFrame(chart_card, fg_color="transparent")
-        chart_hdr.pack(fill="x", padx=14, pady=(8, 2))
-        ctk.CTkLabel(
-            chart_hdr, text="Weekly Screen Time (7 Days)", font=("Segoe UI", 12, "bold"), text_color="#F5F5F7"
-        ).pack(side="left")
-        self._delta_lbl = ctk.CTkLabel(chart_hdr, text="", font=("Segoe UI", 11, "bold"), text_color="#A3E635")
-        self._delta_lbl.pack(side="right")
-        self._week_canvas = tk.Canvas(chart_card, height=96, bg=BG_SURFACE, highlightthickness=0, bd=0)
-        self._week_canvas.pack(fill="x", padx=14, pady=(2, 8))
-
-        # macOS Storage Breakdown Bar (#22)
-        stor_card = ctk.CTkFrame(frame, fg_color=BG_SURFACE, corner_radius=10)
-        stor_card.pack(fill="x", padx=14, pady=(0, 8))
-        stor_hdr = ctk.CTkFrame(stor_card, fg_color="transparent")
-        stor_hdr.pack(fill="x", padx=14, pady=(8, 4))
-        self._storage_lbl = ctk.CTkLabel(
-            stor_hdr, text="Clips Storage: calculating...", font=("Segoe UI", 12, "bold"), text_color="#F5F5F7"
-        )
-        self._storage_lbl.pack(side="left")
-        ctk.CTkButton(
-            stor_hdr,
-            text="🧹 Clean Old (>30d, keep ★)",
-            width=185,
-            height=24,
-            fg_color="#322325",
-            hover_color="#991B1B",
-            text_color="#FCA5A5",
-            font=("Segoe UI", 10, "bold"),
-            command=self._clean_old_clips,
-        ).pack(side="right")
-        self._storage_canvas = tk.Canvas(stor_card, height=18, bg=BG_ELEVATED, highlightthickness=0, bd=0)
-        self._storage_canvas.pack(fill="x", padx=14, pady=(0, 4))
-        self._storage_legend_lbl = ctk.CTkLabel(
-            stor_card, text="", font=("Segoe UI", 10), text_color="#A1A1AA", anchor="w"
-        )
-        self._storage_legend_lbl.pack(fill="x", padx=14, pady=(0, 8))
-
-        ctk.CTkLabel(
-            frame,
-            text="Top Apps & Games (Last 7 Days)",
-            font=("Segoe UI", 12, "bold"),
-            text_color="#CCCCCC",
-            anchor="w",
-        ).pack(fill="x", padx=18, pady=(0, 4))
-
-        self._apps_scroll = ctk.CTkScrollableFrame(frame, fg_color=BG_SURFACE, corner_radius=10)
-        self._apps_scroll.pack(fill="both", expand=True, padx=14, pady=(0, 12))
-        self._install_smooth_scroll(self._apps_scroll, pixels_per_notch=95)
-        return frame
-
-    def _make_kpi_card(
-        self, parent: ctk.CTkFrame, col: int, title: str, value: str, accent: str
-    ) -> ctk.CTkLabel:
-        card = ctk.CTkFrame(parent, fg_color=BG_SURFACE, corner_radius=10, height=84)
-        card.grid(row=0, column=col, padx=5, sticky="nsew")
-        ctk.CTkLabel(card, text=title, font=("Segoe UI", 11), text_color="#A1A1AA").pack(
-            pady=(12, 2)
-        )
-        val_lbl = ctk.CTkLabel(card, text=value, font=("Segoe UI", 20, "bold"), text_color=accent)
-        val_lbl.pack(pady=(0, 10))
-        return val_lbl
-
-    def _clean_old_clips(self) -> None:
-        cutoff = time.time() - 30 * 86400
-        old_clips = [c for c in self._clips if c.created_at < cutoff and not self._is_favorite(c)]
-        if not old_clips:
-            self.toast.show("Storage Clean ✓", "No unstarred clips older than 30 days found")
-            return
-        total_b = sum(c.size_bytes for c in old_clips)
-        self._modal_open = True
-        ok = messagebox.askyesno(
-            "Smart Storage Cleanup",
-            f"Delete {len(old_clips)} unstarred clips older than 30 days ({format_size(total_b)})?\n"
-            "Favorite (★) clips will be kept.",
-        )
-        self._modal_open = False
-        if not ok:
-            return
-        for c in old_clips:
-            self._safe_delete_file(c.path)
-        self.refresh_clips(force=True)
-        self._refresh_stats_drawer()
-        self.toast.show("Storage Freed ✓", f"Reclaimed {format_size(total_b)}")
+        return build_stats_page(self, parent)
 
     def _refresh_stats_drawer(self) -> None:
-        summary = self.tracker.get_today_summary()
-        weekly = self.tracker.get_weekly_summary()
-        pc_s = summary["total_pc_seconds"]
-        wk_s = weekly["weekly_pc_seconds"]
-        rc_s = summary["recording_seconds"]
-        cl_cnt = summary["clips_saved"]
+        from ui.stats_page import refresh_stats_page
 
-        today_s = weekly["today_seconds"]
-        yest_s = weekly["yesterday_seconds"]
-        if yest_s > 0:
-            diff_pct = int(round(((today_s - yest_s) / yest_s) * 100))
-            sign = "+" if diff_pct >= 0 else ""
-            self._delta_lbl.configure(
-                text=f"{sign}{diff_pct}% vs yesterday",
-                text_color="#FBBF24" if diff_pct > 25 else "#A3E635",
-            )
-        else:
-            self._delta_lbl.configure(text="Tracking active usage", text_color="#A1A1AA")
+        refresh_stats_page(self)
 
-        # Prepare animated Screen Time bars & KPI counter (#10)
-        self._week_canvas.update_idletasks()
-        cw = max(320, self._week_canvas.winfo_width() or 780)
-        ch = 96
-        days = weekly["days"]
-        max_d = max([d["pc_seconds"] for d in days] + [60])
-        col_w = cw / max(1, len(days))
-
-        def draw_stats_frame(p: float) -> None:
-            t = max(0.0, min(1.05, p))
-            clamped = max(0.0, min(1.0, p))
-            self._kpi_pc.configure(text=format_hm(int(pc_s * clamped)))
-            self._kpi_week.configure(text=format_hm(int(wk_s * clamped)))
-            self._kpi_rec.configure(text=format_hm(int(rc_s * clamped)))
-            self._kpi_clips.configure(text=str(int(round(cl_cnt * clamped))))
-
-            self._week_canvas.delete("all")
-            for idx, d in enumerate(days):
-                cx = col_w * (idx + 0.5)
-                target_h = max(4, int((d["pc_seconds"] / max_d) * (ch - 36)))
-                bar_h = max(2, int(round(target_h * t)))
-                fill = "#76B900" if d["label"] == "Today" else "#38BDF8"
-                x0, x1 = cx - 16, cx + 16
-                y0, y1 = ch - 20 - bar_h, ch - 20
-                self._week_canvas.create_rectangle(x0, y0, x1, y1, fill=fill, outline="")
-                self._week_canvas.create_text(cx, ch - 9, text=d["label"], fill="#A1A1AA", font=("Segoe UI", 9))
-                if d["pc_seconds"] > 0 and p >= 0.72:
-                    self._week_canvas.create_text(
-                        cx, max(8, y0 - 8), text=format_hm(d["pc_seconds"]), fill="#E5E5EA", font=("Segoe UI", 8, "bold")
-                    )
-
-        animate_value(
-            self._week_canvas,
-            0.0,
-            1.0,
-            duration_ms=260,
-            on_step=draw_stats_frame,
-            curve="spring",
-            state_token=self._stats_anim_token,
-        )
-
-        # Animated macOS Storage Breakdown bar (#22 & #10)
-        breakdown = get_storage_breakdown(self._clips)
-        total_bytes = sum(b for _, b, _ in breakdown)
-        self._storage_lbl.configure(
-            text=f"Clips Storage: {format_size(total_bytes)} across {len(self._clips)} clips"
-        )
-        sw = max(320, self._storage_canvas.winfo_width() or 780)
-        palette = ["#76B900", "#38BDF8", "#F59E0B", "#EC4899", "#A855F7", "#6B7280"]
-        legend_parts = [f"● {game}: {format_size(b_cnt)} ({n_clips})" for game, b_cnt, n_clips in breakdown[:6]]
-        self._storage_legend_lbl.configure(text="   ".join(legend_parts) if legend_parts else "No clips stored")
-
-        def draw_storage_frame(p: float) -> None:
-            self._storage_canvas.delete("all")
-            if total_bytes <= 0:
-                return
-            cur_x = 0.0
-            for idx, (_game, b_cnt, _n_clips) in enumerate(breakdown[:6]):
-                seg_w = (b_cnt / total_bytes) * sw * max(0.0, min(1.0, p))
-                col = palette[idx % len(palette)]
-                self._storage_canvas.create_rectangle(cur_x, 0, cur_x + seg_w, 18, fill=col, outline="")
-                cur_x += seg_w
-
-        animate_value(
-            self._storage_canvas,
-            0.0,
-            1.0,
-            duration_ms=220,
-            on_step=draw_storage_frame,
-            curve="quart",
-            state_token=self._stor_anim_token,
-        )
-
-        for child in self._apps_scroll.winfo_children():
-            child.destroy()
-
-        top_apps = weekly["top_apps"]
-        if not top_apps:
-            ctk.CTkLabel(
-                self._apps_scroll,
-                text="Tracking active windows and games in the background...",
-                font=("Segoe UI", 12),
-                text_color="#808080",
-            ).pack(pady=30)
-            return
-
-        max_sec = max(sec for _, sec in top_apps) or 1
-        for app_name, sec in top_apps:
-            row = ctk.CTkFrame(self._apps_scroll, fg_color=BG_ELEVATED, corner_radius=8)
-            row.pack(fill="x", padx=8, pady=4)
-
-            ctk.CTkLabel(
-                row, text=app_name, font=("Segoe UI", 12, "bold"), text_color="#F0F0F0"
-            ).pack(side="left", padx=12, pady=8)
-
-            ctk.CTkLabel(
-                row, text=format_hm(sec), font=("Segoe UI", 12), text_color="#76B900"
-            ).pack(side="right", padx=12, pady=8)
-
-            bar = ctk.CTkProgressBar(row, width=200, height=8, progress_color="#76B900")
-            bar.set(min(1.0, sec / max_sec))
-            bar.pack(side="right", padx=10, pady=12)
+    def _open_gallery_for_game(self, game: str) -> None:
+        try:
+            values = list(self._game_menu.cget("values"))
+            self._game_filter_var.set(game if game in values else "All Games")
+            self._current_page = 0
+            self._gallery_dirty = True
+        except Exception:
+            pass
+        self._open_drawer("gallery")
 
     # ------------------------------------------------------------------ Settings Drawer & Setup Wizard
+    APP_VERSION_TEXT = f"v{APP_VERSION}"
+
     def _build_settings_drawer(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        from ui.settings_page import build_settings_page
 
-        top = ctk.CTkFrame(frame, fg_color="#242424", height=54, corner_radius=0)
-        top.pack(fill="x")
-        top.pack_propagate(False)
-        ctk.CTkLabel(
-            top, text="Settings", font=("Segoe UI", 15, "bold"), text_color="#FFFFFF"
-        ).pack(side="left", padx=16)
-        ctk.CTkButton(
-            top, text="‹", width=30, height=30, fg_color="transparent", hover_color="#3A3A3A",
-            font=("Segoe UI", 16), command=self._close_drawer,
-        ).pack(side="right", padx=10)
+        return build_settings_page(self, parent)
 
-        scroll = ctk.CTkScrollableFrame(frame, fg_color="transparent")
-        scroll.pack(fill="both", expand=True, padx=14, pady=10)
-        self._install_smooth_scroll(scroll, pixels_per_notch=95)
+    def _startup_enabled(self) -> bool:
+        return bool(is_windows_startup_enabled())
 
-        # 10-Theme Selector Card
-        theme_box = ctk.CTkFrame(scroll, fg_color="#212121", corner_radius=8)
-        theme_box.pack(fill="x", pady=(0, 12))
-        ctk.CTkLabel(
-            theme_box,
-            text="🎨 App Theme & Color Palette (10 Curated Themes)",
-            font=("Segoe UI", 13, "bold"),
-            text_color="#F5F5F7",
-        ).pack(anchor="w", padx=14, pady=(10, 6))
-        theme_grid = ctk.CTkFrame(theme_box, fg_color="transparent")
-        theme_grid.pack(fill="x", padx=12, pady=(0, 12))
-        for c_idx in range(5):
-            theme_grid.grid_columnconfigure(c_idx, weight=1)
-        self._theme_cards = {}
-        for idx, (tid, tpal) in enumerate(THEMES.items()):
-            r_idx, c_idx = divmod(idx, 5)
-            is_cur = tid == self._theme["id"]
-            btn = ctk.CTkButton(
-                theme_grid,
-                text=f"● {tpal['name']}\n({tpal['mode'].title()})",
-                height=44,
-                corner_radius=8,
-                fg_color=tpal["bg_surface"],
-                hover_color=tpal["bg_hover"],
-                text_color=tpal["accent"],
-                border_width=2 if is_cur else 1,
-                border_color=tpal["accent"] if is_cur else tpal["border"],
-                font=("Segoe UI", 10, "bold"),
-                command=lambda t=tid: self._apply_theme(t),
+    def _hotkey_in_use(self, hk: str, skip: tuple[str, int] = ("", -1)) -> str:
+        """Name of what already uses this key combination ('' when free)."""
+        hk = (hk or "").strip().lower()
+        if not hk:
+            return ""
+        named = [
+            ("overlay", 0, "opening SMC", self.cfg.hotkey_overlay),
+            ("record", 0, "recording", getattr(self.cfg, "hotkey_record", "")),
+            ("reptog", 0, "replay on/off", getattr(self.cfg, "hotkey_replay_toggle", "")),
+            ("marker", 0, "highlight marker", getattr(self.cfg, "hotkey_marker", "")),
+            ("ptt", 0, "push-to-talk", getattr(self.cfg, "hotkey_mic_ptt", "")),
+            ("micmode", 0, "the mic mode switch", getattr(self.cfg, "hotkey_mic_mode", "")),
+        ]
+        for i, slot in enumerate(self._replay_slots()):
+            named.append(("slot", i, f"replay button {i + 1}", slot.get("hotkey", "")))
+        for kind, idx, label, val in named:
+            if (kind, idx) == skip:
+                continue
+            if (val or "").strip().lower() == hk:
+                return label
+        return ""
+
+    def _apply_clips_folder(self) -> None:
+        new_dir = self._ent_clips.get().strip()
+        if not new_dir:
+            return
+        try:
+            Path(new_dir).mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            self.toast.show("Folder error", str(exc)[:70])
+            return
+        changed = os.path.normcase(new_dir) != os.path.normcase(self.cfg.clips_dir)
+        self.cfg.clips_dir = new_dir
+        save_config(self.cfg)
+        self.watcher._snapshot_existing_files()
+        self.refresh_clips(force=True)
+        if changed:
+            self.toast.show("Clips folder changed", "Restarting the capture engine to use it…", duration_ms=2500)
+            self.obs.restart_obs()
+        else:
+            self.toast.show("Clips folder", "Already using this folder", duration_ms=1500)
+
+    def _autosave_general(self) -> None:
+        """Save every simple on/off setting the moment it changes."""
+        try:
+            self.cfg.auto_sort_by_game = bool(self._var_autosort.get())
+            self.cfg.toast_notifications = bool(self._var_toast.get())
+            self.cfg.ui_sounds = bool(self._var_ui_sounds.get())
+            self.cfg.track_pc_time = bool(self._var_track.get())
+            self.cfg.clips_import_mode = "manual_only" if self._var_manual_lib.get() else "auto_folder"
+            want_startup = bool(self._var_startup.get())
+            if want_startup != bool(self.cfg.run_on_startup):
+                self.cfg.run_on_startup = want_startup
+                ok_st, st_msg = set_windows_startup(want_startup)
+                if not ok_st:
+                    self.toast.show("Startup", st_msg[:70])
+            save_config(self.cfg)
+            self.tracker.enabled = self.cfg.track_pc_time
+            try:
+                self._import_prompt_card.pack_forget()
+            except Exception:
+                pass
+            self.refresh_clips(force=True)
+        except Exception:
+            pass
+
+    def _quality_sub_text(self) -> str:
+        """Short quality line for the sidebar (cached so the status refresh stays cheap)."""
+        now = time.monotonic()
+        cached = getattr(self, "_q_sub_cache", None)
+        if cached and now - cached[0] < 20.0:
+            return cached[1]
+        from core.obs_config import QUALITY_PRESETS, active_preset_key, read_obs_settings_summary
+
+        try:
+            sm = read_obs_settings_summary(mode=self.cfg.obs_mode)
+            key = active_preset_key(sm)
+            name = QUALITY_PRESETS[key].label if key else "Custom"
+            txt = f"{name} · {sm['height']}p · {sm['fps']} fps"
+        except Exception:
+            txt = "Quality, audio & sources"
+        self._q_sub_cache = (now, txt)
+        return txt
+
+    def _refresh_quality_summary(self) -> None:
+        self._q_sub_cache = None
+        from core.obs_config import QUALITY_PRESETS, active_preset_key, estimate_mb_per_minute, read_obs_settings_summary
+
+        try:
+            sm = read_obs_settings_summary(mode=self.cfg.obs_mode)
+            key = active_preset_key(sm)
+            name = QUALITY_PRESETS[key].label if key else "Custom"
+            txt = (
+                f"{name}  ·  {sm['width']}x{sm['height']} at {sm['fps']} fps  ·  "
+                f"about {estimate_mb_per_minute(sm):.0f} MB per minute"
             )
-            btn.grid(row=r_idx, column=c_idx, padx=4, pady=4, sticky="ew")
-            self._theme_cards[tid] = btn
-
-        box = ctk.CTkFrame(scroll, fg_color="#212121", corner_radius=8)
-        box.pack(fill="x", pady=(0, 12))
-
-        eng_row = ctk.CTkFrame(box, fg_color="#1A1A1D", corner_radius=8)
-        eng_row.pack(fill="x", padx=14, pady=(12, 6))
-        ctk.CTkLabel(
-            eng_row,
-            text="Built-in OBS Capture Engine:",
-            font=("Segoe UI", 12, "bold"),
-            text_color="#F5F5F7",
-        ).pack(side="left", padx=(12, 8), pady=10)
-        ctk.CTkLabel(
-            eng_row,
-            text="Active & Integrated (Portable OBS)",
-            font=("Segoe UI", 11),
-            text_color="#A1A1AA",
-        ).pack(side="left", padx=4)
-        ctk.CTkButton(
-            eng_row,
-            text="👁 Show Engine",
-            width=112,
-            height=28,
-            fg_color="#2E2E34",
-            hover_color="#3D3D45",
-            font=("Segoe UI", 11, "bold"),
-            command=self.obs.reveal_embedded_window,
-        ).pack(side="right", padx=10)
-
-        cap_row = ctk.CTkFrame(box, fg_color="#1A1A1D", corner_radius=8)
-        cap_row.pack(fill="x", padx=14, pady=(4, 8))
-        ctk.CTkLabel(
-            cap_row,
-            text="Capture Mode:",
-            font=("Segoe UI", 12, "bold"),
-            text_color="#F5F5F7",
-        ).pack(side="left", padx=(12, 8), pady=10)
-        mode_map = {"screen": "Full Screen", "game": "Game Only", "auto": "Smart Auto"}
-        cur_cap = mode_map.get(getattr(self.cfg, "capture_mode", "auto"), "Smart Auto")
-        self._cap_mode_choice = cur_cap
-        self._cap_mode_bar = SegmentedPillBar(
-            cap_row,
-            options=["Smart Auto", "Full Screen", "Game Only"],
-            initial=cur_cap,
-            on_change=lambda val: setattr(self, "_cap_mode_choice", val),
-            height=30,
-        )
-        self._cap_mode_bar.pack(side="left", padx=4, pady=8)
-
-        self._ent_clips = self._add_setting_row(box, "Clips Folder (Output):", self.cfg.clips_dir, browse_dir=True)
-        self._ent_hk_overlay = self._add_hotkey_row(box, "Overlay Hotkey:", self.cfg.hotkey_overlay)
-        self._ent_hk_replay = self._add_hotkey_row(box, "Save Replay Hotkey:", self.cfg.hotkey_replay)
-        self._ent_hk_record = self._add_hotkey_row(box, "Start / Stop Record Hotkey:", getattr(self.cfg, "hotkey_record", "alt+r"))
-        self._ent_hk_reptog = self._add_hotkey_row(box, "Toggle Replay On/Off Hotkey:", getattr(self.cfg, "hotkey_replay_toggle", ""))
-        self._ent_hk_marker = self._add_hotkey_row(box, "★ Highlight Marker Hotkey:", getattr(self.cfg, "hotkey_marker", "alt+m"))
-
-        toggles = ctk.CTkFrame(box, fg_color="transparent")
-        toggles.pack(fill="x", padx=14, pady=8)
-
-        self._var_manual_lib = ctk.BooleanVar(value=(getattr(self.cfg, "clips_import_mode", "") == "manual_only"))
-        iOSSwitch(
-            toggles,
-            text="Manual Library Mode (only show clips I import or record via SMC)",
-            variable=self._var_manual_lib,
-        ).pack(anchor="w", pady=5)
-
-        self._var_explorer_ctx = ctk.BooleanVar(value=is_explorer_open_with_registered())
-        iOSSwitch(
-            toggles,
-            text="Show '▶ Play Fullscreen in SMC' in Windows right-click & Open With menu",
-            variable=self._var_explorer_ctx,
-            command=self._toggle_explorer_menu,
-        ).pack(anchor="w", pady=5)
-
-        self._var_autosort = ctk.BooleanVar(value=self.cfg.auto_sort_by_game)
-        iOSSwitch(
-            toggles,
-            text="Smart-detect games & name/sort clips into folders automatically",
-            variable=self._var_autosort,
-        ).pack(anchor="w", pady=5)
-
-        self._var_toast = ctk.BooleanVar(value=self.cfg.toast_notifications)
-        iOSSwitch(
-            toggles,
-            text="Show SMC Dynamic Island notification on clip save",
-            variable=self._var_toast,
-        ).pack(anchor="w", pady=5)
-
-        self._var_ui_sounds = ctk.BooleanVar(value=self.cfg.ui_sounds)
-        iOSSwitch(
-            toggles,
-            text="Play chime sound when saving a clip",
-            variable=self._var_ui_sounds,
-        ).pack(anchor="w", pady=5)
-
-        self._var_follow_mouse = ctk.BooleanVar(value=self.cfg.follow_mouse_monitor)
-        iOSSwitch(
-            toggles,
-            text="Follow mouse across monitors (auto-switch screen)",
-            variable=self._var_follow_mouse,
-        ).pack(anchor="w", pady=5)
-
-        self._var_track = ctk.BooleanVar(value=self.cfg.track_pc_time)
-        iOSSwitch(
-            toggles,
-            text="Track PC & game usage time",
-            variable=self._var_track,
-        ).pack(anchor="w", pady=5)
-
-        self._var_startup = ctk.BooleanVar(value=is_windows_startup_enabled())
-        iOSSwitch(
-            toggles,
-            text="Start SMC automatically with Windows (quietly in System Tray)",
-            variable=self._var_startup,
-        ).pack(anchor="w", pady=5)
-
-        btn_bar = ctk.CTkFrame(box, fg_color="transparent")
-        btn_bar.pack(fill="x", padx=14, pady=(6, 10))
-        ctk.CTkButton(
-            btn_bar,
-            text="Save Settings",
-            height=34,
-            width=145,
-            fg_color="#76B900",
-            hover_color="#5E9400",
-            text_color="#0E1703",
-            font=("Segoe UI", 12, "bold"),
-            command=self._save_settings_from_ui,
-        ).pack(side="left", padx=(0, 8))
-
-        ctk.CTkButton(
-            btn_bar,
-            text="Set Default Player (Windows)",
-            height=34,
-            width=210,
-            fg_color="#2E2E2E",
-            hover_color="#3A3A3A",
-            font=("Segoe UI", 11, "bold"),
-            command=self._set_as_default_video_app,
-        ).pack(side="left", padx=(0, 8))
-
-        ctk.CTkButton(
-            btn_bar,
-            text="Preferences Wizard",
-            height=34,
-            width=145,
-            fg_color="#2E2E2E",
-            hover_color="#3A3A3A",
-            font=("Segoe UI", 11),
-            command=self.open_setup_wizard,
-        ).pack(side="left")
-
-        # Updates Card inside Settings
-        upd_box = ctk.CTkFrame(scroll, fg_color="#212121", corner_radius=8)
-        upd_box.pack(fill="x", pady=(0, 12))
-        ctk.CTkLabel(
-            upd_box,
-            text=f"Updates & Version (Installed: v{APP_VERSION})",
-            font=("Segoe UI", 13, "bold"),
-            text_color="#F5F5F7",
-        ).pack(anchor="w", padx=14, pady=(10, 4))
-        self._ent_upd_url = self._add_setting_row(
-            upd_box, "Update JSON URL:", getattr(self.cfg, "update_manifest_url", "")
-        )
-        self._upd_status_lbl = ctk.CTkLabel(
-            upd_box,
-            text="Auto-checks GitHub Releases or drop an SMC_Release.zip / SMC_Setup.exe to update.",
-            font=("Segoe UI", 11),
-            text_color="#A1A1AA",
-            anchor="w",
-        )
-        self._upd_status_lbl.pack(fill="x", padx=14, pady=(2, 6))
-        upd_btns = ctk.CTkFrame(upd_box, fg_color="transparent")
-        upd_btns.pack(fill="x", padx=14, pady=(0, 12))
-        ctk.CTkButton(
-            upd_btns,
-            text="↻ Check for Updates",
-            width=165,
-            height=32,
-            fg_color="#76B900",
-            hover_color="#5E9400",
-            text_color="#0E1703",
-            font=("Segoe UI", 11, "bold"),
-            command=self._check_updates_manual,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            upd_btns,
-            text="📦 Install Update File (.zip/.exe)",
-            width=225,
-            height=32,
-            fg_color="#2E2E34",
-            hover_color="#3C3C46",
-            font=("Segoe UI", 11, "bold"),
-            command=self._install_local_update_file,
-        ).pack(side="left")
-
-        return frame
+            self._quality_summary_lbl.configure(text=txt)
+        except Exception:
+            pass
 
     def open_setup_wizard(self) -> None:
         self._modal_open = True
@@ -2731,18 +2889,18 @@ class ClipVaultApp:
 
     def _on_wizard_done(self) -> None:
         self._modal_open = False
-        self._ent_clips.delete(0, "end")
-        self._ent_clips.insert(0, self.cfg.clips_dir)
-        self._var_autosort.set(bool(self.cfg.auto_sort_by_game))
-        self._var_ui_sounds.set(bool(self.cfg.ui_sounds))
-        self._var_follow_mouse.set(bool(self.cfg.follow_mouse_monitor))
-        self._var_manual_lib.set(getattr(self.cfg, "clips_import_mode", "") == "manual_only")
-        self._var_startup.set(bool(self.cfg.run_on_startup))
-        self._var_explorer_ctx.set(is_explorer_open_with_registered())
-        mode_map = {"screen": "Full Screen", "game": "Game Only", "auto": "Smart Auto"}
-        self._cap_mode_choice = mode_map.get(getattr(self.cfg, "capture_mode", "screen"), "Full Screen")
         try:
-            self._cap_mode_bar.set(self._cap_mode_choice)
+            self._ent_clips.delete(0, "end")
+            self._ent_clips.insert(0, self.cfg.clips_dir)
+            self._var_autosort.set(bool(self.cfg.auto_sort_by_game))
+            self._var_ui_sounds.set(bool(self.cfg.ui_sounds))
+            self._var_follow_mouse.set(bool(self.cfg.follow_mouse_monitor))
+            self._var_manual_lib.set(getattr(self.cfg, "clips_import_mode", "") == "manual_only")
+            self._var_startup.set(bool(self.cfg.run_on_startup))
+            self._var_explorer_ctx.set(is_explorer_open_with_registered())
+            mode_map = {"screen": "Full Screen", "game": "Game Only", "auto": "Smart Auto"}
+            self._cap_mode_choice = mode_map.get(getattr(self.cfg, "capture_mode", "auto"), "Smart Auto")
+            self._cap_mode_bar.select(self._cap_mode_choice)
         except Exception:
             pass
         if getattr(self.cfg, "clips_import_mode", ""):
@@ -2814,14 +2972,25 @@ class ClipVaultApp:
 
     def _auto_save_hotkeys_from_ui(self) -> None:
         try:
-            self.cfg.hotkey_overlay = self._ent_hk_overlay.get().strip().lower() or "alt+z"
-            self.cfg.hotkey_replay = self._ent_hk_replay.get().strip().lower()
-            self.cfg.hotkey_record = self._ent_hk_record.get().strip().lower()
-            self.cfg.hotkey_replay_toggle = self._ent_hk_reptog.get().strip().lower()
-            self.cfg.hotkey_marker = self._ent_hk_marker.get().strip().lower()
+            pairs = [
+                ("overlay", self._ent_hk_overlay, "hotkey_overlay"),
+                ("record", self._ent_hk_record, "hotkey_record"),
+                ("reptog", self._ent_hk_reptog, "hotkey_replay_toggle"),
+                ("marker", self._ent_hk_marker, "hotkey_marker"),
+            ]
+            for kind, widget, attr in pairs:
+                val = widget.get().strip().lower()
+                if kind == "overlay" and not val:
+                    val = "alt+z"
+                clash = self._hotkey_in_use(val, skip=(kind, 0)) if val else ""
+                if clash:
+                    self.toast.show("Key already used", f"{val.upper()} is already used for {clash}")
+                    widget.set(getattr(self.cfg, attr, ""))
+                    continue
+                setattr(self.cfg, attr, val)
             save_config(self.cfg)
             self._register_hotkeys()
-            self.toast.show("Hotkeys Updated ✓", "Global shortcuts saved & active", duration_ms=1800)
+            self.toast.show("Shortcuts saved", "Active everywhere in Windows", duration_ms=1500)
         except Exception:
             pass
 
@@ -2867,6 +3036,15 @@ class ClipVaultApp:
             "#A1A1AA": pal["text_secondary"],
             "#909090": pal["text_secondary"],
             "#808080": pal["text_secondary"],
+            "#25252C": pal["bg_elevated"],
+            "#28282E": pal["bg_elevated"],
+            "#32323A": pal["bg_hover"],
+            "#383842": pal["bg_hover"],
+            "#24242A": pal["bg_elevated"],
+            "#CCCCCC": pal["text_primary"],
+            "#E4E4E7": pal["text_primary"],
+            "#8E92A0": pal["text_secondary"],
+            "#A0A0A0": pal["text_secondary"],
         }
         for k, v in defaults.items():
             cmap[k.upper()] = v
@@ -2936,8 +3114,6 @@ class ClipVaultApp:
             except Exception:
                 pass
             return
-        if isinstance(w, InlinePlayerPanel):
-            return
         for prop in ("fg_color", "hover_color", "border_color", "text_color", "progress_color", "button_color"):
             try:
                 cur = w.cget(prop)
@@ -2951,52 +3127,6 @@ class ClipVaultApp:
         except Exception:
             pass
 
-    def _save_settings_from_ui(self) -> None:
-        self.cfg.clips_dir = self._ent_clips.get().strip() or self.cfg.clips_dir
-        Path(self.cfg.clips_dir).mkdir(parents=True, exist_ok=True)
-        self.cfg.obs_mode = "embedded"
-        set_active_obs_mode("embedded")
-        rev_map = {"Full Screen": "screen", "Game Only": "game", "Smart Auto": "auto"}
-        self.cfg.capture_mode = rev_map.get(getattr(self, "_cap_mode_choice", "Full Screen"), "screen")
-        apply_capture_source_mode(self.cfg.capture_mode, mode="embedded")
-        self.obs.set_capture_source_mode(self.cfg.capture_mode)
-
-        self.cfg.hotkey_overlay = self._ent_hk_overlay.get().strip().lower() or "alt+z"
-        self.cfg.hotkey_replay = self._ent_hk_replay.get().strip().lower()
-        self.cfg.hotkey_record = self._ent_hk_record.get().strip().lower()
-        self.cfg.hotkey_replay_toggle = self._ent_hk_reptog.get().strip().lower()
-        self.cfg.hotkey_marker = self._ent_hk_marker.get().strip().lower()
-        self.cfg.clips_import_mode = "manual_only" if self._var_manual_lib.get() else "auto_folder"
-        try:
-            self._import_prompt_card.pack_forget()
-        except Exception:
-            pass
-        if hasattr(self, "_ent_upd_url"):
-            self.cfg.update_manifest_url = self._ent_upd_url.get().strip()
-        self.cfg.auto_sort_by_game = self._var_autosort.get()
-        self.cfg.toast_notifications = self._var_toast.get()
-        self.cfg.ui_sounds = self._var_ui_sounds.get()
-        self.cfg.follow_mouse_monitor = self._var_follow_mouse.get()
-        self.obs.set_follow_mouse_monitor(self.cfg.follow_mouse_monitor)
-        if "obs_mixer" in self._drawer_frames:
-            try:
-                self._drawer_frames["obs_mixer"]._follow_mouse_var.set(self.cfg.follow_mouse_monitor)
-            except Exception:
-                pass
-        self.cfg.track_pc_time = self._var_track.get()
-        self.cfg.run_on_startup = self._var_startup.get()
-
-        ok_st, st_msg = set_windows_startup(self.cfg.run_on_startup)
-        save_config(self.cfg)
-        self.tracker.enabled = self.cfg.track_pc_time
-        self._last_obs_sig = None
-        if not self.obs.is_target_running():
-            threading.Thread(target=self.obs.launch_obs, daemon=True).start()
-        self.watcher._snapshot_existing_files()
-        self._register_hotkeys()
-        self.refresh_clips(force=True)
-        self.toast.show("Settings Saved", st_msg if not ok_st else "Configuration updated")
-
     def _toggle_explorer_menu(self) -> None:
         if self._var_explorer_ctx.get():
             ok, msg = register_explorer_open_with()
@@ -3005,10 +3135,13 @@ class ClipVaultApp:
         self.toast.show("Windows Explorer Menu", msg if ok else f"Error: {msg}")
 
     def _set_as_default_video_app(self) -> None:
+        from core.win_integration import register_default_app_capabilities
+
         register_explorer_open_with()
+        register_default_app_capabilities()
         self._var_explorer_ctx.set(True)
         open_windows_default_apps_settings()
-        self.toast.show("Default Video App", "Choose 'SMC' for .mp4 / .mkv in Windows Default Apps")
+        self.toast.show("Default video player", "Choose SMC for .mp4 and .mkv in the Windows page that opened", duration_ms=4000)
 
     def _schedule_periodic_update_check(self) -> None:
         if self._stopping:
@@ -3126,6 +3259,8 @@ class ClipVaultApp:
             self._open_drawer("obs_mixer")
 
     def _update_obs_ui(self, st: OBSStatus) -> None:
+        self._obs_status = st
+        self._refresh_status_bar()
         sig = (
             st.obs_running,
             st.connected,
@@ -3169,19 +3304,25 @@ class ClipVaultApp:
                 daemon=True,
             ).start()
 
-        self._row_mix_sub.configure(text="Built-in OBS • Audio & Sources", text_color="#808080")
+        self._row_mix_sub.configure(text=self._quality_sub_text(), text_color="#808080")
 
         self._pulse_rec = bool(st.is_recording)
         self._pulse_rep = False
 
         if st.is_recording:
             self._row_rec_sub.configure(text=f"● Recording {st.record_timecode}", text_color="#F43F5E")
-            self._row_rec_btn.configure(text="⏹", text_color="#F43F5E")
+            self._row_rec_btn.configure(text="Stop", text_color="#F43F5E")
         else:
             self._row_rec_sub.configure(text="Start / Stop recording", text_color="#909090")
-            self._row_rec_btn.configure(text="▶", text_color="#CCCCCC")
+            self._row_rec_btn.configure(text="Start", text_color=self._theme["accent"])
 
-        self._row_rep_sub.configure(text="", text_color="#808080")
+        _slot = self._primary_slot()
+        _hk = (_slot.get("hotkey") or "").upper().replace("+", " + ")
+        _extra = len(self._enabled_slots()) - 1
+        self._row_rep_sub.configure(
+            text=f"Last {self._fmt_secs(_slot['seconds'])}" + (f" · {_hk}" if _hk else "") + (f" · +{_extra} more" if _extra > 0 else ""),
+            text_color="#808080",
+        )
         if st.is_replay_active:
             self._row_rep_btn.configure(text="Save", text_color="#E5E5EA")
         else:
@@ -3271,6 +3412,10 @@ class ClipVaultApp:
 
                 if not is_video_file_ready(final_path):
                     return
+                if ev_type == "replay_saved":
+                    slot_sec = self._take_pending_slot()
+                    if slot_sec:
+                        final_path = self._trim_replay_to_last(final_path, slot_sec)
                 self.watcher.mark_handled(final_path)
 
                 st = final_path.stat()
@@ -3391,9 +3536,10 @@ class ClipVaultApp:
 
     def _schedule_stats_refresh(self) -> None:
         if self._overlay_visible:
+            self._refresh_status_bar()
             summary = self.tracker.get_today_summary()
             self._row_stats_sub.configure(
-                text=f"PC Today: {format_hm(summary['total_pc_seconds'])} • Clips: {summary['clips_saved']}"
+                text=f"Today: {format_hm(summary['total_pc_seconds'])} on PC"
             )
             if self._drawer_open and self._active_drawer == "stats":
                 self._refresh_stats_drawer()
@@ -3453,6 +3599,8 @@ class ClipVaultApp:
                         )
                     else:
                         outside = pt.x > self._current_width() or pt.x < 0 or pt.y < 0 or pt.y > self._sh
+                    if outside and self._point_in_child_window(pt.x, pt.y):
+                        outside = False
                     if outside:
                         self.hide_overlay()
                         return
@@ -3464,12 +3612,30 @@ class ClipVaultApp:
         if self._overlay_visible:
             self._click_poll_id = self.root.after(60, self._poll_click_outside)
 
+    def _point_in_child_window(self, x: int, y: int) -> bool:
+        """True when (x, y) is inside the Audio card or the Studio window."""
+        player = self._drawer_frames.get("player")
+        if player is None:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            rc = ctypes.wintypes.RECT()
+            for hwnd in player.floating_window_hwnds():
+                if user32.GetWindowRect(hwnd, ctypes.byref(rc)) and rc.left <= x <= rc.right and rc.top <= y <= rc.bottom:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _register_hotkeys(self) -> None:
         items = []
         if self.cfg.hotkey_overlay:
             items.append((self.cfg.hotkey_overlay, lambda: self._post_ui(self.toggle_overlay)))
-        if self.cfg.hotkey_replay:
-            items.append((self.cfg.hotkey_replay, self.obs.save_replay_buffer))
+        for _i, _slot in enumerate(self._enabled_slots()):
+            if _slot.get("hotkey"):
+                items.append((_slot["hotkey"], lambda i=_i: self._save_replay_slot(i)))
+        if getattr(self.cfg, "hotkey_mic_mode", ""):
+            items.append((self.cfg.hotkey_mic_mode, lambda: self._post_ui(self._toggle_mic_mode)))
         if getattr(self.cfg, "hotkey_record", ""):
             items.append((self.cfg.hotkey_record, self.obs.toggle_record))
         if getattr(self.cfg, "hotkey_replay_toggle", ""):
@@ -3591,7 +3757,16 @@ class ClipVaultApp:
         self._show_anim_token["job"] = self.root.after(12, _begin_glide)
         self._start_click_outside_poll()
 
+    def _destroy_tooltips(self) -> None:
+        for w in list(self._live_tooltips):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._live_tooltips.clear()
+
     def hide_overlay(self, immediate: bool = False) -> None:
+        self._destroy_tooltips()
         self._show_anim_token["cancelled"] = True
         old_job = self._show_anim_token.get("job")
         if old_job is not None:
@@ -3611,6 +3786,7 @@ class ClipVaultApp:
             self._drawer_frames["player"].set_fullscreen(False)
         if "player" in self._drawer_frames:
             self._drawer_frames["player"].stop_playback(hide_video=True)
+            self._drawer_frames["player"].close_floating_windows()
         self._overlay_visible = False
         if self._click_poll_id:
             try:
@@ -3669,7 +3845,7 @@ class ClipVaultApp:
                 default=True,
             ),
             pystray.MenuItem("Preferences Wizard", lambda: self._post_ui(self._open_wizard_from_tray)),
-            pystray.MenuItem("Save Replay", lambda: self.obs.save_replay_buffer()),
+            pystray.MenuItem("Save Replay", lambda: self._save_primary_replay()),
             pystray.MenuItem("Exit", lambda: self._post_ui(self.quit_app)),
         )
         self._tray_icon = pystray.Icon("SMC", _create_tray_icon_image(), "SMC", menu)
@@ -3687,8 +3863,16 @@ class ClipVaultApp:
             except Exception:
                 pass
         self.hotkeys.stop()
+        try:
+            self._mic_gate.stop(restore=True)
+        except Exception:
+            pass
         if "player" in self._drawer_frames:
             self._drawer_frames["player"].shutdown()
+        try:
+            self.toast._destroy_now()
+        except Exception:
+            pass
         self.obs.stop()
         self.tracker.stop()
         self.watcher.stop()

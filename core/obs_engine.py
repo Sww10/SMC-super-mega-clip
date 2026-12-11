@@ -494,11 +494,10 @@ class EmbeddedOBSEngine:
             with open(basic_ini, "w", encoding="utf-8") as f:
                 cp.write(f, space_around_delimiters=False)
 
-            cqp_val = 18
             enc_payload = (
-                {"rate_control": "CQP", "cqp": cqp_val, "preset2": "p5", "bitrate": 16000}
+                {"rate_control": "CBR", "bitrate": 10000, "preset2": "p5", "keyint_sec": 2}
                 if "nvenc" in rec_enc
-                else {"rate_control": "CRF", "crf": cqp_val, "preset": "veryfast"}
+                else {"rate_control": "CBR", "bitrate": 8000, "preset": "veryfast", "keyint_sec": 2}
             )
             enc_json.write_text(json.dumps(enc_payload, indent=4), encoding="utf-8")
         else:
@@ -520,6 +519,22 @@ class EmbeddedOBSEngine:
                     cp.write(f, space_around_delimiters=False)
             except Exception:
                 pass
+
+        # One-time quality migration: old installs used CQP (unlimited bitrate => 1.5 GB for 3 minutes).
+        try:
+            q_marker = cfg_root / ".smc_quality_v2"
+            if not q_marker.is_file() and enc_json.is_file():
+                data = json.loads(enc_json.read_text(encoding="utf-8"))
+                if str(data.get("rate_control", "")).upper() in ("CQP", "CRF"):
+                    data.pop("crf", None)
+                    data.pop("cqp", None)
+                    data["rate_control"] = "CBR"
+                    data["bitrate"] = 10000 if "nvenc" in str(data.get("preset2", "p5")) or data.get("preset2") else 8000
+                    data["keyint_sec"] = 2
+                    enc_json.write_text(json.dumps(data, indent=4), encoding="utf-8")
+                q_marker.write_text("2", encoding="utf-8")
+        except Exception:
+            pass
 
         # Scene collection ClipVault.json: 4 Zero-Echo Isolated Tracks + Centered Scale-Inner Display Capture
         scene_file = scenes_dir / f"{EMBEDDED_SCENE_NAME}.json"
@@ -764,6 +779,16 @@ class EmbeddedOBSEngine:
                 "volume": 1.0,
                 "enabled": True,
             })
+            try:
+                from core import audio_engine as _ae
+
+                if _ae.native_wanted():
+                    _ctl = _ae.control_dir()
+                    if _ctl is not None:
+                        _ctl.mkdir(parents=True, exist_ok=True)
+                        _ae.convert_scene_to_native(scene_doc, _ctl)
+            except Exception:
+                pass
             scene_file.write_text(json.dumps(scene_doc, indent=4), encoding="utf-8")
             (cfg_root / ".clipvault_engine_v3").write_text("v3-4track-isolated\n", encoding="utf-8")
             (cfg_root / ".clipvault_engine_v4").write_text("v4-clipvault-native-bridge\n", encoding="utf-8")
@@ -788,6 +813,21 @@ class EmbeddedOBSEngine:
                     changed = True
                 if changed:
                     doc.setdefault("modules", {})["scripts-tool"] = cleaned
+                try:
+                    from core import audio_engine as _ae
+
+                    if _ae.native_wanted():
+                        _ctl = _ae.control_dir()
+                        if _ctl is not None:
+                            _ctl.mkdir(parents=True, exist_ok=True)
+                            if _ae.convert_scene_to_native(doc, _ctl):
+                                changed = True
+                    elif _ae.scene_is_native(doc):
+                        # plugin removed or audio_mode=legacy: never leave unknown sources in the scene
+                        if _ae.revert_scene_to_legacy(doc):
+                            changed = True
+                except Exception:
+                    pass
                 if primary_mon_id:
                     for src in doc.get("sources", []):
                         if src.get("id") == "monitor_capture":
@@ -824,7 +864,6 @@ class EmbeddedOBSEngine:
             cmd = [
                 str(exe),
                 "--portable",
-                "--only-bundled-plugins",
                 "--multi",
                 "--minimize-to-tray",
                 "--disable-missing-files-check",

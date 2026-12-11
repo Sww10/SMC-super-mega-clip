@@ -39,54 +39,65 @@ class QualityPreset:
     encoder: str  # "obs_nvenc_h264_tex" | "obs_x264"
     cqp: int
     bitrate_kbps: int
+    rate_control: str = "CBR"  # constant bitrate => predictable file sizes
+
+    @property
+    def mb_per_minute(self) -> float:
+        # video + ~4 audio tracks (about 0.7 Mbps total)
+        return (self.bitrate_kbps + 700) * 60 / 8 / 1024
 
 
 QUALITY_PRESETS: dict[str, QualityPreset] = {
     "low": QualityPreset(
         key="low",
-        label="Low / Potato PC (720p 30fps)",
-        description="Lightest CPU/GPU load and small file sizes. Best for older PCs or laptops.",
-        width=1280,
-        height=720,
-        fps=30,
-        encoder="obs_x264",
-        cqp=25,
-        bitrate_kbps=4000,
+        label="Light",
+        description="720p 30fps. Smallest files, lowest load. For older PCs.",
+        width=1280, height=720, fps=30, encoder="obs_x264", cqp=25, bitrate_kbps=4500,
     ),
     "balanced": QualityPreset(
         key="balanced",
-        label="Balanced (1080p 60fps)",
-        description="Sharp 1080p60 gameplay with low performance impact and reasonable file size.",
-        width=1920,
-        height=1080,
-        fps=60,
-        encoder="obs_nvenc_h264_tex",
-        cqp=22,
-        bitrate_kbps=12000,
+        label="Balanced",
+        description="1080p 60fps. Sharp and smooth with small files. Best for most people.",
+        width=1920, height=1080, fps=60, encoder="obs_nvenc_h264_tex", cqp=22, bitrate_kbps=10000,
     ),
     "high": QualityPreset(
         key="high",
-        label="High (1080p 60fps Crisp)",
-        description="High-clarity CQP 18 recording for fast-paced shooters and content creation.",
-        width=1920,
-        height=1080,
-        fps=60,
-        encoder="obs_nvenc_h264_tex",
-        cqp=18,
-        bitrate_kbps=20000,
+        label="Sharp",
+        description="1080p 60fps at a higher bitrate for fast games and editing.",
+        width=1920, height=1080, fps=60, encoder="obs_nvenc_h264_tex", cqp=19, bitrate_kbps=18000,
     ),
     "ultra": QualityPreset(
         key="ultra",
-        label="Ultra (1440p 60fps Master)",
-        description="Full 1440p60 CQP 16 quality for RTX 3070/4070+ and high-end systems.",
-        width=2560,
-        height=1440,
-        fps=60,
-        encoder="obs_nvenc_h264_tex",
-        cqp=16,
-        bitrate_kbps=35000,
+        label="Ultra",
+        description="1440p 60fps master quality. Needs a strong GPU. Large files.",
+        width=2560, height=1440, fps=60, encoder="obs_nvenc_h264_tex", cqp=17, bitrate_kbps=30000,
     ),
 }
+
+
+def active_preset_key(summary: dict) -> str:
+    """Which preset matches the profile OBS is really using ('' when customised)."""
+    try:
+        for key, p in QUALITY_PRESETS.items():
+            if (
+                int(summary.get("width", 0)) == p.width
+                and int(summary.get("height", 0)) == p.height
+                and int(summary.get("fps", 0)) == p.fps
+                and abs(int(summary.get("bitrate", 0)) - p.bitrate_kbps) <= 500
+                and str(summary.get("rate_control", "")).upper() == p.rate_control
+            ):
+                return key
+    except Exception:
+        pass
+    return ""
+
+
+def estimate_mb_per_minute(summary: dict) -> float:
+    rc = str(summary.get("rate_control", "CBR")).upper()
+    if rc == "CQP" or rc == "CRF":
+        # CQP has no cap: real files are typically 2-4x bigger than a CBR of the same name
+        return (int(summary.get("bitrate", 16000)) * 2.5 + 700) * 60 / 8 / 1024
+    return (int(summary.get("bitrate", 10000)) + 700) * 60 / 8 / 1024
 
 
 def detect_pc_profile() -> PCProfile:
@@ -112,10 +123,12 @@ def detect_pc_profile() -> PCProfile:
 
     if is_nvidia and vram_gb >= 10.0 and ram_gb >= 16.0:
         rec = "ultra"
-        advice = f"Your {gpu_name} ({vram_gb}GB VRAM) handles Ultra 1440p 60fps effortlessly with NVENC."
+        rec = "high"
+        advice = f"Your {gpu_name} ({vram_gb}GB VRAM) can record Sharp 1080p60 or Ultra 1440p60."
     elif is_nvidia and vram_gb >= 6.0 and ram_gb >= 16.0:
         rec = "high"
-        advice = f"Recommended: High 1080p 60fps (NVENC CQP 18) for sharp clips on {gpu_name}."
+        rec = "balanced"
+        advice = f"{gpu_name} records Balanced 1080p60 with almost no FPS cost."
     elif is_nvidia or (ram_gb >= 12.0 and cpu_cores >= 8):
         rec = "balanced"
         advice = "Recommended: Balanced 1080p 60fps for smooth gameplay without frame drops."
@@ -179,9 +192,9 @@ def read_obs_settings_summary(mode: str | None = None) -> dict:
         "fps": 60,
         "encoder": "obs_nvenc_h264_tex",
         "rec_format": "hybrid_mp4",
-        "rate_control": "CQP",
+        "rate_control": "CBR",
         "cqp": 18,
-        "bitrate": 16000,
+        "bitrate": 10000,
         "preset2": "p5",
         "audio_bitrate": 192,
     }
@@ -216,7 +229,7 @@ def read_obs_settings_summary(mode: str | None = None) -> dict:
     if enc_json.is_file():
         try:
             data = json.loads(enc_json.read_text(encoding="utf-8"))
-            result["rate_control"] = str(data.get("rate_control", "CQP")).upper()
+            result["rate_control"] = str(data.get("rate_control", "CBR")).upper()
             if "cqp" in data:
                 result["cqp"] = int(data["cqp"])
             elif "crf" in data:
@@ -271,7 +284,7 @@ def apply_obs_quality_settings(
     bitrate_kbps: int = 16000,
     mode: str | None = None,
     rec_format: str = "hybrid_mp4",
-    rate_control: str = "CQP",
+    rate_control: str = "CBR",
     nvenc_preset: str = "p5",
     audio_bitrate: int = 192,
 ) -> tuple[bool, str]:
@@ -320,9 +333,10 @@ def apply_obs_quality_settings(
         except Exception:
             enc_data = {}
 
-    rc = rate_control.upper() if rate_control.upper() in ("CQP", "CBR", "VBR", "CRF") else "CQP"
+    rc = rate_control.upper() if rate_control.upper() in ("CQP", "CBR", "VBR", "CRF") else "CBR"
     if use_nvenc:
         enc_data["rate_control"] = "CQP" if rc in ("CQP", "CRF") else rc
+        enc_data["keyint_sec"] = 2
         enc_data["cqp"] = int(cqp)
         enc_data["bitrate"] = int(bitrate_kbps)
         enc_data["preset2"] = nvenc_preset if nvenc_preset in ("p4", "p5", "p6") else "p5"
@@ -333,7 +347,7 @@ def apply_obs_quality_settings(
         enc_data["preset"] = "veryfast"
 
     enc_json.write_text(json.dumps(enc_data, indent=4), encoding="utf-8")
-    return True, f"Applied {width}x{height}@{fps}fps ({adv_enc} • {fmt.upper()} • {rc} {cqp})."
+    return True, f"Quality saved: {width}x{height} at {fps} fps, about {int((bitrate_kbps + 700) * 60 / 8 / 1024)} MB per minute."
 
 
 def apply_capture_source_mode(capture_mode: str, mode: str | None = None) -> tuple[bool, str]:

@@ -1,0 +1,111 @@
+"""Dark, in-app dialogs that match SMC (instead of the grey Windows message boxes)."""
+
+from __future__ import annotations
+
+import customtkinter as ctk
+
+from ui.themes import get_theme as _P, mix as _mix
+
+
+def ask_confirm(
+    parent,
+    title: str,
+    message: str,
+    detail: str = "",
+    confirm_text: str = "Delete",
+    cancel_text: str = "Cancel",
+    danger: bool = True,
+    icon: str = "🗑",
+) -> bool:
+    """Modal yes/no card. Returns True when the user confirms."""
+    result = {"ok": False}
+    root = parent.winfo_toplevel()
+    win = ctk.CTkToplevel(root)
+    win.withdraw()
+    win.title(title)
+    win.configure(fg_color=_P()["bg_base"])
+    win.resizable(False, False)
+    try:
+        win.transient(root)
+    except Exception:
+        pass
+
+    body = ctk.CTkFrame(win, fg_color=_P()["bg_surface"], corner_radius=14, border_width=1, border_color=_P()["border"])
+    body.pack(fill="both", expand=True, padx=10, pady=10)
+
+    head = ctk.CTkFrame(body, fg_color="transparent")
+    head.pack(fill="x", padx=20, pady=(18, 4))
+    ctk.CTkLabel(
+        head, text=icon, width=40, height=40, corner_radius=20,
+        fg_color=_mix(_P()["bg_surface"], "#EF4444", 0.28) if danger else _P()["accent_soft"], font=("Segoe UI Emoji", 18),
+    ).pack(side="left")
+    ctk.CTkLabel(
+        head, text=title, font=("Segoe UI", 16, "bold"), text_color=_P()["text_primary"], anchor="w",
+    ).pack(side="left", padx=12)
+
+    ctk.CTkLabel(
+        body, text=message, font=("Segoe UI", 12), text_color=_P()["text_primary"], anchor="w",
+        justify="left", wraplength=360,
+    ).pack(fill="x", padx=22, pady=(8, 0))
+    if detail:
+        ctk.CTkLabel(
+            body, text=detail, font=("Segoe UI", 11), text_color=_P()["text_secondary"], anchor="w",
+            justify="left", wraplength=360,
+        ).pack(fill="x", padx=22, pady=(4, 0))
+
+    btns = ctk.CTkFrame(body, fg_color="transparent")
+    btns.pack(fill="x", padx=20, pady=(18, 18))
+
+    def finish(ok: bool) -> None:
+        result["ok"] = ok
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    ctk.CTkButton(
+        btns, text=confirm_text, width=130, height=36, corner_radius=10,
+        fg_color="#DC2626" if danger else _P()["accent"], hover_color="#B91C1C" if danger else _P()["accent_hover"],
+        text_color="#FFFFFF" if danger else _P()["accent_text"], font=("Segoe UI", 12, "bold"),
+        command=lambda: finish(True),
+    ).pack(side="right")
+    ctk.CTkButton(
+        btns, text=cancel_text, width=100, height=36, corner_radius=10,
+        fg_color=_P()["bg_elevated"], hover_color=_P()["bg_hover"], text_color=_P()["text_primary"],
+        font=("Segoe UI", 12, "bold"), command=lambda: finish(False),
+    ).pack(side="right", padx=(0, 8))
+
+    win.bind("<Escape>", lambda _e: finish(False))
+    win.bind("<Return>", lambda _e: finish(True))
+    win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+
+    win.update_idletasks()
+    w, h = max(420, win.winfo_reqwidth()), win.winfo_reqheight()
+    try:
+        x = root.winfo_rootx() + (root.winfo_width() - w) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - h) // 3
+    except Exception:
+        x, y = 200, 200
+    win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+    try:
+        from ui.apple_theme import animate_alpha
+
+        win.attributes("-alpha", 0.0)
+        win.deiconify()
+        animate_alpha(win, 0.0, 1.0, 130)
+    except Exception:
+        win.deiconify()
+    win.lift()
+    try:
+        win.attributes("-topmost", True)
+        win.focus_force()
+        win.grab_set()
+    except Exception:
+        pass
+    win.wait_window()
+    return result["ok"]
+
+
+def show_error(parent, title: str, message: str) -> None:
+    ask_confirm(parent, title, message, confirm_text="OK", cancel_text="Close", danger=False, icon="⚠")

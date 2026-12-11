@@ -80,7 +80,7 @@ class HealthCheckPanel(ctk.CTkFrame):
         if is_embedded and emb_exe:
             cfg_root = get_engine_config_root()
             scene_file = cfg_root / "basic" / "scenes" / "ClipVault.json" if cfg_root else None
-            lua_ready = bool(scene_file and scene_file.is_file() and "Smart_Replay_Mover.lua" in scene_file.read_text(encoding="utf-8", errors="ignore"))
+            lua_ready = bool(scene_file and scene_file.is_file() and "obs_clipvault_bridge" in scene_file.read_text(encoding="utf-8", errors="ignore"))
             checks = [
                 (
                     "Built-in Capture Engine (_engine/obs)",
@@ -108,13 +108,20 @@ class HealthCheckPanel(ctk.CTkFrame):
                 (
                     "Bundled Lua Scripts (Auto-Loaded)",
                     lua_ready,
-                    "Smart_Replay_Mover.lua + ClipVault Bridge active inside engine"
+                    "SMC bridge script active inside engine"
                     if lua_ready
                     else "Portable scene config needs initialization",
                     "Repair Config",
                     self._fix_embedded_config,
                 ),
             ]
+            try:
+                from core import audio_engine as _ae
+
+                for _lbl, _ok, _detail in _ae.health_summary():
+                    checks.append((_lbl, _ok, _detail, "Repair Config", self._fix_embedded_config))
+            except Exception:
+                pass
         else:
             appdata = Path(os.environ.get("APPDATA", ""))
             lua_dest = appdata / "obs-studio" / "scripts" / "Smart_Replay_Mover.lua"

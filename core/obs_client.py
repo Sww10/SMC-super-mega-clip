@@ -657,6 +657,16 @@ class OBSWebSocketClient:
     async def _sync_game_audio_target_tick(self) -> None:
         """Keep isolated per-app WASAPI Process Audio targets synced (Game, Discord, Other Apps) without Sonar."""
         try:
+            from core import audio_engine as _ae
+
+            if _ae.native_wanted():
+                # Native engine: the OBS plugin discovers Discord / Other apps itself;
+                # Python only tells it which game exe is active (and the mic choice).
+                await asyncio.to_thread(_ae.get_controller().sync)
+                return
+        except Exception:
+            pass
+        try:
             from core.game_detector import detect_active_game
 
             _gname, win_spec = detect_active_game()
@@ -776,6 +786,21 @@ class OBSWebSocketClient:
 
     def save_replay_buffer(self) -> None:
         self._fire("SaveReplayBuffer")
+
+    def restart_replay_buffer(self) -> None:
+        """Stop and start the replay buffer so a new length takes effect (no OBS restart)."""
+        if not (self._loop and self.status.connected):
+            return
+
+        async def _cycle() -> None:
+            try:
+                await self._request("StopReplayBuffer")
+                await asyncio.sleep(1.2)
+                await self._request("StartReplayBuffer")
+            except Exception:
+                pass
+
+        asyncio.run_coroutine_threadsafe(_cycle(), self._loop)
 
     def restart_obs(self) -> None:
         """Close running capture engine cleanly and relaunch so profile/INI changes take effect."""

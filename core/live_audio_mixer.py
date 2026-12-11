@@ -61,6 +61,7 @@ class LiveAudioMixer:
         self._thread: threading.Thread | None = None
         self._procs: list[subprocess.Popen] = []
         self.is_running = False
+        self.failed = False
 
     def set_gains(self, gains: list[float]) -> None:
         with self._lock:
@@ -89,6 +90,7 @@ class LiveAudioMixer:
                 self._gains = [1.0] * num_tracks
 
         self._stop_event.clear()
+        self.failed = False
         self.is_running = True
         self._thread = threading.Thread(
             target=self._run_mixer,
@@ -180,6 +182,7 @@ class LiveAudioMixer:
         h_wave = wt.HANDLE()
         if _winmm.waveOutOpen(ctypes.byref(h_wave), WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0) != 0:
             self._kill_procs()
+            self.failed = True
             self.is_running = False
             return
 
@@ -234,6 +237,8 @@ class LiveAudioMixer:
                             acc += arr[: len(acc)].astype(np.float32) * (g * master)
 
                 if not any_data:
+                    if chunk_idx == 0 and not self._stop_event.is_set():
+                        self.failed = True  # nothing decodable at all
                     break
 
                 out_bytes = np.clip(acc, -32768.0, 32767.0).astype(np.int16).tobytes()

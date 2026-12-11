@@ -67,6 +67,8 @@ class ToastNotification:
             if self._prog_bg is not None and self._prog_fill is not None:
                 w = max(1, int(self._prog_bg.winfo_width() or 280))
                 self._prog_bg.coords(self._prog_fill, 0, 0, int(w * max(0.0, min(1.0, pct))), 4)
+            # finished -> dismiss itself; still running -> safety timeout
+            self._after_id = self.root.after(2500 if pct >= 1.0 else 90_000, self.hide)
 
         self.root.after(0, _upd)
 
@@ -205,8 +207,14 @@ class ToastNotification:
 
         animate_value(win, 0.0, 1.0, duration_ms=175, on_step=morph_step, curve="spring", state_token=self._morph_token)
 
-        if duration_ms > 0 and progress is None:
-            self._after_id = self.root.after(duration_ms, self.hide)
+        if duration_ms > 0:
+            if progress is None:
+                self._after_id = self.root.after(duration_ms, self.hide)
+            elif progress >= 1.0:
+                self._after_id = self.root.after(min(duration_ms, 3000), self.hide)
+            else:
+                # An operation that never reports back must not leave a toast on screen.
+                self._after_id = self.root.after(90_000, self.hide)
 
     def _destroy_now(self) -> None:
         self._morph_token["cancelled"] = True

@@ -32,6 +32,55 @@ def _get_idle_seconds() -> float:
     return 0.0
 
 
+_PRODUCT_NAMES = {
+    "discord": "Discord", "discordptb": "Discord", "discordcanary": "Discord",
+    "chrome": "Google Chrome", "msedge": "Microsoft Edge", "firefox": "Firefox", "brave": "Brave",
+    "robloxplayerbeta": "Roblox", "robloxplayerlauncher": "Roblox", "robloxstudiobeta": "Roblox Studio",
+    "steam": "Steam", "steamwebhelper": "Steam", "epicgameslauncher": "Epic Games",
+    "explorer": "File Explorer", "lockapp": "Lock screen", "searchhost": "Windows Search",
+    "searchapp": "Windows Search", "startmenuexperiencehost": "Start menu", "shellexperiencehost": "Windows Shell",
+    "applicationframehost": "Windows app", "textinputhost": "Windows Shell",
+    "pythonw": "SMC", "python": "SMC", "smc": "SMC", "clipvault": "SMC",
+    "code": "VS Code", "claude": "Claude", "obs64": "OBS", "parsecd": "Parsec", "parsec": "Parsec",
+    "spotify": "Spotify", "vlc": "VLC", "mpc-hc64": "Media player", "notepad": "Notepad",
+    "winword": "Word", "excel": "Excel", "powerpnt": "PowerPoint", "telegram": "Telegram",
+    "whatsapp": "WhatsApp", "snippingtool": "Snipping Tool", "ultimatecrosshairpro": "Crosshair overlay", "wallpaper64": "Wallpaper Engine", "nvidia app": "NVIDIA App", "nvidia overlay": "NVIDIA App", "medal": "Medal", "cuphead": "Cuphead", "fivem": "FiveM",
+    "gta5": "GTA V", "javaw": "Minecraft", "valorant-win64-shipping": "Valorant",
+}
+_TITLE_PREFIXES = {"antig": "Antigravity", "discord": "Discord", "chrome": "Google Chrome", "youtube": "YouTube"}
+SYSTEM_APPS = {"Lock screen", "File Explorer", "Windows Search", "Start menu", "Windows Shell", "Windows app", "Desktop", "SMC"}
+
+
+def friendly_app_name(label: str) -> str:
+    """Turn 'Window title (proc)' or a raw process/title into one stable product name."""
+    import re
+
+    text = (label or "").strip()
+    if not text:
+        return "Desktop"
+    m = re.match(r"^(.*)\s\(([^()]+)\)$", text)
+    proc = (m.group(2) if m else "").strip().lower().replace(".exe", "")
+    if proc in _PRODUCT_NAMES:
+        return _PRODUCT_NAMES[proc]
+    low = text.lower()
+    if low in _PRODUCT_NAMES:
+        return _PRODUCT_NAMES[low]
+    title = m.group(1).strip() if m else text
+    if " - " in title:
+        tail = title.rsplit(" - ", 1)[1].strip()
+        if len(tail) >= 4:
+            for pre, nice in _TITLE_PREFIXES.items():
+                if tail.lower().startswith(pre):
+                    return nice
+            return tail[:28]
+    for pre, nice in _TITLE_PREFIXES.items():
+        if low.startswith(pre):
+            return nice
+    if proc:
+        return proc[:1].upper() + proc[1:]
+    return title[:28]
+
+
 def get_active_app_label() -> str:
     """Return a clean label for the currently focused application/game."""
     try:
@@ -54,10 +103,11 @@ def get_active_app_label() -> str:
             title = buf.value.strip()
 
         clean_proc = proc_name.replace(".exe", "") if proc_name else ""
+        if clean_proc.lower() in _PRODUCT_NAMES:
+            return _PRODUCT_NAMES[clean_proc.lower()]
         if title and clean_proc and clean_proc.lower() not in title.lower():
-            short_title = title[:32].strip()
-            return f"{short_title} ({clean_proc})"
-        return title[:40].strip() or clean_proc or "Desktop"
+            return friendly_app_name(f"{title[:32].strip()} ({clean_proc})")
+        return friendly_app_name(title[:40].strip() or clean_proc or "Desktop")
     except Exception:
         return "Desktop"
 
@@ -170,6 +220,32 @@ class TimeTracker:
                 "weekly_clips": total_week_clips,
                 "top_apps": top_weekly_apps,
             }
+
+    def get_range_summary(self, days: int = 7) -> dict:
+        """Per-day totals and merged per-app totals for the last N days (+ the N days before, for comparison)."""
+        today = date.today()
+        out_days: list[dict] = []
+        apps: dict[str, int] = {}
+        total_pc = total_rec = prev_pc = 0
+        with self._lock:
+            for offset in range(days - 1, -1, -1):
+                d = today - timedelta(days=offset)
+                e = self._stats.get(d.isoformat(), {})
+                pc = int(e.get("total_pc_seconds", 0))
+                rec = int(e.get("recording_seconds", 0))
+                total_pc += pc
+                total_rec += rec
+                out_days.append(
+                    {"date": d.isoformat(), "label": d.strftime("%a") if days <= 7 else str(d.day), "pc": pc, "rec": rec,
+                     "today": offset == 0}
+                )
+                for raw, sec in e.get("apps", {}).items():
+                    nm = friendly_app_name(raw)
+                    apps[nm] = apps.get(nm, 0) + int(sec)
+            for offset in range(days, days * 2):
+                d = today - timedelta(days=offset)
+                prev_pc += int(self._stats.get(d.isoformat(), {}).get("total_pc_seconds", 0))
+        return {"days": out_days, "apps": apps, "total_pc": total_pc, "total_rec": total_rec, "prev_pc": prev_pc}
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():

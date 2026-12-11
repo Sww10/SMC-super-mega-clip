@@ -21,7 +21,7 @@ APP_NAME = "SMC"
 APP_FULL_NAME = "SMC - Super Mega Clip"
 GITHUB_REPO = "Sww10/SMC-super-mega-clip"
 DEFAULT_UPDATE_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
 
 DATA_DIR = APP_DIR / "data"
 CACHE_DIR = APP_DIR / ".cache"
@@ -186,8 +186,19 @@ class AppConfig:
     obs_ws_password: str = ""
     setup_completed: bool = False
     capture_mode: str = "auto"  # "auto" (Game + Screen) | "screen" (Full Screen) | "game" (Game Only)
-    quality_preset: str = "high"  # "low" | "balanced" | "high" | "ultra"
+    quality_preset: str = "balanced"  # "low" | "balanced" | "high" | "ultra"
     replay_seconds: int = 60
+    settings_version: int = 2
+    # Up to 5 "save last N seconds" buttons. Each slot has its own hotkey.
+    replay_slots: list[dict] = field(default_factory=lambda: [{"seconds": 60, "hotkey": "alt+s", "enabled": True}])
+    # Microphone gate: "always" records the mic all the time, "ptt" records it only while the key is held.
+    mic_mode: str = "always"
+    hotkey_mic_ptt: str = ""
+    hotkey_mic_mode: str = ""
+    # Extra folders SMC scans for existing clips (read-only: files are never moved).
+    library_folders: list[str] = field(default_factory=list)
+    library_scan_on_start: bool = True
+    open_files_with_smc: bool = False
     hotkey_overlay: str = "alt+z"
     hotkey_replay: str = "alt+s"
     hotkey_record: str = "alt+r"
@@ -215,7 +226,12 @@ class AppConfig:
         default_factory=lambda: {"0": "Game", "1": "Discord", "2": "Mic", "3": "Other Apps"}
     )
     theme_id: str = "nvidia_night"
-    mic_noise_suppression: bool = True
+    mic_noise_suppression: bool = False
+    # Native 4-track audio engine (OBS plugin). "auto" = use it when the plugin is installed.
+    audio_mode: str = "auto"  # "auto" | "native" | "legacy"
+    audio_mic_device: str = "default"  # "default" | "off" | WASAPI endpoint id
+    audio_game_exe: str = ""  # manual game override, e.g. "FiveM_GTAProcess.exe" (empty = auto-detect)
+    audio_exclude_exes: list[str] = field(default_factory=list)  # never put these apps in Track 4
 
     def ensure_defaults(self) -> None:
         global VIDEOS_FOLDER_BLOCKED
@@ -286,9 +302,48 @@ def load_config() -> AppConfig:
         cfg.obs_ws_port = port
         cfg.obs_ws_password = pwd
 
+    # One-time migration to the v2 defaults (sane quality, no forced noise filter, replay slots).
+    try:
+        if SETTINGS_FILE.is_file():
+            raw_ver = int(raw.get("settings_version", 0)) if isinstance(raw, dict) else 0
+        else:
+            raw_ver = 2
+    except Exception:
+        raw_ver = 0
+    if raw_ver < 2:
+        cfg.mic_noise_suppression = False
+        cfg.quality_preset = "balanced"
+        legacy_hk = (cfg.hotkey_replay or "alt+s").strip().lower()
+        secs = int(cfg.replay_seconds or 60)
+        cfg.replay_slots = [{"seconds": max(10, secs), "hotkey": legacy_hk, "enabled": True}]
+        cfg.settings_version = 2
+    cfg.replay_slots = normalize_replay_slots(cfg.replay_slots)
+    if cfg.mic_mode not in ("always", "ptt"):
+        cfg.mic_mode = "always"
+
     cfg.ensure_defaults()
     save_config(cfg)
     return cfg
+
+
+def normalize_replay_slots(slots) -> list[dict]:
+    """Clean user slots: 1-5 entries, seconds 5..3600, no duplicate hotkeys."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in list(slots or [])[:5]:
+        try:
+            secs = int(it.get("seconds", 60))
+        except Exception:
+            continue
+        hk = str(it.get("hotkey", "") or "").strip().lower()
+        if hk and hk in seen:
+            hk = ""
+        if hk:
+            seen.add(hk)
+        out.append({"seconds": max(5, min(3600, secs)), "hotkey": hk, "enabled": bool(it.get("enabled", True))})
+    if not out:
+        out = [{"seconds": 60, "hotkey": "alt+s", "enabled": True}]
+    return out
 
 
 def save_config(cfg: AppConfig) -> None:
