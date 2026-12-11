@@ -253,3 +253,4 @@ def send_to_recycle_bin(path) -> bool:
         return rc == 0 and not op.fAnyOperationsAborted and not _P(path).exists()
     except Exception:
         return False
+

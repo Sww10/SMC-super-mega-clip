@@ -345,9 +345,21 @@ class ClipVaultApp:
             self._sh = tk_sh
             self._wa_left = int(round(rc.left * sx))
             self._wa_top = int(round(rc.top * sy))
-            self._wa_w = max(640, int(round((rc.right - rc.left) * sx)))
-            self._wa_h = max(480, int(round((rc.bottom - rc.top) * sy)))
-            self._expanded_w = min(self._wa_w - 32, self.SIDEBAR_W + 920)
+            try:
+                scale = float(self.root._get_window_scaling()) or 1.0
+            except Exception:
+                scale = 1.0
+            scale = max(0.5, scale)
+            self._ui_scale = scale
+            # CTk's geometry() multiplies width/height by its DPI scale, so sizes are kept in
+            # CTk (logical) units. Without this a 125-150% laptop got a window 1.25-1.5x too big
+            # (bottom bar pushed off screen, 70%+ of the width).
+            self._wa_w = max(640, int(round((rc.right - rc.left) * sx / scale)))
+            self._wa_h = max(480, int(round((rc.bottom - rc.top) * sy / scale)))
+            want = self.SIDEBAR_W + 920
+            share = int(self._wa_w * 0.62)  # never more than ~62% of the screen width...
+            floor_w = self.SIDEBAR_W + 640  # ...unless the content would get too cramped
+            self._expanded_w = max(640, min(want, max(share, floor_w), self._wa_w - 24))
         except Exception:
             pass
 
@@ -368,8 +380,9 @@ class ClipVaultApp:
         self._update_work_area()
         w, h = self._current_width(), self._current_height()
         if self._pip_mode:
-            x = self._wa_left + max(0, self._wa_w - w - 18)
-            y = self._wa_top + max(0, self._wa_h - h - 18)
+            k = float(getattr(self, "_ui_scale", 1.0) or 1.0)
+            x = self._wa_left + max(0, int((self._wa_w - w) * k) - 18)
+            y = self._wa_top + max(0, int((self._wa_h - h) * k) - 18)
         else:
             x, y = self._wa_left, self._wa_top
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -1384,7 +1397,7 @@ class ClipVaultApp:
         sub_bar.pack_propagate(False)
         self._coll_bar = SegmentedPillBar(
             sub_bar,
-            options=["All", "Session", "Today", "★ Marked", "★ Favorites", "Edited"],
+            options=["All", "Today", "★ Marked", "★ Favorites", "Edited"],
             initial="All",
             on_change=self._on_collection_changed,
             height=30,
@@ -1730,12 +1743,14 @@ class ClipVaultApp:
         self._update_batch_label()
         for item in self._rendered_cards:
             sel = item["path"] in self._selected_paths
-            item["card"].configure(border_color="#76B900" if sel else BORDER_SUBTLE)
+            item["card"].configure(
+                border_color=self._theme["accent"] if sel else BORDER_SUBTLE, border_width=2 if sel else 1
+            )
 
     def _select_all_visible(self) -> None:
         for item in self._rendered_cards:
             self._selected_paths.add(item["path"])
-            item["card"].configure(border_color="#76B900")
+            item["card"].configure(border_color=self._theme["accent"], border_width=2)
         self._update_batch_label()
 
     def _batch_delete_selected(self) -> None:
@@ -2174,8 +2189,8 @@ class ClipVaultApp:
         card = ctk.CTkFrame(
             self._clips_scroll,
             fg_color=BG_SURFACE,
-            border_width=1,
-            border_color="#76B900" if is_sel else ("#7F1D1D" if missing else BORDER_SUBTLE),
+            border_width=2 if is_sel else 1,
+            border_color=self._theme["accent"] if is_sel else ("#7F1D1D" if missing else BORDER_SUBTLE),
             corner_radius=10,
         )
         card.grid(row=row, column=col, padx=6, pady=6, sticky="nsew")
@@ -2218,6 +2233,7 @@ class ClipVaultApp:
             )
         thumb_btn.pack(fill="x", padx=6, pady=(6, 4))
 
+
         # --- always-visible badges on the thumbnail
         fav = self._is_favorite(clip)
         ctk.CTkButton(
@@ -2245,13 +2261,6 @@ class ClipVaultApp:
                 thumb_btn, text=badge, fg_color="#1E3A5F", text_color="#BAE6FD", corner_radius=5,
                 font=("Segoe UI", 9, "bold"), padx=6, pady=1,
             ).place(relx=0.03, rely=0.95, anchor="sw")
-        if self._select_mode:
-            ctk.CTkLabel(
-                thumb_btn, text="☑" if is_sel else "☐", fg_color="#0B0B0D",
-                text_color="#A3E635" if is_sel else "#D4D4D8", corner_radius=5,
-                font=("Segoe UI", 14, "bold"), padx=5, pady=0,
-            ).place(relx=0.03, rely=0.5, anchor="w")
-
         # --- text: game, then one muted line (full text in a tooltip)
         info = ctk.CTkFrame(card, fg_color="transparent")
         info.pack(fill="x", padx=10, pady=(2, 8))
@@ -2473,6 +2482,8 @@ class ClipVaultApp:
                 self._transition_curtain.place(relx=0, rely=0, relwidth=1, relheight=1)
                 self._transition_curtain.tkraise()
                 covered = True
+                # failsafe: whatever happens below, the curtain never stays up
+                self.root.after(900, lambda: self._transition_curtain.place_forget())
             except Exception:
                 covered = False
         if self._batch_render_job:
@@ -2532,6 +2543,13 @@ class ClipVaultApp:
                 font=("Segoe UI", 13),
                 text_color=self._theme["text_secondary"],
             ).grid(row=0, column=0, columnspan=cols, pady=60)
+            if covered:  # the curtain must never stay up on an empty list (blank-screen bug)
+                try:
+                    self._transition_curtain.place_forget()
+                except Exception:
+                    pass
+                self._curtain_job = None
+            self._last_render_sig = self._gallery_render_sig()
             return
 
         slots = self._compute_gallery_slots(filtered, page_items, cols)

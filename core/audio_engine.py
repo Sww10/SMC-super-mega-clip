@@ -48,12 +48,36 @@ def plugin_path() -> Path | None:
         return None
     # OBS is launched without --only-bundled-plugins (with it OBS ignores the DLL entirely),
     # so the plugin must sit in <engine>/obs-plugins/64bit/.
-    for cand in (
-        root / "obs-plugins" / "64bit" / PLUGIN_DLL,
-    ):
-        if cand.is_file():
-            return cand
-    return None
+    dest = root / "obs-plugins" / "64bit" / PLUGIN_DLL
+    if dest.is_file():
+        return dest
+    return dest if _install_from_payload(dest) else None
+
+
+_payload_tried = False
+
+
+def _install_from_payload(dest: Path) -> bool:
+    """In-app updates never touch _engine/, so the release also ships the DLL in
+    <app>/native_payload/. If the engine lacks it (old install updated from the app), copy it in."""
+    global _payload_tried
+    if _payload_tried:
+        return dest.is_file()
+    _payload_tried = True
+    try:
+        from config import APP_DIR, BUNDLE_DIR
+
+        for base in (APP_DIR, BUNDLE_DIR):
+            src = base / "native_payload" / PLUGIN_DLL
+            if src.is_file():
+                import shutil
+
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+                return dest.is_file()
+    except Exception:
+        pass
+    return False
 
 
 def control_dir() -> Path | None:

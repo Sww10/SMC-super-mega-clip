@@ -21,7 +21,7 @@ APP_NAME = "SMC"
 APP_FULL_NAME = "SMC - Super Mega Clip"
 GITHUB_REPO = "Sww10/SMC-super-mega-clip"
 DEFAULT_UPDATE_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.1.6"
 
 DATA_DIR = APP_DIR / "data"
 CACHE_DIR = APP_DIR / ".cache"

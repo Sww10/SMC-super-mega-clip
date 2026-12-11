@@ -214,6 +214,16 @@ def main() -> int:
         if eng_dest.exists():
             shutil.rmtree(eng_dest, ignore_errors=True)
         shutil.copytree(eng_src, eng_dest, ignore=shutil.ignore_patterns("*.pdb", "config", "logs"))
+        # Also ship the audio plugin outside _engine: in-app updates skip _engine/, and the app
+        # copies it into place on start (core/audio_engine.py::_install_from_payload).
+        _dll = eng_src / "obs" / "obs-plugins" / "64bit" / "smc-audio-sources.dll"
+        if _dll.is_file():
+            _pl = RELEASE_DIR / "native_payload"
+            _pl.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(_dll, _pl / _dll.name)
+        else:
+            print("WARNING: smc-audio-sources.dll NOT found in _engine/obs/obs-plugins/64bit - "
+                  "this release will record with the legacy audio capture!")
 
     iscc = find_iscc()
     if iscc:

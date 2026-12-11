@@ -135,6 +135,7 @@ def apply_update_package(
                 "@echo off\r\n"
                 "timeout /t 2 /nobreak >nul\r\n"
                 f'robocopy "{payload_dir}" "{APP_DIR}" /E /XD data .cache _engine /XF *.log >nul\r\n'
+                f'if exist "{payload_dir}\\_engine\\obs\\obs-plugins" robocopy "{payload_dir}\\_engine\\obs\\obs-plugins" "{APP_DIR}\\_engine\\obs\\obs-plugins" /E >nul\r\n'
                 f"start \"\" {relaunch}\r\n"
                 f'rmdir /s /q "{stage_dir}" >nul 2>&1\r\n'
             )
