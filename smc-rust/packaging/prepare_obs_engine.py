@@ -6,7 +6,7 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OBS_SRC = Path(r"C:\Program Files\obs-studio")
 ENGINE_DIR = ROOT / "_engine" / "obs"
 
@@ -126,22 +126,12 @@ def prepare_engine(src_dir: Path = DEFAULT_OBS_SRC, dest_dir: Path = ENGINE_DIR)
             print(f"Installed SMC native audio plugin from {cand}")
             break
 
-    # 4. Copy bundled ClipVault Lua scripts
-    scripts_dst = dest_dir / "scripts"
-    scripts_dst.mkdir(parents=True, exist_ok=True)
-    for lua_src in (
-        ROOT / "Smart_Replay_Mover.lua",
-        ROOT / "obs_scripts" / "obs_clipvault_bridge.lua",
-    ):
-        if lua_src.is_file():
-            shutil.copy2(lua_src, scripts_dst / lua_src.name)
-
-    # 5. Copy GPLv2 License & official OBS Portable Mode marker
+    # 4. Copy GPLv2 License & official OBS Portable Mode marker
     lic = src_dir / "data" / "obs-studio" / "license" / "gplv2.txt"
     if lic.is_file():
         shutil.copy2(lic, dest_dir / "LICENSE_OBS_GPLv2.txt")
     (dest_dir / "portable_mode").write_text(
-        "ClipVault Embedded Portable OBS Engine Mode\n", encoding="utf-8"
+        "SMC portable OBS engine\n", encoding="utf-8"
     )
 
     total_bytes = sum(f.stat().st_size for f in dest_dir.rglob("*") if f.is_file())

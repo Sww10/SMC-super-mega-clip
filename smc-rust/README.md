@@ -1,6 +1,7 @@
 # SMC (Rust)
 
-A ground-up rewrite of Super Mega Clip in Rust. Not a port: the Python app (`../`) is the
+A ground-up rewrite of Super Mega Clip in Rust. Not a port: the Python app (SMC 2, in this
+repository up to commit `58bab18`) is the
 reference for *what* users need and *what went wrong*, this is the clean-sheet *how*.
 
 * Design and decisions: [ARCHITECTURE.md](ARCHITECTURE.md)

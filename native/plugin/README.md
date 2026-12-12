@@ -30,18 +30,15 @@ errors on the first build; send them back and they get fixed.
 
        <project>\_engine\obs\core\smc-audio-sources\smc-audio-sources.dll
 
-   (`scripts/prepare_obs_engine.py` copies it there automatically from `native/plugin/build/Release`.)
+   (`smc-rust/packaging/prepare_obs_engine.py` copies it there automatically from `native/plugin/build/Release`.)
 
-5. Restart SMC. On start, `core/audio_engine.py` converts the scene to the native sources.
+5. Restart SMC. On start, SMC (`smc-rust/crates/smc-obs`) sets up a scene with the native sources.
    Check `_engine\obs\config\obs-studio\logs\*.txt` for `[smc-audio] module loaded`.
    If OBS does not load it from `core\`, also try `obs-plugins\64bit\`.
 
-To go back to the old capture at any time: set `"audio_mode": "legacy"` in the SMC settings file,
-or delete the DLL. The scene is converted back automatically.
-
 ## Control files (folder `_engine\obs\config\obs-studio\smc_audio\`)
 
-- `config.ini`  written by Python: game_exe, mic ("default"/"off"/endpoint id), gain1..4, mute1..4,
+- `config.ini`  written by SMC: game_exe, mic ("default"/"off"/endpoint id), gain1..4, mute1..4,
   exclude_exes, discord_exes, other_enabled.
 - `status.json` written by the plugin every 500 ms: per track state
   (OK / WAITING_FOR_SOURCE / FAILED / UNSUPPORTED / DISABLED), level in dB, sources, HRESULTs.

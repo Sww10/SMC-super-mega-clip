@@ -76,6 +76,11 @@ If you like SMC, you can [support its development ♥](https://creators.sa/engos
 
 **Settings → About → Remove SMC completely** deletes the program and everything it keeps. Your clips stay.
 
+## The code
+
+* [`smc-rust`](smc-rust): the program, written in Rust. Start with its [README](smc-rust/README.md) and [ARCHITECTURE](smc-rust/ARCHITECTURE.md).
+* [`native`](native): the OBS plugin in C++ that records every sound on its own track.
+
 ## Made with
 
 [OBS Studio](https://github.com/obsproject/obs-studio) (GPL-2.0) records, [FFmpeg](https://ffmpeg.org) (GPL-3.0) cuts and converts, and [Slint](https://slint.dev) draws the window. Their licenses come with the app.
