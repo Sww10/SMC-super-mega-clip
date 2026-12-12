@@ -1,0 +1,11 @@
+[package]
+name = "smc-audio"
+description = "Control channel to the native 4-track audio plugin (config.ini / status.json) and the microphone-device model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-json = { path = "../smc-json" }

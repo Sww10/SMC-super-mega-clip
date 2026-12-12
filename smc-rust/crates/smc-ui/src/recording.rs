@@ -1,0 +1,322 @@
+//! The recorder as seen from the window: start it, show its state, pass buttons on, tell the user.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use slint::{ComponentHandle, TimerMode};
+use smc_core::theme::{by_id, Rgb};
+use smc_recorder::options::MIC_TRACK;
+use smc_recorder::{Event, Options, Phase, Recorder, State};
+use smc_win::notice::{Message, Notices};
+use smc_win::{MenuItem, Tray};
+
+use crate::draft::{length_name, shown};
+use crate::{on_ui, with_app, App, Kind, Press};
+
+const ICON: &[u8] = include_bytes!("../../../../assets/smc.ico");
+
+const MENU_OPEN: u32 = 1;
+const MENU_SAVE: u32 = 2;
+const MENU_RECORD: u32 = 3;
+const MENU_QUIT: u32 = 4;
+
+/// Bring the window to the front; callable from any thread.
+pub fn show_from_anywhere() {
+    on_ui(|a| {
+        a.show_window();
+        a.open_wanted();
+    });
+}
+
+/// End SMC as if "Quit" was chosen; callable from any thread.
+pub fn quit_from_anywhere() {
+    let _ = slint::quit_event_loop();
+}
+
+/// Where OBS is: next to the program when installed, in the repository while developing.
+fn find_engine() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let places = [
+        std::env::var_os("SMC_ENGINE").map(PathBuf::from),
+        exe.parent().map(|d| d.join("_engine").join("obs")),
+        // While developing, see .cargo/config.toml. Empty in a release.
+        option_env!("SMC_DEV_ENGINE").filter(|d| !d.is_empty()).map(PathBuf::from),
+    ];
+    let found = places.iter().flatten().find(|p| p.join("bin/64bit/obs64.exe").is_file());
+    let dir = found.cloned().unwrap_or_else(|| exe.with_file_name("_engine").join("obs"));
+    std::path::absolute(&dir).unwrap_or(dir) // also removes the ".."
+}
+
+fn menu(recording: bool) -> Vec<MenuItem> {
+    vec![
+        MenuItem::default(MENU_OPEN, "Open SMC"),
+        MenuItem::action(MENU_SAVE, "Save instant replay"),
+        MenuItem::action(MENU_RECORD, if recording { "Stop recording" } else { "Start recording" }),
+        MenuItem::Separator,
+        MenuItem::action(MENU_QUIT, "Quit"),
+    ]
+}
+
+/// How long a message with a button stays, in ms, and how long the shortcut goes to its clip.
+const CLIP_NOTICE: u32 = 6500;
+const FRESH: Duration = Duration::from_millis(7200);
+
+impl App {
+    /// Tray icon, messages over games, and the recorder (once Welcome Setup is done).
+    pub fn start_services(&self) {
+        match Notices::start(false, || on_ui(App::open_from_notice)) {
+            Ok(n) => drop(self.notices.replace(Some(n))),
+            Err(e) => self.toast(Kind::Problem, "Messages over games do not work", &e.to_string()),
+        }
+        let icon = self.data.join("smc.ico");
+        if !icon.exists() {
+            let _ = std::fs::create_dir_all(&self.data).and_then(|()| std::fs::write(&icon, ICON));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        match Tray::start(Some(icon), "SMC", menu(false), tx) {
+            Ok(t) => {
+                self.tray.replace(Some(t));
+                std::thread::spawn(move || {
+                    for id in rx {
+                        on_ui(move |a| a.menu_picked(id));
+                    }
+                });
+            }
+            Err(e) => self.toast(Kind::Problem, "No tray icon", &e.to_string()),
+        }
+        self.show_usage();
+        self.usage.start();
+        self.tell_about_crash();
+        self.start_updates();
+        self.count_days();
+        self.show_prefs();
+        if self.settings.borrow().setup_completed {
+            self.apply_to_recorder();
+        }
+    }
+
+    /// Not only looking at the window (examples/shots.rs).
+    pub(crate) fn is_real(&self) -> bool {
+        self.tray.borrow().is_some() || self.notices.borrow().is_some()
+    }
+
+    fn menu_picked(&self, id: u32) {
+        match id {
+            MENU_OPEN => self.show_window(),
+            MENU_SAVE => self.with_recorder(Recorder::save),
+            MENU_RECORD => self.with_recorder(Recorder::toggle_record),
+            _ => drop(slint::quit_event_loop()),
+        }
+    }
+
+    fn with_recorder(&self, f: impl FnOnce(&Recorder)) {
+        match &*self.capture.borrow() {
+            Some(r) => f(r),
+            None => self.tell(Kind::Problem, "The recorder is off", "Finish Welcome Setup first"),
+        }
+    }
+
+    pub(crate) fn pause_keys(&self, pause: bool) {
+        if let Some(r) = &*self.capture.borrow() {
+            r.pause_keys(pause);
+        }
+    }
+
+    /// Start the recorder with the current settings, or give it the changed ones.
+    pub(crate) fn apply_to_recorder(&self) {
+        if !self.is_real() {
+            return;
+        }
+        let o = Options::new(&self.settings.borrow(), &find_engine(), &self.data);
+        let mut capture = self.capture.borrow_mut();
+        if let Some(r) = &*capture {
+            return r.configure(o);
+        }
+        self.ui.set_rec_phase(1);
+        match Recorder::start(o, |e| on_ui(move |a| a.recorder_says(e))) {
+            Ok(r) => *capture = Some(r),
+            Err(e) => {
+                self.ui.set_rec_phase(3);
+                self.ui.set_rec_text(format!("It could not be started: {e}").into());
+            }
+        }
+    }
+
+    pub(crate) fn connect_recording(&self) {
+        self.ui.on_save_replay(|| with_app(|a| a.with_recorder(Recorder::save)));
+        self.ui.on_toggle_record(|| with_app(|a| a.with_recorder(Recorder::toggle_record)));
+        self.ui.on_retry(|| with_app(|a| a.with_recorder(Recorder::retry)));
+    }
+
+    fn recorder_says(&self, e: Event) {
+        match e {
+            Event::State(s) => self.show_recorder(&s),
+            Event::Saving { secs } => self.tell(Kind::Saving, "Saving replay", &format!("Last {}", length_name(secs))),
+            Event::RecordingStarted => {
+                let keys = shown(&self.settings.borrow().hotkey_record);
+                let how = if keys.is_empty() { "Stop it in SMC".into() } else { format!("{keys} stops it") };
+                self.tell(Kind::Recording, "Recording", &how);
+            }
+            Event::Saved { clips, game, replay_secs, marks } => {
+                self.add_marks(&marks);
+                if self.settings.borrow().ui_sounds {
+                    smc_win::sound::saved();
+                }
+                self.copy_new_clips(&clips, &game);
+                let what = match (replay_secs, clips.len()) {
+                    (Some(_), n) if n > 1 => format!("{game} · {n} clips"),
+                    (Some(s), _) => format!("{game} · last {}", length_name(s)),
+                    (None, _) => game,
+                };
+                let title = if replay_secs.is_some() { "Clip saved" } else { "Recording saved" };
+                self.tell_about(Kind::Done, title, &what, clips.first().map(PathBuf::as_path));
+                self.refresh_status();
+                self.find_clips();
+            }
+            Event::Marked(true) => self.tell(Kind::Done, "★ Marked", "You will find this moment in the clip"),
+            Event::Marked(false) => self.tell(Kind::Info, "Nothing to mark", "Replay is off and nothing is being recorded"),
+            Event::OpenLast => match self.newest_clip() {
+                Some(c) => self.open_made(&c.path),
+                None => self.tell(Kind::Info, "No clips yet", ""),
+            },
+            Event::CopyLast => match self.newest_clip() {
+                Some(c) => self.copy_whole(c),
+                None => self.tell(Kind::Info, "No clips yet", ""),
+            },
+            Event::MuteMic => {
+                self.change(|s| s.audio_levels[MIC_TRACK].muted = !s.audio_levels[MIC_TRACK].muted);
+                let muted = self.settings.borrow().audio_levels[MIC_TRACK].muted;
+                self.tell(Kind::Mic, if muted { "Microphone muted" } else { "Microphone on" }, if muted { "It is not recorded" } else { "It is recorded again" });
+            }
+            Event::SwitchFollow => {
+                self.change(|s| s.follow_mouse_monitor = !s.follow_mouse_monitor);
+                let on = self.settings.borrow().follow_mouse_monitor;
+                self.tell(Kind::Info, if on { "Following the mouse" } else { "Main screen only" }, if on { "The screen the mouse is on is recorded" } else { "The mouse is not followed" });
+            }
+            Event::Problem(p) => self.tell(Kind::Problem, "SMC", &p),
+            // Right after "Clip saved" the shortcut goes to that clip.
+            Event::Open if !self.ui.window().is_visible() && self.fresh_notice() => self.open_from_notice(),
+            Event::Open => self.switch_window(),
+            Event::SwitchMic => {
+                let before = self.settings.borrow().mic_mode.clone();
+                self.switch_mic();
+                let now = self.settings.borrow().mic_mode.clone();
+                if now != before {
+                    self.tell(Kind::Mic, "Microphone", if now == "ptt" { "Only while you hold its key" } else { "Always recorded" });
+                }
+            }
+        }
+    }
+
+    fn show_recorder(&self, s: &State) {
+        let (phase, text) = match &s.phase {
+            Phase::Starting => (1, "This takes a few seconds"),
+            Phase::Ready => (2, ""),
+            Phase::Failed(why) => (3, why.as_str()),
+        };
+        self.ui.set_rec_phase(phase);
+        self.ui.set_rec_text(text.into());
+        self.ui.set_recording(s.recording.is_some());
+        self.ui.set_replay_on(s.replay);
+        self.ui.set_st_game(s.game.as_deref().unwrap_or_default().into());
+        self.recording_since.set(s.recording);
+        self.usage.set_recording(s.recording.is_some());
+        if self.prefs.talking.replace(s.talking) != s.talking && self.ui.window().is_visible() {
+            self.show_prefs();
+        }
+        self.show_time();
+        if s.recording.is_some() {
+            self.clock.start(TimerMode::Repeated, Duration::from_millis(500), || with_app(App::show_time));
+        } else {
+            self.clock.stop();
+        }
+        if let Some(t) = &*self.tray.borrow() {
+            t.set_menu(menu(s.recording.is_some()));
+            t.set_tooltip(match (&s.phase, s.recording.is_some()) {
+                (_, true) => "SMC: recording",
+                (Phase::Ready, _) if s.replay => "SMC: instant replay is on",
+                (Phase::Ready, _) => "SMC: instant replay is off",
+                (Phase::Starting, _) => "SMC: starting",
+                (Phase::Failed(_), _) => "SMC: the recorder stopped",
+            });
+        }
+    }
+
+    fn show_time(&self) {
+        let s = self.recording_since.get().map_or(0, |t| t.elapsed().as_secs());
+        let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+        self.ui.set_rec_time(if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }.into());
+    }
+
+    /// In the window if the user is looking at it, otherwise over whatever is on screen.
+    pub(crate) fn tell(&self, kind: Kind, title: &str, text: &str) {
+        self.tell_about(kind, title, text, None);
+    }
+
+    fn fresh_notice(&self) -> bool {
+        self.notice_clip.borrow().as_ref().is_some_and(|c| c.1.elapsed() < FRESH)
+    }
+
+    /// The clip the message over the game told about.
+    fn open_from_notice(&self) {
+        let clip = self.notice_clip.take();
+        if let Some((c, _)) = clip {
+            self.open_made(&c);
+        }
+    }
+
+    /// The picture is made a moment after the clip.
+    pub(crate) fn picture_for_notice(&self) {
+        if !self.fresh_notice() {
+            return;
+        }
+        let path = self.notice_clip.borrow().as_ref().map(|c| c.0.clone());
+        let thumb = self.all_clips().into_iter().find(|c| Some(&c.path) == path.as_ref()).and_then(|c| c.thumb);
+        if let (Some(t), Some(n)) = (thumb, &*self.notices.borrow()) {
+            n.picture(t);
+        }
+    }
+
+    /// With a button that opens `clip`.
+    fn tell_about(&self, kind: Kind, title: &str, text: &str, clip: Option<&Path>) {
+        let here = smc_win::apps::foreground().is_some_and(|w| w.pid == std::process::id());
+        // In full screen the clip would cover it.
+        if here && self.ui.window().is_visible() && self.p().get_mode() == 0 {
+            return self.toast_with(kind, title, text, clip.map(|c| Press::Open(c.to_path_buf())));
+        }
+        if kind == Kind::Problem {
+            self.note_problem(title, text);
+        }
+        let s = self.settings.borrow();
+        // Problems are always told: silence would look like a saved clip.
+        if !s.toast_notifications && kind != Kind::Problem {
+            return;
+        }
+        if let Some(n) = &*self.notices.borrow() {
+            let p = by_id(&s.theme_id);
+            let rgb = |Rgb(r, g, b): Rgb| (r, g, b);
+            self.notice_clip.replace(clip.map(|c| (c.to_path_buf(), Instant::now())));
+            let keys = shown(&s.hotkey_overlay);
+            n.show(Message {
+                title: title.into(),
+                text: text.into(),
+                hint: if clip.is_some() && !keys.is_empty() { format!("{keys} opens it too") } else { String::new() },
+                icon: match kind {
+                    Kind::Info => '\u{E946}',
+                    Kind::Done => '\u{E73E}',
+                    Kind::Problem => '\u{E7BA}',
+                    Kind::Recording => '\u{E7C8}',
+                    Kind::Saving => '\u{E74E}',
+                    Kind::Mic => '\u{E720}',
+                },
+                button: clip.map(|_| "Open".into()),
+                ink: rgb(p.accent_text),
+                accent: rgb(if matches!(kind, Kind::Problem | Kind::Recording) { p.danger } else { p.accent }),
+                background: rgb(p.bg_elevated),
+                foreground: rgb(p.text_primary),
+                muted: rgb(p.text_secondary),
+                millis: if clip.is_some() { CLIP_NOTICE } else if kind == Kind::Problem { 5000 } else { 2600 },
+            });
+        }
+    }
+}

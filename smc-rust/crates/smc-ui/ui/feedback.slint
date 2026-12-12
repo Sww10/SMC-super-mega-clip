@@ -1,0 +1,121 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, ToolButton, PillBar, Entry, Card, PageHead, Scroll, SwitchLine } from "widgets.slint";
+
+// What users tell the developer: how they like SMC, and what does not work.
+export global Feedback {
+    // the small card in the sidebar. 0: none, 1: the question, 2: they like it, 3: it is OK
+    in property <int> card;
+    callback rate(int); callback put-away(); callback support(); callback report();
+    // the page
+    in-out property <int> kind; in-out property <string> text; in-out property <string> contact;
+    in-out property <bool> with-details: true; in property <string> details;
+    in property <bool> direct; // sent to the developer; otherwise GitHub opens
+    in property <bool> busy; in property <string> problem; in property <string> thanks;
+    callback send(); callback copy(); callback close(); callback again();
+}
+
+component Choice inherits Rectangle {
+    in property <string> icon; in property <string> text;
+    callback clicked <=> t.clicked;
+    height: 32px; horizontal-stretch: 1; preferred-width: 60px; border-radius: 8px; background: t.has-hover ? Theme.accent : Theme.bg-hover;
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        alignment: center; spacing: 6px;
+        if root.icon != "" : Icon { text: root.icon; font-size: 13px; color: t.has-hover ? Theme.accent-text : Theme.text-primary; }
+        Text { text: root.text; font-size: 12px; font-weight: 700; vertical-alignment: center; color: t.has-hover ? Theme.accent-text : Theme.text-primary; }
+    }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+export component RateCard inherits Rectangle {
+    height: 96px; border-radius: 12px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+    Label { x: 14px; y: 12px; width: parent.width - 50px; text: Feedback.card == 1 ? "How do you like SMC?" : Feedback.card == 2 ? "Thank you! Glad you like it" : "Thank you!"; font-weight: 700; }
+    Hint { x: 14px; y: 31px; width: parent.width - 28px;
+           text: Feedback.card == 1 ? Feedback.direct ? "One click, sent without your name" : "One click, and it never asks again" : Feedback.card == 2 ? "SMC is free. You can support its developer if you want" : "What would make it better for you?"; }
+    Rectangle {
+        x: parent.width - 32px; y: 8px; width: 24px; height: 24px; border-radius: 6px; background: x.has-hover ? Theme.bg-hover : transparent;
+        Icon { text: "\u{E711}"; font-size: 9px; }
+        x := TouchArea { mouse-cursor: pointer; clicked => { Feedback.put-away(); } }
+    }
+    HorizontalLayout {
+        x: 12px; y: 54px; width: parent.width - 24px; height: 32px; spacing: 8px;
+        if Feedback.card == 1 : Choice { icon: "\u{E8E0}"; text: "Bad"; clicked => { Feedback.rate(0); } }
+        if Feedback.card == 1 : Choice { text: "It is OK"; clicked => { Feedback.rate(1); } }
+        if Feedback.card == 1 : Choice { icon: "\u{E8E1}"; text: "Good"; clicked => { Feedback.rate(2); } }
+        if Feedback.card == 2 : Choice { icon: "\u{EB51}"; text: "Support"; clicked => { Feedback.support(); } }
+        if Feedback.card == 3 : Choice { icon: "\u{E8BD}"; text: "Write an idea"; clicked => { Feedback.report(); } }
+        if Feedback.card > 1 : Choice { text: "No, thanks"; clicked => { Feedback.put-away(); } }
+    }
+}
+
+export component QuietLink inherits Rectangle {
+    in property <string> icon; in property <string> text;
+    callback clicked <=> t.clicked;
+    height: 28px; width: row.preferred-width; border-radius: 8px; background: t.has-hover ? Theme.bg-elevated : transparent;
+    row := HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; spacing: 7px;
+        Icon { text: root.icon; font-size: 12px; color: t.has-hover ? Theme.accent : Theme.text-secondary; }
+        Text { text: root.text; font-size: 11px; vertical-alignment: center; color: t.has-hover ? Theme.text-primary : Theme.text-secondary; }
+    }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+component Writing inherits Rectangle {
+    in-out property <string> text <=> input.text; in property <string> placeholder;
+    height: 190px; border-radius: 8px; border-width: input.has-focus ? 2px : 1px; clip: true;
+    border-color: input.has-focus ? Theme.accent : Theme.border; background: Theme.bg-base;
+    if input.text == "" : Hint { x: 12px; y: 10px; width: parent.width - 24px; text: placeholder; font-size: 13px; wrap: word-wrap; }
+    flick := Flickable {
+        x: 12px; y: 10px; width: parent.width - 24px; height: parent.height - 20px; interactive: false;
+        content-width: self.width; content-height: max(self.height, input.preferred-height);
+        input := TextInput {
+            width: flick.width; height: max(flick.height, self.preferred-height); single-line: false; wrap: word-wrap; font-size: 13px; color: Theme.text-primary;
+            selection-background-color: Theme.accent; selection-foreground-color: Theme.accent-text;
+            init => { self.focus(); }
+            cursor-position-changed(p) => {
+                if (p.y + 20px > flick.height - flick.content-y) { flick.content-y = flick.height - p.y - 20px; }
+                else if (p.y < -flick.content-y) { flick.content-y = -p.y; }
+            }
+        }
+    }
+}
+
+export component ReportPage inherits Rectangle {
+    PageHead { x: 0; width: parent.width; title: "Tell the developer"; close => { Feedback.close(); } }
+    if Feedback.thanks != "" : VerticalLayout {
+        alignment: center; spacing: 12px;
+        Icon { text: "\u{E73E}"; font-size: 34px; color: Theme.accent; }
+        Label { text: "Sent. Thank you!"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+        Hint { text: Feedback.thanks; font-size: 12px; horizontal-alignment: center; }
+        HorizontalLayout { alignment: center; ToolButton { height: 32px; text: "Write another one"; clicked => { Feedback.again(); } } }
+    }
+    if Feedback.thanks == "" : Scroll {
+        y: 62px; height: parent.height - self.y;
+        Card {
+            title: "What is it about?";
+            HorizontalLayout { alignment: start; PillBar { options: ["Something is broken", "An idea", "Something else"]; value: Feedback.kind; picked(i) => { Feedback.kind = i; } } }
+            Writing { text <=> Feedback.text; placeholder: Feedback.kind == 0 ? "What did you do, and what happened? Any language is fine." : "Write it here. Any language is fine."; }
+            Hint { text: "If you want an answer: your name on Discord or an email. You can leave it empty."; }
+            HorizontalLayout { alignment: start; Entry { width: 340px; placeholder: "Optional"; text <=> Feedback.contact; } }
+        }
+        Card {
+            title: "Details that help to fix it";
+            SwitchLine { title: "Send these with it"; sub: "Only what you see here. No clips, no pictures of your screen."; checked: Feedback.with-details; clicked => { Feedback.with-details = !Feedback.with-details; } }
+            if Feedback.with-details : Rectangle {
+                border-radius: 8px; background: Theme.bg-sidebar;
+                VerticalLayout { padding: 12px; Text { text: Feedback.details; font-size: 11px; color: Theme.text-secondary; wrap: word-wrap; } }
+            }
+        }
+        if Feedback.problem != "" : Text { text: Feedback.problem; font-size: 12px; font-weight: 600; color: Theme.danger; wrap: word-wrap; }
+        if !Feedback.direct : Hint { text: "This opens a page of GitHub with your text filled in. Everybody can read it there, and you need an account."; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: start; spacing: 8px;
+            Rectangle {
+                width: 150px; height: 36px; border-radius: 10px; opacity: Feedback.busy ? 0.5 : 1; background: go.has-hover ? Theme.accent-hover : Theme.accent;
+                Text { text: Feedback.busy ? "Sending…" : Feedback.direct ? "Send" : "Open GitHub"; font-size: 13px; font-weight: 700; color: Theme.accent-text; }
+                go := TouchArea { enabled: !Feedback.busy; mouse-cursor: pointer; clicked => { Feedback.send(); } }
+            }
+            if Feedback.problem != "" : ToolButton { height: 36px; text: "Copy my text"; clicked => { Feedback.copy(); } }
+        }
+    }
+}

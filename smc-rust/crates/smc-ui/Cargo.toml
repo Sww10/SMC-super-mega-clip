@@ -1,0 +1,32 @@
+[package]
+name = "smc-ui"
+description = "The SMC window (Slint): sidebar, gallery, toasts, Welcome Setup."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95" # Slint 1.19
+
+[lib]
+name = "smc_ui"
+
+[[bin]]
+name = "smc"
+path = "src/main.rs"
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-store = { path = "../smc-store" }
+smc-media = { path = "../smc-media" }
+smc-audio = { path = "../smc-audio" }
+smc-win = { path = "../smc-win" }
+smc-recorder = { path = "../smc-recorder" }
+smc-json = { path = "../smc-json" }
+smc-player = { path = "../smc-player" }
+smc-share = { path = "../smc-share" }
+slint = { version = "1.19", default-features = false, features = [
+    "std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "unstable-winit-030",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+slint-build = "1.19"

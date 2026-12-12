@@ -1,0 +1,11 @@
+[package]
+name = "smc-store"
+description = "Persistent settings: lossless read/write of the Python app's settings.json, versioned migration, atomic saves."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-json = { path = "../smc-json" }

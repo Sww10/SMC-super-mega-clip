@@ -7,6 +7,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import threading
@@ -52,6 +53,20 @@ def get_engine_config_root() -> Path | None:
     if root is None:
         return None
     return root / "config" / "obs-studio"
+
+
+def get_engine_ws_password() -> str:
+    """Password of the embedded OBS websocket ("" = not set yet). OBS listens on every network
+    interface, so without one anybody on the same network could control the recorder."""
+    cfg_root = get_engine_config_root()
+    if cfg_root is None:
+        return ""
+    try:
+        data = json.loads(
+            (cfg_root / "plugin_config" / "obs-websocket" / "config.json").read_text(encoding="utf-8-sig"))
+        return str(data.get("server_password") or "") if data.get("auth_required") else ""
+    except Exception:
+        return ""
 
 
 def get_engine_profile_dir() -> Path | None:
@@ -400,14 +415,15 @@ class EmbeddedOBSEngine:
         with open(user_ini, "w", encoding="utf-8") as f:
             user_cp.write(f, space_around_delimiters=False)
 
-        # obs-websocket config (no password prompt on localhost dedicated port 4456, no popup alerts)
+        # obs-websocket config (dedicated port 4456, no popup alerts). The password is random per install and
+        # kept, so an OBS that is already running still accepts us.
         ws_cfg = ws_dir / "config.json"
         ws_data = {
             "alerts_enabled": False,
-            "auth_required": False,
+            "auth_required": True,
             "first_load": False,
             "server_enabled": True,
-            "server_password": "",
+            "server_password": get_engine_ws_password() or secrets.token_hex(16),
             "server_port": self._last_ws_port,
         }
         ws_cfg.write_text(json.dumps(ws_data, indent=4), encoding="utf-8")

@@ -15,8 +15,8 @@
 //   <control_dir>\status.json  engine -> Python   (health, levels, sources)
 // control_dir is passed as the "control_dir" setting of each source.
 //
-// STATUS: written without being compiled (no Windows SDK / libobs in the authoring
-// sandbox). Expect to fix a handful of compile errors on the first build.
+// STATUS: builds without warnings (MSVC 19.44, /W3) and was checked in OBS 33.0.1 on
+// 2026-12-12: a "game" tone landed only on track 1, another app's tone only on track 4.
 
 #define NOMINMAX
 #ifndef WIN32_LEAN_AND_MEAN
@@ -593,6 +593,7 @@ struct Plan {
 	std::vector<Desired> track[4];
 	std::vector<std::string> skipped;  // human-readable: apps that cannot be captured safely
 	std::string game_note;
+	std::unordered_set<DWORD> not_other;  // the game, Discord and what contains them: never on Track 4
 };
 
 // topmost ancestor with the same exe (groups all Chrome/Electron processes)
@@ -733,6 +734,9 @@ Plan BuildPlan(const Config &cfg, const ProcMap &pm, const std::vector<SessionIn
 		plan.track[2].push_back(d);
 	}
 
+	plan.not_other = excluded;
+	plan.not_other.insert(unsafe.begin(), unsafe.end());
+
 	// Track 4: residual applications, one include-tree capture per process group
 	if (cfg.other_enabled) {
 		std::set<DWORD> cand;
@@ -856,7 +860,8 @@ struct Engine {
 	}
 
 	// ---- supervisor ------------------------------------------------
-	void Reconcile(int t, const std::vector<Desired> &want, uint64_t now, uint64_t grace_ms) {
+	void Reconcile(int t, const std::vector<Desired> &want, uint64_t now, uint64_t grace_ms,
+		       const std::unordered_set<DWORD> *banned = nullptr) {
 		for (auto &d : want) {
 			Entry &e = entries[t][d.key];
 			e.d = d;
@@ -884,6 +889,7 @@ struct Engine {
 				e.cap = c;
 			}
 		}
+		CapList gone;
 		for (auto it = entries[t].begin(); it != entries[t].end();) {
 			bool wanted = false;
 			for (auto &d : want)
@@ -891,14 +897,18 @@ struct Engine {
 					wanted = true;
 					break;
 				}
-			if (!wanted && now - it->second.last_desired_ms > grace_ms) {
+			// A program that turned out to be the game has its own track now and must not stay on both.
+			bool moved = banned && banned->count(it->second.d.pid);
+			if (!wanted && (moved || now - it->second.last_desired_ms > grace_ms)) {
 				if (it->second.cap)
-					it->second.cap->Stop();
+					gone.push_back(it->second.cap);
 				it = entries[t].erase(it);
 			} else
 				++it;
 		}
-		Publish(t);
+		Publish(t);  // first: stopping takes a moment, and nobody may hear them meanwhile
+		for (auto &c : gone)
+			c->Stop();
 	}
 
 	void WriteStatus(const Config &cfg, const Plan &plan) {
@@ -1056,7 +1066,10 @@ struct Engine {
 						blog(LOG_WARNING, "[smc-audio] selected microphone failed twice, using the default microphone");
 						mic_fallback = true;
 					}
-			Reconcile(3, plan.track[3], now, 5000);
+			// The sound changes tracks without a gap: it leaves the last one once the new one is heard.
+			bool heard = std::atomic_load(&lists[0])->size() >= plan.track[0].size() &&
+				     std::atomic_load(&lists[1])->size() >= plan.track[1].size();
+			Reconcile(3, plan.track[3], now, 5000, heard ? &plan.not_other : nullptr);
 			if (now - last_status >= 500) {
 				last_status = now;
 				WriteStatus(cfg, plan);

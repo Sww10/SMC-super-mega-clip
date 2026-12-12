@@ -1,0 +1,129 @@
+import { Theme } from "theme.slint";
+import { Icon, Hint } from "widgets.slint";
+import { Library, PreviewSpot } from "gallery.slint";
+import { Usage } from "stats.slint";
+import { Prefs } from "prefs.slint";
+import { Sharing } from "share.slint";
+import { Feedback, RateCard, QuietLink } from "feedback.slint";
+
+component HeadButton inherits Rectangle {
+    in property <string> icon; in property <bool> filled;
+    callback clicked <=> t.clicked;
+    width: 34px; height: 32px; border-radius: 8px;
+    background: t.has-hover ? Theme.bg-hover : filled ? Theme.bg-hover.darker(0.15) : transparent;
+    animate background { duration: 120ms; }
+    Icon { text: icon; font-size: 15px; color: Theme.text-primary; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+component Divider inherits VerticalLayout {
+    in property <length> gap: 6px;
+    padding-left: 6px; padding-right: 6px; padding-top: gap; padding-bottom: gap;
+    Rectangle { height: 1px; background: Theme.border; }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> icon; in property <string> title; in property <string> sub; in property <bool> active;
+    in property <color> sub-color: Theme.text-secondary;
+    in property <string> action: "›"; in property <color> action-color: Theme.text-primary;
+    in property <bool> live;
+    callback clicked();
+    height: 56px; border-radius: 8px;
+    background: t.pressed ? Theme.bg-hover : t.has-hover || b.has-hover ? Theme.bg-elevated : transparent;
+    animate background { duration: 120ms; }
+    Rectangle {
+        x: -6px; width: 3px; border-radius: 2px; background: Theme.accent; height: active ? 26px : 0px;
+        animate height { duration: 160ms; easing: ease-out; }
+    }
+    t := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Icon { x: 12px; width: 22px; text: icon; font-size: 17px; color: live ? Theme.danger : Theme.text-primary; }
+    Text { x: 46px; y: 9px; width: parent.width - 130px; text: title; font-size: 13px; color: Theme.text-primary; overflow: elide; }
+    Text { x: 46px; y: 30px; width: parent.width - 130px; text: sub; font-size: 11px; color: sub-color; overflow: elide; }
+    Rectangle {
+        x: parent.width - 72px; width: 64px; height: 28px; border-radius: 8px;
+        background: b.has-hover ? Theme.bg-hover : transparent;
+        Text { text: action; font-size: 12px; font-weight: 700; color: action-color; }
+        b := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    }
+}
+
+component Arrow inherits Rectangle {
+    in property <string> icon; callback clicked <=> t.clicked;
+    width: 26px; height: 74px; border-radius: 8px; background: t.has-hover ? Theme.bg-elevated : transparent;
+    Icon { text: icon; font-size: 11px; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <int> page;
+    in property <int> rec-phase; in property <string> rec-text; in property <bool> recording; in property <string> rec-time;
+    in property <bool> replay-on; in property <string> replay-sub; in property <string> quality;
+    callback go(int); callback hide(); callback find();
+    callback toggle-record(); callback save-replay(); callback retry();
+    background: Theme.bg-sidebar;
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 54px; background: Theme.bg-elevated;
+        HorizontalLayout {
+            padding: 11px; padding-left: 18px; spacing: 5px;
+            Text { text: "SMC"; font-size: 16px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+            HeadButton { icon: "\u{E713}"; clicked => { root.go(4); } }
+            HeadButton { icon: "\u{E721}"; filled: true; clicked => { root.find(); } }
+            HeadButton { icon: "\u{E8BB}"; clicked => { root.hide(); } }
+        }
+    }
+    VerticalLayout {
+        x: 10px; y: 56px; width: parent.width - 20px; height: self.preferred-height; spacing: 4px; alignment: start;
+        MenuRow { icon: "\u{E8B9}"; title: "Gallery"; sub: Library.summary; active: page == 0; clicked => { root.go(0); } }
+        Rectangle {
+            height: 92px;
+            Arrow { x: 2px; icon: "\u{E76B}"; clicked => { Library.shift(-1); } }
+            Rectangle {
+                x: 36px; width: 152px; height: 84px; border-radius: 8px; border-width: 1px; border-color: shot.has-hover ? Theme.accent : Theme.border; background: Theme.bg-base;
+                if Library.latest-has-thumb : Image { width: 136px; height: 76px; source: Library.latest-thumb; image-fit: cover; }
+                if !Library.latest-has-thumb : Hint { width: parent.width - 16px; text: Library.has-latest ? Library.latest-game : "No clips yet"; horizontal-alignment: center; }
+                if Library.latest-time != "" : Rectangle {
+                    x: 10px; y: 6px; width: time.preferred-width + 10px; height: 17px; border-radius: 4px; background: #0b0b0d;
+                    time := Text { text: Library.latest-time; font-size: 10px; font-weight: 700; color: white; }
+                }
+                shot := TouchArea { mouse-cursor: pointer; clicked => { Library.open-latest(); } }
+                property <bool> playing: Library.preview-of == -2;
+                property <bool> rests: shot.has-hover || (playing && Library.strip-hover);
+                changed rests => { if (Library.has-latest) { Library.hovered(-2, rests); } }
+                if playing : PreviewSpot { width: 136px; height: 76px; which: -2; }
+            }
+            Hint { x: 198px; y: 26px; width: parent.width - 232px; text: Library.latest-game; color: Theme.text-primary; }
+            Hint { x: 198px; y: 43px; width: parent.width - 232px; text: Library.latest-name; }
+            Arrow { x: parent.width - 30px; icon: "\u{E76C}"; clicked => { Library.shift(1); } }
+        }
+        Divider {}
+        MenuRow {
+            icon: "\u{E7C8}"; title: "Record"; live: recording;
+            sub: recording ? "● Recording " + rec-time : rec-phase == 2 ? "Start / Stop recording" : rec-phase == 3 ? rec-text : rec-phase == 1 ? "Starting engine…" : "Finish Welcome Setup first";
+            sub-color: recording || rec-phase == 3 ? Theme.danger : Theme.text-secondary;
+            action: rec-phase == 3 ? "Retry" : recording ? "Stop" : "Start";
+            action-color: recording || rec-phase == 3 ? Theme.danger : rec-phase == 2 ? Theme.accent : Theme.text-secondary;
+            clicked => { if (rec-phase == 3) { root.retry(); } else { root.toggle-record(); } }
+        }
+        MenuRow {
+            icon: "\u{E777}"; title: "Instant Replay"; sub: replay-sub;
+            action: rec-phase == 2 && !replay-on ? "Off" : "Save"; action-color: replay-on ? Theme.text-primary : Theme.text-secondary;
+            clicked => { root.save-replay(); }
+        }
+        Divider { gap: 8px; }
+        MenuRow { icon: "\u{E9E9}"; title: "Capture, Audio & Quality"; sub: quality; active: page == 1; clicked => { root.go(1); } }
+        MenuRow { icon: "\u{E753}"; title: "Share & Cloud"; sub: Sharing.busy ? "● " + Sharing.step + " · " + round(Sharing.part * 100) + "%" : Sharing.summary;
+            sub-color: Sharing.busy ? Theme.accent : Theme.text-secondary; active: page == 2; clicked => { root.go(2); } }
+        MenuRow { icon: "\u{E9D2}"; title: "Statistics"; sub: Usage.today; active: page == 3; clicked => { root.go(3); } }
+        if Prefs.update-ready != "" : MenuRow {
+            icon: "\u{E896}"; title: "SMC " + Prefs.update-ready + " is ready"; sub: Prefs.update-busy ? Prefs.update-text : "Click to see it"; sub-color: Theme.accent;
+            action: "Update"; action-color: Theme.accent; clicked => { if (page != 4) { root.go(4); } Prefs.open-tab(5); }
+        }
+    }
+    if Feedback.card > 0 : RateCard { x: 14px; y: parent.height - 38px - self.height; width: parent.width - 28px; }
+    HorizontalLayout {
+        x: 10px; y: parent.height - 34px; width: parent.width - 20px; height: 28px;
+        QuietLink { icon: "\u{E939}"; text: "Report a problem"; clicked => { Feedback.report(); } }
+        Rectangle { horizontal-stretch: 1; }
+        QuietLink { icon: "\u{EB51}"; text: "Support SMC"; clicked => { Feedback.support(); } }
+    }
+}

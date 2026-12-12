@@ -21,7 +21,7 @@ from typing import Callable
 import aiohttp
 import psutil
 
-from core.obs_engine import EMBEDDED_WS_PORT, EmbeddedOBSEngine, get_engine_exe
+from core.obs_engine import EMBEDDED_WS_PORT, EmbeddedOBSEngine, get_engine_exe, get_engine_ws_password
 
 
 def _is_embedded_exe(exe_path: str) -> bool:
@@ -149,7 +149,7 @@ class OBSWebSocketClient:
         return self.embedded_ws_port if self.mode == "embedded" else self.port
 
     def _target_password(self) -> str:
-        return "" if self.mode == "embedded" else self.password
+        return get_engine_ws_password() if self.mode == "embedded" else self.password
 
     def is_target_running(self) -> bool:
         if self.mode == "embedded":

@@ -1,0 +1,61 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, ToolButton, ScrollBar, Glider, PageHead } from "widgets.slint";
+
+export struct GoneRow { name: string, sub: string, has-thumb: bool }
+
+// Clips in the Recycle Bin of Windows, from the folders SMC knows.
+export global Deleted {
+    in-out property <bool> open; in property <bool> looking;
+    in property <[GoneRow]> rows; in property <string> about;
+    callback show(); callback close();
+    callback restore(int); callback erase(int); callback restore-all(); callback empty();
+    pure callback picture(int) -> image; // asked only for rows in view
+}
+
+export component DeletedPage inherits Rectangle {
+    property <length> pace: 76px;
+    PageHead { x: 0; width: parent.width; title: "Deleted clips"; close => { Deleted.close(); } }
+    HorizontalLayout {
+        x: 20px; y: 66px; width: parent.width - 40px; height: 32px; spacing: 8px;
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Label { text: Deleted.about; font-size: 12px; }
+            Hint { text: "They are in the Recycle Bin of Windows and still take up space until you empty it."; }
+        }
+        ToolButton { height: 32px; text: "Restore all"; enabled: Deleted.rows.length > 0; clicked => { Deleted.restore-all(); } }
+        ToolButton { height: 32px; text: "Delete all forever…"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); enabled: Deleted.rows.length > 0; clicked => { Deleted.empty(); } }
+    }
+    Rectangle {
+        x: 0; y: 110px; width: parent.width; height: parent.height - self.y; clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            content-width: self.width; content-height: max(self.height, Deleted.rows.length * pace + 12px);
+            changed content-height => { if (self.content-y < self.height - self.content-height) { self.jump(self.height - self.content-height); } }
+            for r[i] in Deleted.rows : Rectangle {
+                property <bool> near: (i + 1) * pace > -flick.content-y - 150px && i * pace < -flick.content-y + flick.height + 150px;
+                x: 20px; y: i * pace; width: flick.width - 50px; height: pace - 8px; border-radius: 10px; background: Theme.bg-surface;
+                if near : HorizontalLayout {
+                    padding: 7px; padding-right: 12px; spacing: 12px;
+                    Rectangle {
+                        width: 96px; border-radius: 6px; background: Theme.bg-base; clip: true;
+                        if r.has-thumb : Image { width: parent.width; height: parent.height; source: Deleted.picture(i); image-fit: cover; }
+                        if !r.has-thumb : Icon { text: "\u{E714}"; font-size: 18px; }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: 4px; horizontal-stretch: 1;
+                        Label { text: r.name; }
+                        Hint { text: r.sub; }
+                    }
+                    VerticalLayout { alignment: center; ToolButton { height: 32px; text: "Restore"; on: true; clicked => { Deleted.restore(i); } } }
+                    VerticalLayout { alignment: center; ToolButton { height: 32px; text: "Delete forever"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); clicked => { Deleted.erase(i); } } }
+                }
+            }
+        }
+        ScrollBar { x: parent.width - 20px; y: 4px; height: parent.height - 12px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+        if Deleted.rows.length == 0 : VerticalLayout {
+            alignment: center; spacing: 10px;
+            Icon { text: "\u{E74D}"; font-size: 30px; }
+            Hint { text: Deleted.looking ? "Looking…" : "Nothing here. Clips you delete can be restored from this page."; font-size: 13px; horizontal-alignment: center; }
+        }
+    }
+}

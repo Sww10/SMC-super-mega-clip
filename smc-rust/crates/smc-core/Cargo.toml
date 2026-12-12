@@ -1,0 +1,9 @@
+[package]
+name = "smc-core"
+description = "SMC domain logic: themes, replay slots, save queue, cut planning, hotkeys, game naming. Zero dependencies, fully testable on any OS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

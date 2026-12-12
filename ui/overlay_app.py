@@ -770,12 +770,25 @@ class ClipVaultApp:
         return secs
 
     def _cut_last_seconds(self, src: Path, seconds: int, dest: Path) -> bool:
+        """`_cut_once`, repeated while something else (the folder watcher's lock check, an antivirus) briefly
+        holds the file. A single failed try used to leave an "8 s" clip at the full buffer length."""
+        for _ in range(10):
+            res = self._cut_once(src, seconds, dest)
+            if res is not None:
+                return res
+            time.sleep(0.4)
+        return False
+
+    def _cut_once(self, src: Path, seconds: int, dest: Path) -> bool | None:
         """Write the last `seconds` of `src` to `dest` (all audio tracks kept, no re-encode). The cut sits on
-        a keyframe at or after the exact point, so the clip is never longer than asked (off by <= ~1 s)."""
+        a keyframe at or after the exact point, so the clip is never longer than asked (off by <= ~1 s).
+        True = cut, False = already short enough, None = failed (worth another try)."""
         try:
             dur = media_duration_sec(src)
             cut = dur - float(seconds)
-            if dur <= 0 or cut <= max(0.15, seconds * 0.001):
+            if dur <= 0:
+                return None
+            if cut <= max(0.15, seconds * 0.001):
                 return False  # already as long as asked
             kf = find_keyframe_at_or_after(src, cut)
             start = kf if (kf is not None and kf - cut <= 3.0) else cut
@@ -787,22 +800,32 @@ class ClipVaultApp:
                 if got > expected + 0.35:
                     # some containers fall back to the keyframe BEFORE the seek point: seek a little later
                     ok, _msg = trim_clip(src, start, dur, dest, seek_pad=0.6)
-            return bool(ok and dest.is_file() and dest.stat().st_size > 0)
+            if ok and dest.is_file() and dest.stat().st_size > 0:
+                return True
+            dest.unlink(missing_ok=True)
+            return None
         except Exception:
             try:
                 dest.unlink(missing_ok=True)
             except Exception:
                 pass
-            return False
+            return None
 
     def _trim_replay_to_last(self, path: Path, seconds: int) -> Path:
         """Keep only the last N seconds of a freshly saved replay."""
         tmp = path.with_name(f"{path.stem}__slot{path.suffix}")
         if self._cut_last_seconds(path, seconds, tmp):
-            try:
-                os.replace(tmp, path)
-            except Exception:
-                tmp.unlink(missing_ok=True)
+            # The gallery or an antivirus may be reading the new file right now: wait for it. Giving up
+            # at once left the clip at its full length.
+            for attempt in range(40):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except OSError:
+                    if attempt == 39:
+                        tmp.unlink(missing_ok=True)
+                    else:
+                        time.sleep(0.25)
         else:
             tmp.unlink(missing_ok=True)
         return path

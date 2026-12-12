@@ -1,0 +1,202 @@
+import { Theme } from "theme.slint";
+import { Icon, Title, Label, Hint, Caption, Button, Tile, SwitchRow, Dropdown } from "widgets.slint";
+
+export struct ThemeTile { name: string, base: color, surface: color, accent: color, secondary: color }
+export struct Choice { title: string, sub: string, recommended: bool }
+export struct Shortcut { title: string, sub: string, value: string }
+
+export global Setup {
+    in-out property <bool> open;
+    in property <bool> cancellable;
+    in-out property <int> step;
+    in property <[ThemeTile]> themes; in-out property <int> theme;
+    in property <string> pc;
+    in property <[Choice]> qualities; in-out property <int> quality;
+    in-out property <int> capture; in-out property <bool> follow;
+    in property <[string]> lengths; in-out property <int> length;
+    in property <[Shortcut]> shortcuts; in-out property <int> listening: -1; in property <string> problem;
+    in-out property <bool> push-to-talk;
+    in property <[string]> mics; in property <string> mic;
+    in property <string> folder; in property <string> folder-problem;
+    in-out property <bool> sort; in-out property <bool> sound;
+    in-out property <bool> explorer; in-out property <bool> startup;
+    callback pick-theme(int); callback record(int); callback clear(int); callback stop-recording();
+    callback pick-mic(int); callback browse(); callback finish(); callback cancel();
+}
+
+component Page inherits VerticalLayout {
+    in property <string> title; in property <string> sub;
+    spacing: 8px; alignment: start;
+    Title { text: title; }
+    Hint { text: sub; font-size: 12px; }
+    Rectangle { height: 2px; }
+    @children
+}
+
+component LookPage inherits Page {
+    title: "Pick your colour"; sub: "Choose the look of SMC. You can change it any time in Settings.";
+    HorizontalLayout {
+        spacing: 10px;
+        for t[i] in Setup.themes : Tile {
+            height: 150px; horizontal-stretch: 1; preferred-width: 100px; selected: Setup.theme == i;
+            clicked => { Setup.pick-theme(i); }
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                Rectangle {
+                    background: t.base; border-radius: 8px; vertical-stretch: 1;
+                    Rectangle { x: 8px; y: 8px; width: 12px; height: parent.height - 16px; border-radius: 4px; background: t.surface; }
+                    Rectangle { x: 28px; y: 8px; width: parent.width - 36px; height: 22px; border-radius: 4px; background: t.accent; }
+                    Rectangle { x: 28px; y: 38px; width: (parent.width - 36px) * 0.6; height: 10px; border-radius: 4px; background: t.secondary; }
+                }
+                Label { text: t.name; horizontal-alignment: center; font-size: 12px; }
+            }
+        }
+    }
+}
+
+component QualityPage inherits Page {
+    title: "Video quality"; sub: Setup.pc;
+    for q[i] in Setup.qualities : Tile {
+        height: 60px; selected: Setup.quality == i;
+        clicked => { Setup.quality = i; }
+        HorizontalLayout {
+            padding-left: 18px; padding-right: 18px; spacing: 14px;
+            Icon { text: Setup.quality == i ? "\u{E73E}" : "\u{EA3A}"; font-size: 14px; width: 18px;
+                   color: Setup.quality == i ? Theme.accent : Theme.text-secondary; }
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Label { text: q.title; }
+                Hint { text: q.sub; }
+            }
+            if q.recommended : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 22px; width: r.preferred-width + 20px; border-radius: 11px; background: Theme.accent;
+                    r := Text { text: "Recommended"; font-size: 10px; font-weight: 700; color: Theme.accent-text; }
+                }
+            }
+        }
+    }
+}
+
+component RecordPage inherits Page {
+    title: "How should SMC record?"; sub: "A few quick choices. Everything can be changed later in Settings.";
+    Caption { text: "WHAT TO CAPTURE"; }
+    HorizontalLayout {
+        spacing: 10px;
+        for c[i] in [
+            { title: "Smart Auto", sub: "Follows your game, falls back to the screen" },
+            { title: "Full Screen", sub: "Always records the whole monitor" },
+            { title: "Game Only", sub: "Records just the game window" },
+        ] : Tile {
+            height: 96px; horizontal-stretch: 1; preferred-width: 100px; selected: Setup.capture == i;
+            clicked => { Setup.capture = i; }
+            VerticalLayout {
+                padding: 12px; alignment: center; spacing: 4px;
+                Label { text: c.title; horizontal-alignment: center; }
+                Hint { text: c.sub; horizontal-alignment: center; wrap: word-wrap; }
+            }
+        }
+    }
+    SwitchRow {
+        title: "Follow the mouse between screens"; enabled: Setup.capture != 2; checked <=> Setup.follow;
+        sub: Setup.capture == 2 ? "Not used with Game Only" : "With two screens or more: the one your mouse is on is recorded";
+    }
+    Caption { text: "INSTANT REPLAY: HOW FAR BACK A CLIP GOES"; }
+    HorizontalLayout {
+        spacing: 8px;
+        for l[i] in Setup.lengths : Tile {
+            height: 40px; horizontal-stretch: 1; preferred-width: 60px; border-radius: 20px; selected: Setup.length == i;
+            clicked => { Setup.length = i; }
+            Label { text: l; }
+        }
+    }
+}
+
+component ControlsPage inherits Page {
+    title: "Your shortcuts"; sub: "Press a key combination while you play. No need to open SMC.";
+    for s[i] in Setup.shortcuts : HorizontalLayout {
+        spacing: 8px; height: 40px;
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Label { text: s.title; }
+            Hint { text: s.sub; }
+        }
+        Tile {
+            width: 230px; border-radius: 10px; selected: Setup.listening == i;
+            clicked => { if (Setup.listening == i) { Setup.stop-recording(); } else { Setup.record(i); } }
+            Label { text: Setup.listening == i ? "Press a key… (Esc cancels)" : s.value == "" ? "Not set" : s.value;
+                    color: s.value == "" || Setup.listening == i ? Theme.text-secondary : Theme.text-primary; }
+        }
+        Rectangle {
+            width: 30px;
+            if s.value != "" && Setup.listening != i : TouchArea {
+                mouse-cursor: pointer; clicked => { Setup.clear(i); }
+                Icon { text: "\u{E711}"; font-size: 10px; color: parent.has-hover ? Theme.danger : Theme.text-secondary; }
+            }
+        }
+    }
+    Text { text: Setup.problem; height: 14px; font-size: 11px; font-weight: 600; color: Theme.danger; }
+    SwitchRow { title: "Record my mic only while I hold the key"; sub: Setup.shortcuts[2].value == "" ? "Set a push-to-talk key first" : "";
+                enabled: Setup.shortcuts[2].value != ""; checked <=> Setup.push-to-talk; }
+    Caption { text: "MICROPHONE"; }
+    Dropdown { up: true; options: Setup.mics; value: Setup.mic; picked(i) => { Setup.pick-mic(i); } }
+}
+
+component FinishPage inherits Page {
+    title: "Almost there"; sub: "Where to keep your clips, and a few things that make SMC feel at home.";
+    Caption { text: "CLIPS FOLDER"; }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            height: 36px; border-radius: 10px; border-width: 1px; border-color: Setup.folder-problem != "" ? Theme.danger : Theme.border;
+            background: Theme.bg-elevated; horizontal-stretch: 1;
+            Label { x: 12px; width: parent.width - 24px; text: Setup.folder; font-weight: 400; }
+        }
+        Button { text: "Browse"; clicked => { Setup.browse(); } }
+    }
+    Text { text: Setup.folder-problem; height: 14px; font-size: 11px; font-weight: 600; color: Theme.danger; }
+    SwitchRow { title: "Name and sort clips by game"; sub: "Detects the game, even in full screen"; checked <=> Setup.sort; }
+    SwitchRow { title: "Save sound"; sub: "A subtle chime when a clip is saved"; checked <=> Setup.sound; }
+    SwitchRow { title: "“Play in SMC” in the right-click menu"; sub: "Open any video fullscreen from Explorer"; checked <=> Setup.explorer; }
+    SwitchRow { title: "Start with Windows"; sub: "Runs quietly in the system tray"; checked <=> Setup.startup; }
+}
+
+export component Wizard inherits Rectangle {
+    Rectangle {
+        width: min(820px, root.width - 48px); height: min(600px, root.height - 24px);
+        border-radius: 18px; border-width: 1px; border-color: Theme.border; background: Theme.bg-surface;
+        VerticalLayout {
+            padding: 24px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 8px; height: 30px;
+                for name[i] in ["Look", "Quality", "Recording", "Controls", "Finish"] : Rectangle {
+                    horizontal-stretch: 1; preferred-width: 60px;
+                    Text { x: 0; y: 0; text: name; font-size: 11px; font-weight: i == Setup.step ? 700 : 400;
+                           color: i <= Setup.step ? Theme.text-primary : Theme.text-secondary; }
+                    Rectangle { y: 22px; height: 4px; border-radius: 2px;
+                                background: i <= Setup.step ? Theme.accent : Theme.bg-hover;
+                                animate background { duration: 200ms; } }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if Setup.step == 0 : LookPage { width: parent.width; height: parent.height; }
+                if Setup.step == 1 : QualityPage { width: parent.width; height: parent.height; }
+                if Setup.step == 2 : RecordPage { width: parent.width; height: parent.height; }
+                if Setup.step == 3 : ControlsPage { width: parent.width; height: parent.height; }
+                if Setup.step == 4 : FinishPage { width: parent.width; height: parent.height; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                if Setup.cancellable : Button { text: "Cancel"; clicked => { Setup.stop-recording(); Setup.cancel(); } }
+                Rectangle { horizontal-stretch: 1; }
+                if Setup.step > 0 : Button { text: "Back"; clicked => { Setup.stop-recording(); Setup.step -= 1; } }
+                Button {
+                    primary: true; text: Setup.step == 4 ? "Finish" : "Next";
+                    clicked => { Setup.stop-recording(); if (Setup.step == 4) { Setup.finish(); } else { Setup.step += 1; } }
+                }
+            }
+        }
+    }
+}

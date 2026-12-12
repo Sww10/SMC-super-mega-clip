@@ -1,0 +1,130 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Entry, ToolButton, Card, PageHead, Scroll, SwitchLine, Tile } from "widgets.slint";
+
+export struct ServiceRow { name: string, about: string }
+export struct CloudRow { name: string, path: string, used: bool }
+export struct LinkRow { name: string, sub: string, link: string, can-remove: bool }
+
+// Links, the Discord channel and the cloud folder.
+export global Sharing {
+    in property <string> summary; // below the title in the sidebar
+    // the running upload
+    in property <bool> busy; in property <string> doing; in property <string> step; in property <float> part; in property <int> waiting;
+    callback cancel();
+    // links
+    in property <[ServiceRow]> services; in property <int> service; in property <string> service-name;
+    in property <string> webhook; in property <bool> has-webhook; in property <string> problem;
+    in property <[LinkRow]> links;
+    callback pick-service(int); callback type-webhook(string);
+    callback copy-link(int); callback open-link(int); callback remove-link(int);
+    // cloud folder; state: 0 none, 1 chosen but not there, 2 ready
+    in property <[CloudRow]> clouds; in property <int> cloud-state; in property <string> cloud-name; in property <string> cloud-path;
+    in property <bool> auto; in property <bool> remove-after; in property <string> folder; in property <string> copied;
+    callback pick-cloud(int); callback browse-cloud(); callback check-clouds(); callback open-cloud();
+    callback switch-auto(); callback switch-remove(); callback set-folder(string);
+}
+
+component ServiceTile inherits Tile {
+    in property <ServiceRow> data;
+    height: 96px; border-radius: 10px; horizontal-stretch: 1; preferred-width: 100px;
+    Label { x: 12px; y: 12px; width: parent.width - 24px; text: data.name; font-size: 13px; font-weight: 700; color: root.selected ? Theme.accent : Theme.text-primary; }
+    Hint { x: 12px; y: 36px; width: parent.width - 24px; height: 52px; text: data.about; font-size: 10px; wrap: word-wrap; vertical-alignment: top; }
+}
+
+component Upload inherits Card {
+    title: Sharing.doing; note: Sharing.waiting > 0 ? Sharing.waiting + " more waiting" : "";
+    action: "Cancel"; action-ink: Theme.danger; acted => { Sharing.cancel(); }
+    HorizontalLayout {
+        height: 14px;
+        Hint { text: Sharing.step; horizontal-stretch: 1; }
+        Hint { text: round(Sharing.part * 100) + "%"; }
+    }
+    Rectangle {
+        height: 6px; border-radius: 3px; background: Theme.bg-hover;
+        Rectangle { x: 0; width: parent.width * clamp(Sharing.part, 0, 1); border-radius: 3px; background: Theme.accent; animate width { duration: 150ms; } }
+    }
+}
+
+component LinkLine inherits Rectangle {
+    in property <LinkRow> data; in property <int> id;
+    height: 48px; border-radius: 8px; background: Theme.bg-sidebar;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 6px;
+        VerticalLayout {
+            alignment: center; spacing: 3px; horizontal-stretch: 1;
+            Label { text: data.name; font-size: 12px; }
+            Hint { text: data.link == "" ? data.sub : data.sub + " · " + data.link; font-size: 10px; }
+        }
+        if data.link != "" : VerticalLayout { alignment: center; ToolButton { text: "Copy link"; ink: Theme.accent; clicked => { Sharing.copy-link(id); } } }
+        if data.link != "" : VerticalLayout { alignment: center; ToolButton { text: "Open"; clicked => { Sharing.open-link(id); } } }
+        VerticalLayout { alignment: center; ToolButton { icon: "\u{E74D}"; ink: data.can-remove ? Theme.danger : Theme.text-secondary; clicked => { Sharing.remove-link(id); } } }
+    }
+}
+
+export component SharePage inherits Rectangle {
+    callback close();
+    PageHead { x: 0; width: parent.width; title: "Share & Cloud"; close => { root.close(); } }
+    Scroll {
+        y: 62px; height: parent.height - self.y;
+        if Sharing.busy : Upload {}
+        Card {
+            title: "Share a clip";
+            sub: "Open a clip and press Share, or right-click it in the Gallery. The link is copied by itself when the clip is up. No account needed. Anyone who has the link can watch, so do not send private things.";
+            Hint { text: "The right-click menu uses the one you pick here:"; }
+            HorizontalLayout {
+                spacing: 9px;
+                for s[i] in Sharing.services : ServiceTile { data: s; selected: i == Sharing.service; clicked => { Sharing.pick-service(i); } }
+            }
+            HorizontalLayout {
+                spacing: 10px; height: 30px;
+                Label { width: 150px; text: "Discord webhook"; font-size: 12px; font-weight: 400; vertical-alignment: center; }
+                Entry {
+                    horizontal-stretch: 1; text: Sharing.webhook; placeholder: "https://discord.com/api/webhooks/…";
+                    gone => { Sharing.type-webhook(self.text); } accepted => { Sharing.type-webhook(self.text); }
+                }
+                Text { width: 60px; text: Sharing.has-webhook ? "● Ready" : ""; font-size: 11px; color: Theme.accent; vertical-alignment: center; }
+            }
+            if Sharing.problem != "" : Text { text: Sharing.problem; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+            Hint {
+                text: "In Discord: edit a channel of your server, Integrations, Webhooks, New Webhook, Copy Webhook URL. Keep it to yourself: whoever has it can post in that channel.";
+                font-size: 10px; wrap: word-wrap;
+            }
+        }
+        Card {
+            title: "Cloud folder"; note: Sharing.copied;
+            sub: "Google Drive, OneDrive, Dropbox and others upload everything in their folder. SMC puts your clips there, sorted by game, and needs no password.";
+            HorizontalLayout {
+                spacing: 8px; height: 30px;
+                VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Sharing.cloud-state == 2 ? Theme.accent : Sharing.cloud-state == 1 ? #fbbf24 : Theme.border; } }
+                VerticalLayout {
+                    alignment: center; spacing: 2px; horizontal-stretch: 1;
+                    Label { text: Sharing.cloud-state == 2 ? "Ready · " + Sharing.cloud-name : Sharing.cloud-state == 1 ? "The folder is not there. Is its program running?" : Sharing.clouds.length > 0 ? "Pick one below" : "No cloud program found on this PC"; font-size: 12px; }
+                    if Sharing.cloud-path != "" : Hint { text: Sharing.cloud-path; font-size: 10px; }
+                }
+                if Sharing.cloud-state == 2 : ToolButton { height: 30px; text: "Open folder"; clicked => { Sharing.open-cloud(); } }
+                ToolButton { height: 30px; text: "Choose folder…"; clicked => { Sharing.browse-cloud(); } }
+                ToolButton { height: 30px; text: "Look again"; clicked => { Sharing.check-clouds(); } }
+            }
+            if Sharing.clouds.length > 0 : HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for c[i] in Sharing.clouds : ToolButton { height: 30px; text: c.name; on: c.used; clicked => { Sharing.pick-cloud(i); } }
+            }
+            HorizontalLayout {
+                spacing: 10px; height: 30px; alignment: start;
+                Label { width: 150px; text: "Folder name in the cloud"; font-size: 12px; font-weight: 400; vertical-alignment: center; }
+                Entry { width: 220px; text: Sharing.folder; gone => { Sharing.set-folder(self.text); } accepted => { Sharing.set-folder(self.text); } }
+            }
+            SwitchLine { title: "Copy every new clip there by itself"; checked: Sharing.auto; clicked => { Sharing.switch-auto(); } }
+            SwitchLine {
+                title: "Then remove the clip from this PC"; checked: Sharing.remove-after; clicked => { Sharing.switch-remove(); }
+                sub: "It goes to the Recycle Bin once the copy is complete. Leave this off if you want to see new clips in the Gallery.";
+            }
+        }
+        Card {
+            title: "Your links"; note: Sharing.links.length == 0 ? "" : Sharing.links.length + "";
+            gap: 6px;
+            if Sharing.links.length == 0 : Hint { text: "Nothing shared yet."; }
+            for l[i] in Sharing.links : LinkLine { data: l; id: i; }
+        }
+    }
+}

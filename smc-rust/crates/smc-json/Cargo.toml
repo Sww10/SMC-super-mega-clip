@@ -1,0 +1,9 @@
+[package]
+name = "smc-json"
+description = "Tiny, dependency-free JSON reader/writer that keeps key order (settings must round-trip with the Python app)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

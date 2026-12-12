@@ -1,0 +1,284 @@
+import { Theme } from "theme.slint";
+
+export component Icon inherits Text {
+    font-family: Theme.icons; color: Theme.text-secondary;
+    horizontal-alignment: center; vertical-alignment: center;
+}
+
+export component Title inherits Text { font-size: 24px; font-weight: 700; color: Theme.text-primary; }
+export component Label inherits Text { font-size: 13px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+export component Hint inherits Text { font-size: 11px; color: Theme.text-secondary; overflow: elide; }
+export component Caption inherits Text { font-size: 10px; font-weight: 700; color: Theme.text-secondary; }
+
+export component Button inherits Rectangle {
+    in property <string> text; in property <bool> primary;
+    callback clicked <=> touch.clicked;
+    height: 36px; min-width: t.preferred-width + 36px; horizontal-stretch: 0; border-radius: 10px;
+    background: primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+                        : (touch.has-hover ? Theme.border : Theme.bg-hover);
+    animate background { duration: 120ms; }
+    t := Text { text: root.text; font-size: 13px; font-weight: 600;
+                color: primary ? Theme.accent-text : Theme.text-primary; }
+    touch := TouchArea { mouse-cursor: pointer; }
+}
+
+// A selectable card; what is inside is up to the caller.
+export component Tile inherits Rectangle {
+    in property <bool> selected;
+    callback clicked <=> touch.clicked;
+    border-radius: 14px; border-width: selected ? 2px : 1px;
+    background: selected ? Theme.accent-soft : touch.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+    border-color: selected ? Theme.accent : Theme.border;
+    animate background, border-color { duration: 140ms; }
+    touch := TouchArea { mouse-cursor: pointer; }
+    @children
+}
+
+// Only shows `checked`; whoever owns the value changes it.
+export component Toggle inherits Rectangle {
+    in property <bool> checked; in property <bool> enabled: true;
+    callback clicked <=> t.clicked;
+    width: 44px; height: 24px; border-radius: 12px; opacity: enabled ? 1 : 0.4;
+    background: checked ? Theme.accent : Theme.bg-hover;
+    border-width: 1px; border-color: checked ? Theme.accent : Theme.border;
+    animate background { duration: 140ms; }
+    Rectangle {
+        width: 16px; height: 16px; border-radius: 8px; y: 4px;
+        x: root.checked ? 24px : 4px;
+        background: root.checked ? Theme.accent-text : Theme.text-secondary;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+    t := TouchArea { enabled: root.enabled; mouse-cursor: pointer; }
+}
+
+// The same, changing its value by itself.
+export component Switch inherits Rectangle {
+    in-out property <bool> checked; in property <bool> enabled: true;
+    width: 44px; height: 24px;
+    Toggle { checked: root.checked; enabled: root.enabled; clicked => { root.checked = !root.checked; } }
+}
+
+// Switch first, then what it does.
+export component SwitchLine inherits HorizontalLayout {
+    in property <string> title; in property <string> sub; in property <bool> checked;
+    callback clicked();
+    spacing: 10px;
+    VerticalLayout { alignment: start; Toggle { checked: root.checked; clicked => { root.clicked(); } } }
+    VerticalLayout {
+        spacing: 3px; horizontal-stretch: 1;
+        Label { height: 24px; text: title; font-size: 12px; font-weight: 400; vertical-alignment: center; }
+        if sub != "" : Hint { text: sub; font-size: 10px; }
+    }
+}
+
+export component SwitchRow inherits HorizontalLayout {
+    in property <string> title; in property <string> sub;
+    in-out property <bool> checked <=> s.checked; in property <bool> enabled <=> s.enabled;
+    spacing: 12px; height: 42px;
+    VerticalLayout {
+        alignment: center; spacing: 2px; horizontal-stretch: 1;
+        Label { text: title; }
+        if sub != "": Hint { text: sub; }
+    }
+    VerticalLayout { alignment: center; s := Switch {} }
+}
+
+// A Flickable that the wheel moves in one glide. Slint's own glide starts from a standstill at every turn of the
+// wheel, so it stutters while the wheel is turning; this one keeps its speed.
+export component Glider inherits Flickable {
+    in property <length> step: 96px; // for one turn of the wheel
+    property <length> goal;
+    property <bool> gliding;
+    interactive: false;
+    animate content-y { duration: gliding ? 220ms : 0ms; easing: cubic-bezier(0.2, 0.7, 0.3, 1); }
+    function held(y: length) -> length { return clamp(y, min(0px, root.height - root.content-height), 0px); }
+    public function jump(y: length) { gliding = false; goal = held(y); root.content-y = goal; }
+    // Behind the content, so it gets what nothing there wants. Slint counts one turn as 60px.
+    TouchArea {
+        x: 0; y: 0; width: root.width; height: max(root.height, root.content-height);
+        scroll-event(e) => {
+            if (e.delta-y == 0) { return reject; }
+            gliding = true;
+            goal = held(held(goal) + e.delta-y / 60px * step);
+            root.content-y = goal;
+            return accept;
+        }
+    }
+    @children
+}
+
+export component Dropdown inherits Rectangle {
+    in property <[string]> options; in property <string> value;
+    in property <int> most: 9; // rows before it scrolls
+    in property <bool> up; // open above instead of below
+    callback picked(int);
+    property <length> list-height: min(options.length, most) * 34px + 8px;
+    height: 38px; border-radius: 10px; border-width: 1px;
+    background: touch.has-hover ? Theme.bg-hover : Theme.bg-elevated; border-color: Theme.border;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px; spacing: 8px;
+        Label { text: value; vertical-alignment: center; horizontal-stretch: 1; }
+        Icon { text: "\u{E70D}"; font-size: 10px; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0; y: up ? -root.list-height - 4px : root.height + 4px; width: root.width; height: root.list-height;
+        Rectangle {
+            background: Theme.bg-elevated; border-radius: 10px; border-width: 1px; border-color: Theme.border;
+            Glider {
+                x: 4px; y: 4px; step: 102px; width: parent.width - 8px; height: parent.height - 8px;
+                content-height: options.length * 34px;
+                for o[i] in options : Rectangle {
+                    y: i * 34px; height: 34px; border-radius: 7px;
+                    background: t.has-hover ? Theme.bg-hover : transparent;
+                    Label { x: 10px; width: parent.width - 20px; text: o; color: o == value ? Theme.accent : Theme.text-primary; }
+                    t := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+                }
+            }
+        }
+    }
+}
+
+// Small button of a toolbar.
+export component ToolButton inherits Rectangle {
+    in property <string> text; in property <string> icon; in property <bool> on; in property <bool> enabled: true;
+    in property <color> ink: Theme.text-primary; in property <color> hot: Theme.bg-hover;
+    callback clicked <=> t.clicked;
+    height: 28px; min-width: icon != "" ? 30px : label.preferred-width + 30px; horizontal-stretch: 0; border-radius: 8px;
+    opacity: enabled ? 1 : 0.4;
+    background: on ? Theme.accent-soft : t.has-hover ? hot : Theme.bg-elevated;
+    animate background { duration: 120ms; }
+    label := Text { text: icon != "" ? icon : root.text; font-family: icon != "" ? Theme.icons : "Segoe UI";
+                    font-size: 11px; font-weight: 600; color: on ? Theme.accent : ink; }
+    t := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; }
+}
+
+// One choice out of a few words, the chosen one filled.
+export component PillBar inherits Rectangle {
+    in property <[string]> options; in property <int> value;
+    callback picked(int);
+    height: 32px; border-radius: 9px; border-width: 1px; border-color: Theme.border; background: Theme.bg-surface;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        padding: 3px; spacing: 2px;
+        for o[i] in options : Rectangle {
+            width: word.preferred-width + 30px; border-radius: 13px;
+            background: i == value ? Theme.accent : t.has-hover ? Theme.bg-hover : transparent;
+            animate background { duration: 140ms; }
+            word := Text { text: o; font-size: 13px; font-weight: i == value ? 700 : 400;
+                           color: i == value ? Theme.accent-text : Theme.text-secondary; }
+            t := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+        }
+    }
+}
+
+export component Entry inherits Rectangle {
+    in-out property <string> text <=> input.text; in property <string> placeholder;
+    in property <bool> centered;
+    callback edited(); callback accepted();
+    callback gone(); // the cursor went somewhere else
+    public function take-focus() { input.focus(); }
+    height: 30px; border-radius: 8px; border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border; background: Theme.bg-base; clip: true;
+    if input.text == "" : Hint { x: 10px; width: parent.width - 20px; text: placeholder; font-size: 12px; }
+    input := TextInput {
+        x: 10px; width: parent.width - 20px; height: parent.height; vertical-alignment: center; single-line: true;
+        horizontal-alignment: centered ? center : left;
+        changed has-focus => { if (!self.has-focus) { root.gone(); } }
+        font-size: 12px; color: Theme.text-primary; selection-background-color: Theme.accent; selection-foreground-color: Theme.accent-text;
+        edited => { root.edited(); } accepted => { root.accepted(); }
+    }
+}
+
+// Beside a Flickable; drag it or click next to the handle.
+export component ScrollBar inherits Rectangle {
+    in property <length> content-y; in property <length> content-height;
+    callback jump(length);
+    property <length> handle: max(40px, root.height * (root.height / max(content-height, 1px)));
+    property <length> way: max(1px, root.height - handle);
+    property <length> hidden: content-height - root.height;
+    width: 8px; visible: hidden > 1px;
+    Rectangle {
+        x: 0; width: parent.width; height: handle; border-radius: 4px;
+        y: hidden > 1px ? way * clamp(-content-y / hidden, 0, 1) : 0px;
+        background: t.has-hover || t.pressed ? Theme.text-secondary : Theme.border;
+    }
+    t := TouchArea {
+        property <length> grab;
+        function go() { root.jump(-hidden * clamp((self.mouse-y - grab) / way, 0, 1)); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                grab = self.mouse-y - way * clamp(-content-y / hidden, 0, 1);
+                if (grab < 0 || grab > handle) { grab = handle / 2; }
+                go();
+            }
+        }
+        moved => { go(); }
+    }
+}
+
+export component BackButton inherits Rectangle {
+    callback clicked <=> t.clicked;
+    width: 30px; height: 30px; border-radius: 8px; background: t.has-hover ? Theme.bg-hover : transparent;
+    Icon { text: "\u{E76B}"; font-size: 11px; color: Theme.text-primary; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+export component PageHead inherits Rectangle {
+    in property <string> title; callback close();
+    y: 0; height: 54px; background: Theme.bg-surface;
+    Label { x: 16px; text: title; font-size: 15px; font-weight: 700; }
+    BackButton { x: parent.width - 40px; clicked => { root.close(); } }
+    @children
+}
+
+// A value on a line; `done` when the mouse lets go.
+export component Slider inherits Rectangle {
+    in property <float> value; in property <float> most: 1; in property <bool> dim;
+    callback moved(float); callback done();
+    property <float> part: clamp(value / most, 0, 1);
+    height: 20px;
+    Rectangle { x: 0; width: parent.width; height: 4px; border-radius: 2px; background: Theme.bg-hover; }
+    Rectangle { x: 0; width: parent.width * part; height: 4px; border-radius: 2px; background: dim ? Theme.text-secondary : Theme.accent; }
+    Rectangle { x: (parent.width - 16px) * part; width: 16px; height: 16px; border-radius: 8px; background: dim ? Theme.text-secondary : t.has-hover ? Theme.accent-hover : Theme.accent; }
+    t := TouchArea {
+        mouse-cursor: pointer;
+        function go() { root.moved(clamp((self.mouse-x - 8px) / (root.width - 16px), 0, 1) * most); }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { go(); } else if (e.kind == PointerEventKind.up) { root.done(); } }
+        moved => { go(); }
+    }
+}
+
+// One subject on a page.
+export component Card inherits Rectangle {
+    in property <string> title; in property <string> sub; in property <string> note; in property <string> action;
+    in property <color> action-ink: Theme.text-primary; in property <length> gap: 10px;
+    callback acted();
+    border-radius: 10px; background: Theme.bg-surface; vertical-stretch: 0;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px; height: action == "" ? 18px : 28px;
+            Text { text: title; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+            Hint { text: note; vertical-alignment: center; horizontal-stretch: 1; }
+            if action != "" : ToolButton { text: action; ink: action-ink; clicked => { root.acted(); } }
+        }
+        if sub != "" : Hint { text: sub; wrap: word-wrap; }
+        VerticalLayout { spacing: gap; @children }
+    }
+}
+
+// The scrolling part of a page, cards below each other.
+export component Scroll inherits Rectangle {
+    x: 0; width: 100%; clip: true;
+    flick := Glider {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        content-width: self.width; content-height: list.preferred-height;
+        list := VerticalLayout {
+            x: 0; y: 0; width: flick.width; alignment: start;
+            padding-left: 20px; padding-right: 30px; padding-top: 8px; padding-bottom: 16px; spacing: 12px;
+            @children
+        }
+    }
+    ScrollBar { x: parent.width - 20px; y: 8px; height: parent.height - 16px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+}

@@ -1,0 +1,11 @@
+# Keep build output out of OneDrive (and off non-ASCII paths), next to the native plugin's build dir.
+[build]
+target-dir = "C:/smc_build/rust-target"
+
+# No Visual C++ runtime needed on the user's PC. packaging/release.py repeats this flag.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# The recording engine of this repository; an installed SMC has its own next to it.
+[env]
+SMC_DEV_ENGINE = { value = "../_engine/obs", relative = true }

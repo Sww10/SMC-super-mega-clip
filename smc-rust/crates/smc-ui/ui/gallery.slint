@@ -1,0 +1,274 @@
+import { Theme } from "theme.slint";
+import { Deleted } from "deleted.slint";
+import { Icon, Label, Hint, Dropdown, ToolButton, PillBar, Entry, ScrollBar, Glider, BackButton } from "widgets.slint";
+
+export struct ClipCard {
+    id: int, // place on the page
+    game: string, size: string, sub: string, duration: string, badge: string,
+    has-thumb: bool, favorite: bool, selected: bool,
+}
+// Cards next to each other; the first row of a month has its name on top.
+// above: titles of months above this row. rows: until the next title, this one counted too.
+export struct ClipRow { header: string, about: string, above: int, rows: int, cards: [ClipCard] }
+
+export global Library {
+    in property <string> summary; // all clips: "29 clips · 16.77 GB"
+    // newest clips, in the sidebar
+    in property <bool> has-latest; in property <image> latest-thumb; in property <bool> latest-has-thumb;
+    in property <string> latest-game; in property <string> latest-name; in property <string> latest-time;
+    callback shift(int); callback open-latest();
+    // what is shown
+    in property <[ClipRow]> rows; in property <int> columns: 3; in property <string> count; in property <string> empty-text;
+    in-out property <string> search; in property <[string]> games; in property <string> game;
+    in property <int> group; in property <int> sort;
+    in property <int> page; in property <int> pages: 1; in property <string> per-page;
+    in property <[string]> dates; in property <string> date; in property <int> headers; // months
+    callback pick-date(int);
+    pure callback picture(int) -> image; // asked only for cards in view
+    in-out property <bool> wants-search; // put the cursor into the search field
+    callback search-edited(); callback pick-game(int); callback pick-group(int); callback pick-sort(int);
+    callback turn(int); callback pick-per-page(int);
+    // choosing several
+    in property <bool> selecting; in property <int> selected;
+    callback switch-selecting(); callback select-all(); callback delete-selected();
+    // one clip
+    callback open(int); callback copy(int); callback share(int); callback to-cloud(int); callback delete(int); callback favorite(int);
+    callback show(int); callback rename(int);
+    callback name-game(int); in property <string> game-question; // "Cuphead is not a game"
+    in property <int> last: -1; // the card of the clip the user watched last
+    callback menu(int, length, length); // where the mouse is
+    callback refresh(); callback import(); callback open-folder();
+    // the clip that plays in its card; -2 is the one in the sidebar
+    in property <int> preview-of: -1; in property <bool> preview-ready; in property <float> preview-part; in property <string> preview-left;
+    in property <bool> preview-sound; in-out property <bool> strip-hover;
+    callback hovered(int, bool); callback preview-placed(length, length, length, length, length, length);
+    callback preview-seek(float, bool); callback preview-mute(); // seek: true while the mouse is held
+    in-out property <length> scroll; // stays while a clip is open
+    in-out property <length> view-top; in-out property <length> view-bottom;
+}
+
+// Lies over the picture of a card while its clip plays: says where that is, and shows the line below it.
+export component PreviewSpot inherits Rectangle {
+    in property <int> which; in property <length> top; in property <length> bottom: 100000px;
+    in property <bool> star; in property <bool> favorite;
+    function tell() { Library.preview-placed(self.absolute-position.x, self.absolute-position.y, self.width, self.height, top, bottom); }
+    init => { Library.strip-hover = false; tell(); }
+    Timer { interval: 30ms; running: true; triggered => { tell(); } }
+    property <bool> on-strip: line.has-hover || line.pressed || sound.has-hover || star-touch.has-hover;
+    changed on-strip => { Library.strip-hover = on-strip; }
+    Rectangle {
+        visible: Library.preview-ready;
+        x: 0; y: parent.height - 24px; width: parent.width; height: 24px; background: #0b0b0d;
+        Rectangle {
+            x: 8px; width: line.width; height: line.has-hover ? 6px : 4px; border-radius: 2px; background: #4a4a50;
+            Rectangle { x: 0; width: parent.width * clamp(Library.preview-part, 0, 1); border-radius: 2px; background: Theme.accent; }
+        }
+        line := TouchArea {
+            x: 8px; width: parent.width - 8px - 46px - 24px - (star ? 24px : 0px); mouse-cursor: pointer;
+            function at() -> float { return clamp(self.mouse-x / self.width, 0, 1); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { Library.preview-seek(self.at(), true); }
+                else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { Library.preview-seek(0, false); }
+            }
+            moved => { Library.preview-seek(self.at(), true); }
+        }
+        Text { x: line.x + line.width; width: 46px; text: Library.preview-left; font-size: 11px; font-weight: 700; color: white; horizontal-alignment: center; }
+        sound := TouchArea {
+            x: line.x + line.width + 46px; width: 24px; mouse-cursor: pointer; clicked => { Library.preview-mute(); }
+            Icon { text: Library.preview-sound ? "\u{E767}" : "\u{E74F}"; font-size: 13px; color: sound.has-hover ? Theme.accent : white; }
+        }
+        star-touch := TouchArea {
+            enabled: star; x: parent.width - 24px; width: star ? 24px : 0px; mouse-cursor: pointer; clicked => { Library.favorite(which); }
+            if star : Icon { text: favorite ? "\u{E735}" : "\u{E734}"; font-size: 13px; color: favorite ? #fbbf24 : star-touch.has-hover ? Theme.accent : white; }
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <ClipCard> data;
+    property <bool> playing: Library.preview-of == data.id;
+    // Where the user was: it keeps looking as if the mouse rested on it.
+    property <bool> here: Library.last == data.id && !Library.selecting;
+    property <bool> hover: touch.has-hover || star.has-hover || open-touch.has-hover || (playing && Library.strip-hover);
+    // only the picture plays its clip, not the buttons below it
+    property <bool> rests: star.has-hover || (playing && Library.strip-hover) || (touch.has-hover && touch.mouse-y < frame.y + frame.height);
+    changed rests => { Library.hovered(data.id, rests); }
+    callback clicked();
+    height: frame.height + 120px; border-radius: 10px;
+    background: hover || here ? Theme.bg-elevated : Theme.bg-surface;
+    border-width: data.selected || here ? 2px : 1px;
+    border-color: data.selected ? Theme.accent : here ? Theme.accent.transparentize(0.4) : hover ? Theme.text-secondary : Theme.border;
+    animate background, border-color { duration: 140ms; }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                Library.menu(data.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    frame := Rectangle {
+        x: 6px; y: 6px; width: parent.width - 12px; height: (self.width - 16px) * 9 / 16 + 12px;
+        border-radius: 8px; background: Theme.bg-base;
+        if data.has-thumb : Image { x: 8px; y: 6px; width: parent.width - 16px; height: parent.height - 12px; source: Library.picture(data.id); image-fit: cover; }
+        if !data.has-thumb : Icon { text: "\u{E714}"; font-size: 30px; }
+        if data.duration != "" : Rectangle {
+            x: parent.width - self.width - 8px; y: parent.height - self.height - 6px;
+            width: time.preferred-width + 20px; height: 26px; border-radius: 5px; background: #0b0b0d;
+            time := Text { text: data.duration; font-size: 11px; font-weight: 700; color: white; }
+        }
+        if data.badge != "" : Rectangle {
+            x: 8px; y: parent.height - self.height - 6px;
+            width: kind.preferred-width + 20px; height: 26px; border-radius: 5px; background: #1e3a5f;
+            kind := Text { text: data.badge; font-size: 10px; font-weight: 700; color: #bae6fd; }
+        }
+        Rectangle {
+            x: parent.width - self.width - 11px; y: 9px; width: 27px; height: 25px; border-radius: 6px;
+            background: star.has-hover ? #2a2a32 : #141416;
+            Icon { text: data.favorite ? "\u{E735}" : "\u{E734}"; font-size: 13px; color: data.favorite ? #fbbf24 : #9ca3af; }
+            star := TouchArea { enabled: !(playing && Library.preview-ready); mouse-cursor: pointer; clicked => { Library.favorite(data.id); } }
+        }
+        if playing : PreviewSpot {
+            x: 8px; y: 6px; width: parent.width - 16px; height: parent.height - 12px;
+            which: data.id; star: true; favorite: data.favorite; top: Library.view-top; bottom: Library.view-bottom;
+        }
+    }
+    HorizontalLayout {
+        x: 10px; y: frame.y + frame.height + 8px; width: parent.width - 20px; height: 22px; spacing: 8px;
+        Label { text: data.game; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        Hint { text: data.size; vertical-alignment: center; overflow: clip; }
+    }
+    Hint { x: 10px; y: frame.y + frame.height + 36px; width: parent.width - 20px; text: data.sub; }
+    HorizontalLayout {
+        x: 10px; y: parent.height - 42px; width: parent.width - 20px; height: 30px; spacing: 6px;
+        Rectangle {
+            horizontal-stretch: 1; border-radius: 8px;
+            background: open-touch.has-hover ? Theme.accent : Theme.accent-soft;
+            animate background { duration: 120ms; }
+            Text { text: Library.selecting ? (data.selected ? "Selected" : "Select") : "Open"; font-size: 11px; font-weight: 700;
+                   color: open-touch.has-hover ? Theme.accent-text : Theme.accent; }
+            open-touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+        }
+        ToolButton { height: 30px; text: "Copy"; clicked => { Library.copy(data.id); } }
+        ToolButton { height: 30px; text: "Delete"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); clicked => { Library.delete(data.id); } }
+    }
+}
+
+// Closes the page, so only the sidebar is left.
+export component GalleryPage inherits Rectangle {
+    callback close();
+    property <bool> wish: Library.wants-search;
+    function go-search() { if (Library.wants-search) { Library.wants-search = false; search.take-focus(); } }
+    changed wish => { go-search(); }
+    init => { go-search(); }
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 54px; background: Theme.bg-surface;
+        HorizontalLayout {
+            padding-left: 16px; padding-right: 10px; padding-top: 12px; padding-bottom: 12px; spacing: 8px;
+            Label { text: "Gallery"; font-size: 15px; font-weight: 700; vertical-alignment: center; overflow: clip; }
+            search := Entry { width: 175px; placeholder: "Search clips or games…"; text <=> Library.search; edited => { Library.search-edited(); } }
+            Dropdown { width: 170px; height: 30px; border-radius: 8px; options: Library.games; value: Library.game; picked(i) => { Library.pick-game(i); } }
+            Hint { text: Library.count; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
+            ToolButton { height: 30px; icon: "\u{E72C}"; clicked => { Library.refresh(); } }
+            ToolButton { height: 30px; text: "Deleted"; clicked => { Deleted.show(); } }
+            ToolButton { height: 30px; text: Library.selecting ? "Done" : "Select"; on: Library.selecting; clicked => { Library.switch-selecting(); } }
+            ToolButton { height: 30px; text: "Folder"; clicked => { Library.open-folder(); } }
+            ToolButton { height: 30px; text: "Import"; clicked => { Library.import(); } }
+            BackButton { clicked => { root.close(); } }
+        }
+    }
+    HorizontalLayout {
+        x: 12px; y: 66px; width: parent.width - 24px; height: 32px; spacing: 8px;
+        PillBar { options: ["All", "Today", "★ Favorites", "Edited"]; value: Library.group; picked(i) => { Library.pick-group(i); } }
+        Rectangle { horizontal-stretch: 1; }
+        Icon { text: "\u{E787}"; font-size: 14px; vertical-alignment: center; }
+        Dropdown { width: 200px; height: 30px; border-radius: 8px; options: Library.dates; value: Library.date; picked(i) => { Library.pick-date(i); } }
+        Hint { text: "Sort"; vertical-alignment: center; overflow: clip; }
+        Dropdown { width: 112px; height: 30px; border-radius: 8px; options: ["Newest", "Largest", "Longest"];
+                   value: self.options[Library.sort]; picked(i) => { Library.pick-sort(i); } }
+    }
+    // the grid: height of a title, size of a card, and from row to row
+    property <length> head: 40px;
+    property <length> card-width: (flick.width - 30px - (Library.columns - 1) * 12px) / Library.columns;
+    property <length> card-height: (card-width - 28px) * 9 / 16 + 132px;
+    property <length> pace: card-height + 13px;
+    list := Rectangle {
+        property <length> top: self.absolute-position.y; property <length> bottom: self.absolute-position.y + self.height;
+        // the title of the month lies over the cards
+        property <length> free-top: top + (Library.headers > 0 ? head - 8px : 0px);
+        init => { Library.view-top = free-top; Library.view-bottom = bottom; }
+        changed free-top => { Library.view-top = free-top; } changed bottom => { Library.view-bottom = bottom; }
+        x: 0; y: 108px; width: parent.width; height: parent.height - self.y - 42px - (Library.selecting ? 50px : 0px); clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width - 18px; height: parent.height; step: 144px;
+            content-width: self.width; content-height: max(self.height, Library.rows.length * pace + Library.headers * head + 4px);
+            property <length> seen: -self.content-y;
+            init => { self.jump(Library.scroll); }
+            changed content-y => { Library.scroll = self.content-y; }
+            // fewer clips than before
+            changed content-height => { if (Library.rows.length > 0 && self.content-y < self.height - self.content-height) { self.jump(self.height - self.content-height); } }
+            // Everything has a known place, so only the rows in view are really there: "All" may be a thousand clips.
+            for row[i] in Library.rows : Rectangle {
+                property <length> top: i * pace + row.above * head + (row.header != "" ? head : 0px);
+                property <bool> near: top + pace > flick.seen - 250px && top < flick.seen + flick.height + 250px;
+                x: 20px; y: top; width: flick.width - 30px; height: card-height;
+                if near : HorizontalLayout {
+                    x: 0; y: 0; alignment: start; spacing: 12px;
+                    for c in row.cards : Card { width: card-width; data: c; clicked => { Library.open(c.id); } }
+                }
+            }
+            // The month stays on top until its last clip is gone.
+            for row[i] in Library.rows : Rectangle {
+                property <length> start: i * pace + row.above * head;
+                property <length> end: start + row.rows * pace;
+                property <bool> near: row.header != "" && end + head > flick.seen && start < flick.seen + flick.height;
+                x: 12px; y: max(start, min(flick.seen, end)); width: flick.width - 14px; height: near ? head : 0px;
+                if near : Rectangle {
+                    background: Theme.bg-base;
+                    TouchArea { }
+                    HorizontalLayout {
+                        x: 8px; width: parent.width - 16px; height: parent.height - 6px; spacing: 10px;
+                        VerticalLayout { alignment: center; Rectangle { width: 4px; height: 22px; border-radius: 2px; background: Theme.accent; } }
+                        Label { text: row.header; font-size: 17px; font-weight: 700; vertical-alignment: center; overflow: clip; }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: about.preferred-width + 20px; height: 22px; border-radius: 11px; background: Theme.accent-soft;
+                                about := Text { text: row.about; font-size: 11px; font-weight: 700; color: Theme.accent; }
+                            }
+                        }
+                        VerticalLayout { alignment: center; horizontal-stretch: 1; Rectangle { height: 1px; background: Theme.border; } }
+                    }
+                }
+            }
+        }
+        ScrollBar { x: parent.width - 16px; y: 4px; height: parent.height - 8px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+        if Library.empty-text != "" : Hint { text: Library.empty-text; font-size: 13px; horizontal-alignment: center; }
+    }
+    // a new page or filter starts at the top
+    property <string> view: Library.page + "/" + Library.group + "/" + Library.sort + "/" + Library.game + "/" + Library.search + "/" + Library.per-page + "/" + Library.date;
+    changed view => { flick.content-y = 0; }
+
+    if Library.selecting : Rectangle {
+        x: 12px; y: parent.height - 88px; width: parent.width - 24px; height: 42px; border-radius: 8px; background: Theme.bg-surface;
+        HorizontalLayout {
+            padding: 7px; padding-left: 14px; spacing: 8px;
+            Text { text: Library.selected + " selected"; font-size: 11px; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
+            ToolButton { text: "Select all"; clicked => { Library.select-all(); } }
+            Rectangle { horizontal-stretch: 1; }
+            ToolButton { text: "Delete"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); enabled: Library.selected > 0; clicked => { Library.delete-selected(); } }
+        }
+    }
+    Rectangle {
+        x: 0; y: parent.height - 42px; width: parent.width; height: 42px; background: Theme.bg-sidebar;
+        HorizontalLayout {
+            padding: 7px; padding-left: 14px; padding-right: 14px; spacing: 8px;
+            ToolButton { min-width: 75px; text: "‹ Prev"; enabled: Library.page > 0; clicked => { Library.turn(-1); } }
+            Hint { text: Library.pages == 1 ? Library.count : "Page " + (Library.page + 1) + " / " + Library.pages; horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; }
+            Hint { text: "Per page:"; vertical-alignment: center; overflow: clip; }
+            Dropdown { width: 76px; height: 28px; border-radius: 8px; up: true; options: ["6", "12", "18", "24", "36", "48", "72", "96", "All"]; value: Library.per-page; picked(i) => { Library.pick-per-page(i); } }
+            ToolButton { min-width: 75px; text: "Next ›"; enabled: Library.page + 1 < Library.pages; clicked => { Library.turn(1); } }
+        }
+    }
+}

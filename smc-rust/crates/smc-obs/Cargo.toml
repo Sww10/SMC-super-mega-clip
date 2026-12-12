@@ -1,0 +1,24 @@
+[package]
+name = "smc-obs"
+description = "obs-websocket v5 client (own RFC 6455 + SHA/base64, no dependencies) and the SMC replay-buffer logic on top of it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-json = { path = "../smc-json" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+smc-media = { path = "../smc-media" } # tests/real_obs.rs measures the saved clips

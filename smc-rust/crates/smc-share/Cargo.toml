@@ -1,0 +1,11 @@
+[package]
+name = "smc-share"
+description = "Send clips to others: upload for a link, post in a Discord channel, copy into a cloud folder."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-json = { path = "../smc-json" }
+smc-win = { path = "../smc-win" }

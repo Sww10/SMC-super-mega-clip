@@ -1,6 +1,7 @@
 {
-  "version": "2.1.7",
-  "notes": "SMC - Super Mega Clip v2.1.7",
-  "zip_url": "https://github.com/Sww10/SMC-super-mega-clip/releases/latest/download/SMC_Release.zip",
-  "installer_url": "https://github.com/Sww10/SMC-super-mega-clip/releases/latest/download/SMC_Setup.exe"
+  "version": "3.0.0",
+  "notes": "SMC - Super Mega Clip v3.0.0",
+  "zip_url": "",
+  "installer_url": "https://github.com/Sww10/SMC-super-mega-clip/releases/latest/download/SMC_Setup.exe",
+  "installer_sha256": "9d4f385d26136dbbf41b097ae57ebedc78f6a4b768e18fe0254c9a20767a9a90"
 }

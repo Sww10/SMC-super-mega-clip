@@ -49,6 +49,7 @@ CAPTURE_CHOICES = (
 )
 _DEFAULT_MIC = "System default"
 _OFF_MIC = "Off (no microphone)"
+_SAVED_MIC = "Unavailable microphone"  # the saved one is unplugged: keep it unless another is picked
 
 
 class SetupWizardDialog(tk.Toplevel):
@@ -87,6 +88,7 @@ class SetupWizardDialog(tk.Toplevel):
         self._var_clips = ctk.StringVar(value=cfg.clips_dir)
         self._var_mic = ctk.StringVar(value=_DEFAULT_MIC)
         self._mic_map: dict[str, str] = {}
+        self._mic_seeded = False
         self._mic_dd: ThemedDropdown | None = None
 
         try:
@@ -592,6 +594,13 @@ class SetupWizardDialog(tk.Toplevel):
                     while lbl in self._mic_map:
                         lbl, n = f"{name} ({n})", n + 1
                     self._mic_map[lbl] = dev_id
+                # show the saved choice; otherwise "Finish" would silently reset it to the default
+                saved = str(getattr(self.cfg, "audio_mic_device", "default") or "default")
+                if self._var_mic.get() == _DEFAULT_MIC and not self._mic_seeded:
+                    self._var_mic.set(_OFF_MIC if saved == "off" else next(
+                        (lb for lb, i in self._mic_map.items() if i == saved),
+                        _DEFAULT_MIC if saved == "default" else _SAVED_MIC))
+                self._mic_seeded = True
                 if self._mic_dd is not None:
                     self._mic_dd._values = [_DEFAULT_MIC] + list(self._mic_map) + [_OFF_MIC]
             except Exception:
@@ -659,7 +668,7 @@ class SetupWizardDialog(tk.Toplevel):
             self.cfg.audio_mic_device = "off"
         elif mic_lbl in self._mic_map:
             self.cfg.audio_mic_device = self._mic_map[mic_lbl]
-        elif mic_lbl == _DEFAULT_MIC:
+        elif mic_lbl == _DEFAULT_MIC and self._mic_seeded:
             self.cfg.audio_mic_device = "default"
 
         hr = self._var_hk_record.get().strip().lower()

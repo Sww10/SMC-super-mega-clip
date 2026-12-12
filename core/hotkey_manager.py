@@ -158,9 +158,9 @@ class Win32HotkeyManager:
 
     def _fallback_loop(self) -> None:
         fb = list(self._fallback_bindings)
+        # A key still held from recording the shortcut is not a press: wait until it is released.
+        held = {vk for _mods, vk, _cb in fb if _user32.GetAsyncKeyState(vk) & 0x8000}
         prev_hit: set[int] = set()
-        for _mods, vk, _cb in fb:
-            _user32.GetAsyncKeyState(vk)
         while not self._fb_stop.is_set() and fb:
             ctrl = bool(_user32.GetAsyncKeyState(0x11) & 0x8000)
             alt = bool(_user32.GetAsyncKeyState(0x12) & 0x8000)
@@ -174,7 +174,9 @@ class Win32HotkeyManager:
                     and (bool(mods & MOD_WIN) == win)
                 )
                 key_down = bool(_user32.GetAsyncKeyState(vk) & 0x8000)
-                if mods_ok and key_down:
+                if not key_down:
+                    held.discard(vk)
+                if mods_ok and key_down and vk not in held:
                     if idx not in prev_hit:
                         prev_hit.add(idx)
                         try:

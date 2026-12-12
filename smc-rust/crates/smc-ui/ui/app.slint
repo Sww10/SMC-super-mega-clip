@@ -1,0 +1,224 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Entry, ToolButton } from "widgets.slint";
+import { Wizard, Setup, ThemeTile, Choice, Shortcut } from "wizard.slint";
+import { GalleryPage, Library, ClipCard, ClipRow } from "gallery.slint";
+import { Sidebar } from "sidebar.slint";
+import { Player, PlayerPage, CutMark, MuteMark, SoundTrack, Stretch } from "player.slint";
+import { Prefs, SettingsPage, CapturePage, ReplayButton, KeyRow, KeyGroup, Preset, Volume, FolderRow } from "prefs.slint";
+import { Sharing, SharePage, ServiceRow, CloudRow, LinkRow } from "share.slint";
+import { Usage, StatsPage, Figure, DayBar, UseRow, Share } from "stats.slint";
+import { BarWindow } from "bar.slint";
+import { Deleted, DeletedPage, GoneRow } from "deleted.slint";
+import { Feedback, ReportPage } from "feedback.slint";
+export { Deleted, GoneRow, Feedback, BarWindow, Sharing, ServiceRow, CloudRow, LinkRow, Prefs, ReplayButton, KeyRow, KeyGroup, Preset, Volume, FolderRow, Usage, Figure, DayBar, UseRow, Share, Theme, Setup, ThemeTile, Choice, Shortcut, Library, ClipCard, ClipRow, Player, CutMark, MuteMark, SoundTrack, Stretch }
+
+// kind: 0 info, 1 done, 2 problem, 3 recording, 4 saving, 5 microphone
+export struct ToastData { id: int, kind: int, title: string, text: string, action: string, leaving: bool }
+
+// A question over the whole window.
+export global Ask {
+    in-out property <bool> open;
+    in property <string> title; in property <string> text; in property <string> detail; in property <string> action;
+    in property <bool> danger;
+    in property <bool> wants-text; in-out property <string> input; in property <string> problem;
+    callback yes();
+}
+
+component Toast inherits Rectangle {
+    in property <ToastData> data;
+    callback action();
+    property <bool> here;
+    property <bool> bad: data.kind == 2 || data.kind == 3;
+    property <color> tone: bad ? Theme.danger : Theme.accent;
+    init => { here = true; }
+    height: data.text == "" ? 44px : 54px;
+    card := Rectangle {
+        property <bool> shown: root.here && !data.leaving;
+        // As wide as what is in it, with the same room on every side.
+        property <length> words: max(head.preferred-width, data.text == "" ? 0px : body.preferred-width) + 2px;
+        property <length> button: data.action == "" ? 0px : 14px + 64px;
+        property <length> room: data.action == "" ? 20px : 12px;
+        width: min(root.width, 10px + 34px + 12px + words + button + room); height: parent.height;
+        y: shown ? 0 : -14px; opacity: shown ? 1 : 0;
+        animate y, opacity { duration: 220ms; easing: ease-out; }
+        border-radius: 14px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+        drop-shadow-blur: 18px; drop-shadow-offset-y: 5px; drop-shadow-color: #00000090;
+        Rectangle {
+            x: 10px; width: 34px; height: 34px; border-radius: 17px; background: tone.transparentize(0.82);
+            Icon { text: data.kind == 1 ? "\u{E73E}" : data.kind == 2 ? "\u{E7BA}" : data.kind == 3 ? "\u{E7C8}" : data.kind == 4 ? "\u{E74E}" : data.kind == 5 ? "\u{E720}" : "\u{E946}"; font-size: 15px; color: tone; }
+        }
+        head := Label { x: 56px; y: data.text == "" ? (parent.height - self.height) / 2 : parent.height / 2 - self.height; width: parent.width - 56px - button - room; text: data.title; font-size: 13px; font-weight: 700; }
+        body := Hint { x: 56px; y: parent.height / 2 + 1px; width: parent.width - 56px - button - room; text: data.text; font-size: 11px; }
+        if data.action != "" : Rectangle {
+            x: parent.width - self.width - 12px; width: 64px; height: 30px; border-radius: 15px; background: t.has-hover ? Theme.accent-hover : Theme.accent;
+            Text { text: data.action; font-size: 12px; font-weight: 700; color: Theme.accent-text; }
+            t := TouchArea { mouse-cursor: pointer; clicked => { root.action(); } }
+        }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text; in property <color> ink: Theme.text-primary; in property <bool> clickable;
+    callback clicked <=> t.clicked;
+    height: 24px; width: label.preferred-width + 42px; border-radius: 12px;
+    background: clickable && t.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+    label := Text { text: root.text; font-size: 11px; font-weight: 700; color: ink; }
+    t := TouchArea { enabled: clickable; mouse-cursor: clickable ? pointer : default; }
+}
+
+component MenuItem inherits Rectangle {
+    in property <string> icon; in property <string> text; in property <bool> danger;
+    callback clicked <=> t.clicked;
+    property <color> ink: t.has-hover ? Theme.accent-text : danger ? Theme.danger : Theme.text-primary;
+    height: 32px; border-radius: 6px; background: t.has-hover ? (danger ? Theme.danger : Theme.accent) : transparent;
+    Icon { x: 10px; width: 18px; text: icon; font-size: 13px; color: ink; }
+    Text { x: 38px; width: parent.width - 46px; text: root.text; font-size: 12px; color: ink; overflow: elide; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+export component AppWindow inherits Window {
+    // -1: only the sidebar. 0 gallery, 1 capture and audio, 2 share and cloud, 3 statistics, 4 settings, 5 report
+    in property <int> page: -1;
+    in property <length> page-width: 919px; // fixed, so nothing moves while the window slides open
+    in property <[ToastData]> toasts; callback toast-action(int);
+    // recorder. phase: 0 not started, 1 starting, 2 ready, 3 failed
+    in property <int> rec-phase; in property <string> rec-text; in property <bool> recording; in property <bool> replay-on;
+    in property <string> rec-time; in property <string> replay-sub;
+    callback save-replay(); callback toggle-record(); callback retry();
+    // top strip
+    in property <string> st-game; in property <string> st-replay; in property <string> st-disk; in property <bool> disk-low;
+    in property <string> st-mic; in property <bool> push-to-talk; in property <string> st-save; in property <string> st-quality;
+    callback switch-mic();
+    callback go(int); callback close-window();
+    property <bool> watching: page == 0 && Player.open && !Setup.open;
+    // menu of one clip
+    in-out property <int> menu-for: -1; property <length> menu-x; property <length> menu-y;
+    public function open-menu(id: int, x: length, y: length) { menu-x = x; menu-y = y; menu-for = id; }
+
+    title: "SMC"; icon: @image-url("../../../../assets/smc.ico"); no-frame: true; always-on-top: true; background: Theme.bg-base;
+    preferred-width: 365px; preferred-height: 900px; min-width: 200px; min-height: 200px;
+    default-font-family: "Segoe UI";
+    forward-focus: keys;
+
+    keys := FocusScope {
+        x: 0; y: 0; width: root.width; height: root.height;
+        key-pressed(e) => {
+            if (Setup.open) { return reject; }
+            if (e.text == Key.Escape) {
+                if (Ask.open) { Ask.open = false; } else if (root.menu-for >= 0) { root.menu-for = -1; } else if (root.watching && Player.key("esc")) { } else if (root.page == 0 && Deleted.open && !Player.open) { Deleted.close(); } else { root.close-window(); }
+                keys.focus();
+                return accept;
+            }
+            if (root.watching && !Ask.open && !e.modifiers.control && !e.modifiers.alt) {
+                if (Player.key(e.text == Key.LeftArrow ? "left" : e.text == Key.RightArrow ? "right" : e.text == Key.PageUp ? "previous"
+                    : e.text == Key.PageDown ? "next" : e.text == Key.Delete ? "delete" : e.text.to-lowercase())) { return accept; }
+            }
+            if (e.modifiers.control && (e.text == "k" || e.text == "f" || e.text == "ب" || e.text == "ن") && root.page == 0) { Library.wants-search = true; return accept; }
+            return reject;
+        }
+
+        if !Setup.open && root.page >= 0 && Player.mode == 0 : Rectangle {
+            x: 366px; y: 0; width: root.page-width; height: parent.height; background: Theme.bg-base;
+            Rectangle {
+                x: 0; y: 0; width: parent.width; height: 40px; background: Theme.bg-sidebar;
+                HorizontalLayout {
+                    padding: 8px; padding-left: 12px; padding-right: 12px; spacing: 6px;
+                    Chip { text: root.st-game == "" ? "No game" : "●  " + root.st-game; ink: root.st-game == "" ? Theme.text-secondary : Theme.accent; }
+                    Chip { text: "Replay · " + (root.rec-phase == 3 ? "failed" : root.rec-phase < 2 ? "starting" : root.replay-on ? root.st-replay : "off");
+                           ink: root.rec-phase < 2 ? #fbbf24 : root.rec-phase == 2 && root.replay-on ? Theme.accent : Theme.danger; }
+                    if root.st-disk != "" : Chip { text: root.st-disk; ink: root.disk-low ? Theme.danger : Theme.text-primary; }
+                    Chip { text: root.st-mic; ink: root.push-to-talk ? Theme.accent : Theme.text-primary; clickable: true; clicked => { root.switch-mic(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        width: save-text.preferred-width + 32px; border-radius: 12px; background: save-touch.has-hover ? Theme.accent-hover : Theme.accent;
+                        save-text := Text { text: root.st-save; font-size: 11px; font-weight: 700; color: Theme.accent-text; }
+                        save-touch := TouchArea { mouse-cursor: pointer; clicked => { root.save-replay(); } }
+                    }
+                }
+            }
+            Rectangle {
+                x: 0; y: 40px; width: parent.width; height: parent.height - 40px;
+                if root.page == 0 && Player.open : PlayerPage { used: Player.mode == 0; width: parent.width; height: parent.height; }
+                if root.page == 0 && !Player.open && Deleted.open : DeletedPage { width: parent.width; height: parent.height; }
+                if root.page == 0 && !Player.open && !Deleted.open : GalleryPage { width: parent.width; height: parent.height; close => { root.go(-1); } }
+                if root.page == 1 : CapturePage { width: parent.width; height: parent.height; ready: root.rec-phase == 2; }
+                if root.page == 2 : SharePage { width: parent.width; height: parent.height; close => { root.go(-1); } }
+                if root.page == 3 : StatsPage { width: parent.width; height: parent.height; }
+                if root.page == 4 : SettingsPage { width: parent.width; height: parent.height; }
+                if root.page == 5 : ReportPage { width: parent.width; height: parent.height; }
+            }
+        }
+        if !Setup.open && Player.mode == 0 : Rectangle { x: 365px; y: 0; width: 1px; height: parent.height; background: Theme.border; }
+        if !Setup.open && Player.mode == 0 : Sidebar {
+            x: 0; y: 0; width: 365px; height: parent.height; page: root.page;
+            rec-phase: root.rec-phase; rec-text: root.rec-text; recording: root.recording; rec-time: root.rec-time;
+            replay-on: root.replay-on; replay-sub: root.replay-sub; quality: root.st-quality;
+            go(p) => { root.go(p); } hide => { root.close-window(); }
+            find => { if (root.page != 0) { root.go(0); } Library.wants-search = true; }
+            toggle-record => { root.toggle-record(); } save-replay => { root.save-replay(); } retry => { root.retry(); }
+        }
+        if Player.open && Player.mode != 0 : PlayerPage { used: true; width: root.width; height: root.height; }
+        if Setup.open : Rectangle {
+            Wizard { width: parent.width; height: parent.height; }
+            Rectangle {
+                x: parent.width - 50px; y: 10px; width: 36px; height: 36px; border-radius: 8px; background: bye.has-hover ? Theme.bg-hover : transparent;
+                Icon { text: "\u{E8BB}"; font-size: 13px; }
+                bye := TouchArea { mouse-cursor: pointer; clicked => { root.close-window(); } }
+            }
+        }
+
+        if root.menu-for >= 0 : TouchArea {
+            x: 0; y: 0; width: root.width; height: root.height;
+            pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.menu-for = -1; } }
+            Rectangle {
+                x: min(root.menu-x, root.width - self.width - 8px); y: min(root.menu-y, root.height - self.height - 8px);
+                width: 240px; height: (7 + (Sharing.cloud-state == 2 ? 1 : 0) + (Library.game-question != "" ? 1 : 0)) * 32px + 10px; border-radius: 8px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 5px;
+                    MenuItem { icon: "\u{E768}"; text: "Open"; clicked => { Library.open(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E734}"; text: "Add / remove favorite"; clicked => { Library.favorite(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E8C8}"; text: "Copy"; clicked => { Library.copy(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E72D}"; text: Sharing.service == 3 ? "Post in Discord" : "Get a link · " + Sharing.service-name; clicked => { Library.share(root.menu-for); root.menu-for = -1; } }
+                    if Sharing.cloud-state == 2 : MenuItem { icon: "\u{E753}"; text: "Copy to " + Sharing.cloud-name; clicked => { Library.to-cloud(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E838}"; text: "Show in Explorer"; clicked => { Library.show(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E8AC}"; text: "Rename…"; clicked => { Library.rename(root.menu-for); root.menu-for = -1; } }
+                    if Library.game-question != "" : MenuItem { icon: "\u{E7FC}"; text: Library.game-question; clicked => { Library.name-game(root.menu-for); root.menu-for = -1; } }
+                    MenuItem { icon: "\u{E74D}"; text: "Delete"; danger: true; clicked => { Library.delete(root.menu-for); root.menu-for = -1; } }
+                }
+            }
+        }
+
+        if Ask.open : TouchArea {
+            x: 0; y: 0; width: root.width; height: root.height;
+            Rectangle { background: #000000a0; }
+            Rectangle {
+                width: min(420px, root.width - 24px); height: box.preferred-height; border-radius: 12px; border-width: 1px; border-color: Theme.border; background: Theme.bg-surface;
+                box := VerticalLayout {
+                    padding: 20px; spacing: 10px;
+                    Label { text: Ask.title; font-size: 16px; font-weight: 700; }
+                    if Ask.text != "" : Label { text: Ask.text; font-weight: 400; wrap: word-wrap; }
+                    if Ask.detail != "" : Hint { text: Ask.detail; font-size: 12px; wrap: word-wrap; }
+                    if Ask.wants-text : Entry { text <=> Ask.input; init => { self.take-focus(); } accepted => { Ask.yes(); } }
+                    if Ask.problem != "" : Text { text: Ask.problem; font-size: 11px; color: Theme.danger; }
+                    Rectangle { height: 4px; }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: end;
+                        ToolButton { height: 34px; min-width: 90px; text: "Cancel"; clicked => { Ask.open = false; keys.focus(); } }
+                        Rectangle {
+                            height: 34px; width: max(90px, yes-text.preferred-width + 36px); border-radius: 8px;
+                            background: Ask.danger ? #b91c1c : yes.has-hover ? Theme.accent-hover : Theme.accent;
+                            yes-text := Text { text: Ask.action; font-size: 12px; font-weight: 700; color: Ask.danger ? white : Theme.accent-text; }
+                            yes := TouchArea { mouse-cursor: pointer; clicked => { Ask.yes(); keys.focus(); } }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.toasts.length > 0 : VerticalLayout {
+            x: root.page >= 0 && Player.mode == 0 ? 366px + (root.page-width - self.width) / 2 : (root.width - self.width) / 2; y: 41px; width: min(500px, (root.page >= 0 ? root.page-width : root.width) - 20px); height: self.preferred-height; spacing: 8px;
+            for t in root.toasts : Toast { data: t; action => { root.toast-action(t.id); } }
+        }
+    }
+}

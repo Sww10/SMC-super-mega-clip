@@ -1,0 +1,123 @@
+import { Theme } from "theme.slint";
+import { Label, Hint, ToolButton, PillBar, Card, PageHead, Scroll } from "widgets.slint";
+
+export struct Figure { title: string, value: string, sub: string }
+export struct DayBar { label: string, value: string, part: float, today: bool }
+export struct UseRow { name: string, time: string, sub: string, part: float, clips: bool }
+export struct Share { name: string, size: string, from: float, part: float, ink: color }
+
+export global Usage {
+    in property <int> range; in property <string> today; // today: for the sidebar
+    in property <bool> tracking;
+    in property <[Figure]> figures;
+    in property <[DayBar]> bars; in property <[string]> lines; in property <string> change; // lines: top to bottom
+    in property <[UseRow]> games; in property <[UseRow]> apps; in property <[UseRow]> system; in property <string> system-total;
+    in-out property <bool> show-system;
+    in property <string> storage; in property <[Share]> shares;
+    in-out property <bool> cleaning; in property <int> older; in property <string> clean-text; in property <bool> can-clean;
+    callback pick-range(int); callback open-game(string); callback pick-older(int); callback clean(); callback close();
+}
+
+component Row inherits Rectangle {
+    in property <UseRow> data; in property <color> ink;
+    callback clicked <=> t.clicked;
+    height: data.sub == "" ? 34px : 48px; border-radius: 6px; background: data.clips && t.has-hover ? Theme.bg-hover : transparent;
+    Label { x: 6px; y: 3px; width: parent.width * 0.65; text: data.name; font-size: 12px; font-weight: 400; }
+    Label { x: parent.width - self.width - 6px; y: 3px; text: data.time; font-size: 12px; }
+    Rectangle { x: 6px; y: 24px; width: parent.width - 12px; height: 5px; border-radius: 2.5px; background: Theme.bg-elevated; }
+    Rectangle { x: 6px; y: 24px; width: max(5px, (parent.width - 12px) * data.part); height: 5px; border-radius: 2.5px; background: ink; }
+    if data.sub != "" : Hint { x: 6px; y: 31px; text: data.sub; font-size: 10px; }
+    t := TouchArea { enabled: data.clips; mouse-cursor: data.clips ? pointer : default; }
+}
+
+component Nothing inherits Hint { height: 44px; horizontal-alignment: center; vertical-alignment: center; }
+
+component Chart inherits Rectangle {
+    property <length> left: 50px; property <length> top: 16px; property <length> tall: 118px;
+    height: 160px;
+    for l[i] in Usage.lines : Rectangle {
+        y: root.top + root.tall * i / max(1, Usage.lines.length - 1); height: 1px;
+        Rectangle { x: root.left; width: parent.width - root.left; background: Theme.border; }
+        Hint { x: 0; y: -7px; width: root.left - 8px; text: l; font-size: 10px; horizontal-alignment: right; }
+    }
+    for b[i] in Usage.bars : Rectangle {
+        property <length> step: (root.width - root.left) / Usage.bars.length;
+        x: root.left + i * step; y: 0; width: step; height: root.height;
+        Rectangle {
+            width: min(34px, parent.width * 0.65); height: b.part > 0 ? max(2px, root.tall * b.part) : 0px;
+            y: root.top + root.tall - self.height;
+            border-top-left-radius: 3px; border-top-right-radius: 3px; background: b.today ? Theme.accent : #38bdf8;
+        }
+        if b.part > 0 && (Usage.range == 0 || over.has-hover) : Text {
+            y: root.top + root.tall * (1 - b.part) - 15px; text: b.value; font-size: 10px; color: Theme.text-primary;
+        }
+        Text {
+            y: root.top + root.tall + 7px; text: b.label; font-size: Usage.range == 0 ? 11px : 9px;
+            color: b.today ? Theme.text-primary : Theme.text-secondary;
+        }
+        over := TouchArea {}
+    }
+}
+
+export component StatsPage inherits Rectangle {
+    PageHead {
+        x: 0; width: parent.width; title: "Statistics"; close => { Usage.close(); }
+        PillBar { x: parent.width - self.width - 56px; width: self.preferred-width; options: ["7 days", "30 days"]; value: Usage.range; picked(i) => { Usage.pick-range(i); } }
+    }
+    Scroll {
+        y: 62px; height: parent.height - self.y;
+        if !Usage.tracking : Hint { text: "Tracking is off, so nothing new is counted. Turn it on in Settings, General."; }
+        HorizontalLayout {
+            spacing: 9px;
+            for f in Usage.figures : Rectangle {
+                height: 108px; horizontal-stretch: 1; preferred-width: 100px; border-radius: 10px; background: Theme.bg-surface;
+                VerticalLayout {
+                    alignment: center; spacing: 8px;
+                    Hint { text: f.title; horizontal-alignment: center; }
+                    Text { text: f.value; font-size: 20px; font-weight: 700; color: Theme.text-primary; horizontal-alignment: center; }
+                    Hint { text: f.sub; font-size: 10px; horizontal-alignment: center; }
+                }
+            }
+        }
+        Card { title: "Daily PC time"; note: Usage.change; Chart {} }
+        Card {
+            title: "Games"; gap: 4px;
+            if Usage.games.length == 0 : Nothing { text: "No games tracked in this period yet."; }
+            for g in Usage.games : Row { data: g; ink: Theme.accent; clicked => { Usage.open-game(g.name); } }
+        }
+        Card {
+            title: "Apps"; gap: 4px;
+            if Usage.apps.length == 0 : Nothing { text: "No other apps tracked yet."; }
+            for a in Usage.apps : Row { data: a; ink: #38bdf8; }
+        }
+        Card {
+            title: "System"; note: Usage.system-total; gap: 4px;
+            action: Usage.show-system ? "Hide" : "Show"; acted => { Usage.show-system = !Usage.show-system; }
+            if Usage.show-system && Usage.system.length == 0 : Nothing { text: "Nothing tracked yet."; }
+            if Usage.show-system : VerticalLayout { for a in Usage.system : Row { data: a; ink: Theme.text-secondary; } }
+        }
+        Card {
+            title: "Storage"; note: Usage.storage;
+            action: Usage.cleaning ? "Cancel" : "Free up space…"; action-ink: Usage.cleaning ? Theme.text-primary : Theme.danger;
+            acted => { Usage.cleaning = !Usage.cleaning; }
+            if Usage.cleaning : Rectangle {
+                height: 108px; border-radius: 8px; background: Theme.bg-sidebar;
+                Hint { x: 14px; y: 10px; width: parent.width - 28px; text: "Moves old clips to the Recycle Bin. Keeps favorites, edited clips, and everything outside your clips folder."; }
+                Label { x: 14px; y: 41px; text: "Older than"; font-size: 12px; font-weight: 400; }
+                PillBar { x: 90px; y: 34px; width: self.preferred-width; options: ["7 days", "14 days", "30 days", "60 days", "90 days"]; value: Usage.older; picked(i) => { Usage.pick-older(i); } }
+                Label { x: 14px; y: 80px; text: Usage.clean-text; font-size: 12px; }
+                ToolButton { x: parent.width - self.width - 14px; y: 70px; width: 90px; text: "Delete…"; ink: Theme.danger; enabled: Usage.can-clean; clicked => { Usage.clean(); } }
+            }
+            all := Rectangle {
+                height: 16px; border-radius: 3px; clip: true; background: Theme.bg-elevated;
+                for s in Usage.shares : Rectangle { x: all.width * s.from; width: all.width * s.part; background: s.ink; }
+            }
+            for s in Usage.shares : HorizontalLayout {
+                height: 20px; padding-left: 8px; spacing: 8px;
+                VerticalLayout { alignment: center; Rectangle { width: 6px; height: 6px; border-radius: 3px; background: s.ink; } }
+                Label { text: s.name; font-size: 12px; font-weight: 400; vertical-alignment: center; horizontal-stretch: 1; }
+                Hint { text: s.size; vertical-alignment: center; }
+            }
+        }
+    }
+}

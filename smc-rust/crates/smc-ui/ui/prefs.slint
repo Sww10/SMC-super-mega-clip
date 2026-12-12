@@ -1,0 +1,516 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Dropdown, ToolButton, PillBar, Entry, Tile, Slider, Toggle, Card, PageHead, Scroll, SwitchLine } from "widgets.slint";
+import { Setup } from "wizard.slint";
+import { Feedback } from "feedback.slint";
+import { AboutSlint } from "std-widgets.slint";
+
+export struct ReplayButton { id: int, on: bool, time: string, keys: string, primary: bool }
+export struct KeyRow { id: int, title: string, keys: string }
+export struct KeyGroup { title: string, rows: [KeyRow] }
+export struct Preset { name: string, spec: string, size: string, about: string, recommended: bool, used: bool }
+export struct Volume { name: string, percent: int, muted: bool }
+export struct FolderRow { path: string, sub: string, picked: bool }
+
+// Everything the Settings page and the Capture page show. Each change is saved at once.
+export global Prefs {
+    in property <int> tab;
+    callback open-tab(int); callback open-capture(); callback close();
+    // recording
+    in property <int> capture;
+    in property <[ReplayButton]> buttons; in property <[string]> quick; in property <string> memory; in property <bool> full;
+    in property <[KeyGroup]> shortcuts; in property <int> listening: -1; in property <string> problem;
+    in property <string> quality;
+    callback pick-capture(int); callback switch-button(int); callback set-time(int, string); callback quick-time(int, int);
+    callback make-primary(int); callback remove-button(int); callback add-button();
+    callback listen(int); callback clear(int);
+    // microphone
+    in property <[string]> mics; in property <string> mic; in property <int> talk-mode; in property <string> talk-text; in property <bool> talking;
+    in property <[KeyRow]> mic-keys;
+    callback pick-mic(int); callback refresh-mics(); callback pick-talk(int);
+    // library
+    in property <string> folder; in property <[FolderRow]> folders; in property <[FolderRow]> found;
+    in property <string> search-text; in property <bool> searching;
+    callback browse(); callback add-folder(); callback remove-folder(int); callback find-folders(); 
+    in property <int> found-picked; callback pick-found(int); callback pick-all(bool); callback add-picked(); callback close-found();
+    // switches; the number says which one
+    in property <bool> noise; in property <bool> sort; in property <bool> notify; in property <bool> sound; in property <bool> track; in property <bool> preview; in property <bool> follow;
+    callback switch(int);
+    in property <bool> startup; in property <bool> explorer; in property <bool> crashed;
+    in property <string> version; in property <string> update-text; in property <string> update-ready; in property <bool> update-busy;
+    callback look-for-update(); callback update-now(); callback whats-new(); callback open-crash();
+    callback setup(); callback leave(); callback open-data(); callback pick-theme(int);
+    // capture page
+    in property <string> pc; in property <[Preset]> presets; in property <string> now; in property <string> replay;
+    in property <[Volume]> volumes;
+    // "More options": the user's own quality; the numbers are positions in the lists of the page
+    in property <bool> own-used; in property <string> own-size; in property <string> own-note; in-out property <int> own-file; in property <[string]> own-encoders;
+    in-out property <int> own-height; in-out property <int> own-fps; in-out property <int> own-encoder; in-out property <int> own-sound;
+    in-out property <string> own-bitrate;
+    callback open-own(); callback own-changed(); callback use-own();
+    callback pick-preset(int); callback volume(int, int); callback volume-done(); callback mute(int);
+}
+
+component KeyField inherits HorizontalLayout {
+    in property <int> id; in property <string> keys; in property <length> field: 202px;
+    spacing: 4px; height: 30px;
+    Rectangle {
+        width: field; border-radius: 6px; border-width: 1px; background: Theme.bg-base;
+        border-color: Prefs.listening == id ? Theme.accent : t.has-hover ? Theme.text-secondary : Theme.border;
+        Text {
+            text: Prefs.listening == id ? "Press a key… (Esc)" : keys == "" ? "Click to bind…" : keys;
+            font-size: 11px; font-weight: 700; color: Prefs.listening == id || keys == "" ? Theme.text-secondary : Theme.text-primary;
+        }
+        t := TouchArea { mouse-cursor: pointer; clicked => { Prefs.listen(id); } }
+    }
+    Rectangle {
+        width: 26px; border-radius: 6px; background: x.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+        Icon { text: "\u{E711}"; font-size: 9px; color: x.has-hover ? Theme.danger : Theme.text-secondary; }
+        x := TouchArea { mouse-cursor: pointer; clicked => { Prefs.clear(id); } }
+    }
+}
+
+component KeyLine inherits HorizontalLayout {
+    in property <KeyRow> data; in property <length> title-width: 194px;
+    height: 38px; alignment: start;
+    Label { width: title-width; text: data.title; font-size: 12px; font-weight: 400; vertical-alignment: center; }
+    VerticalLayout { alignment: center; KeyField { id: data.id; keys: data.keys; } }
+}
+
+component QuickMenu inherits Rectangle {
+    callback picked(int);
+    width: 34px; height: 30px;
+    ToolButton { width: parent.width; height: parent.height; icon: "\u{E70D}"; clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0; y: root.height + 4px; width: 90px; height: Prefs.quick.length * 28px + 8px;
+        Rectangle {
+            background: Theme.bg-elevated; border-radius: 8px; border-width: 1px; border-color: Theme.border;
+            VerticalLayout {
+                padding: 4px;
+                for q[i] in Prefs.quick : Rectangle {
+                    height: 28px; border-radius: 5px; background: t.has-hover ? Theme.bg-hover : transparent;
+                    Label { x: 10px; text: q; font-size: 12px; }
+                    t := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+                }
+            }
+        }
+    }
+}
+
+component ButtonRow inherits Rectangle {
+    in property <ReplayButton> data; in property <int> number;
+    height: 46px; border-radius: 8px; background: Theme.bg-sidebar;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px; spacing: 8px;
+        VerticalLayout { alignment: center; Toggle { checked: data.on; clicked => { Prefs.switch-button(data.id); } } }
+        Label { width: 60px; text: "Button " + number; font-size: 12px; vertical-alignment: center; }
+        Hint { text: "Save last"; vertical-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            Entry { width: 70px; centered: true; text: data.time; gone => { Prefs.set-time(data.id, self.text); } accepted => { Prefs.set-time(data.id, self.text); } }
+        }
+        VerticalLayout { alignment: center; QuickMenu { picked(i) => { Prefs.quick-time(data.id, i); } } }
+        Hint { text: "min:sec"; font-size: 10px; vertical-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 104px; height: 26px; border-radius: 13px;
+                background: data.primary ? Theme.accent-soft : p.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                Text { text: data.primary ? "★ Primary" : "☆ Make primary"; font-size: 10px; font-weight: 700; color: data.primary ? Theme.accent : Theme.text-secondary; }
+                p := TouchArea { mouse-cursor: pointer; clicked => { Prefs.make-primary(data.id); } }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Rectangle {
+            width: 26px;
+            if Prefs.buttons.length > 1 : TouchArea {
+                mouse-cursor: pointer; clicked => { Prefs.remove-button(data.id); }
+                Icon { text: "\u{E74D}"; font-size: 12px; color: parent.has-hover ? Theme.danger : Theme.text-secondary; }
+            }
+        }
+        VerticalLayout { alignment: center; KeyField { id: data.id; keys: data.keys; field: 142px; } }
+    }
+}
+
+component CaptureCard inherits Card {
+    title: "What to record"; sub: "Smart Auto records the game when one is open, and your screen otherwise.";
+    HorizontalLayout {
+        alignment: start;
+        PillBar { options: ["Smart Auto", "Full Screen", "Game Only"]; value: Prefs.capture; picked(i) => { Prefs.pick-capture(i); } }
+    }
+    SwitchLine {
+        title: "Follow the mouse between screens"; checked: Prefs.follow; clicked => { Prefs.switch(8); }
+        sub: Prefs.capture == 2 ? "Not used with Game Only: the game is recorded wherever the mouse is." : "With two screens or more: the one the mouse is on is recorded. Off: always the main one.";
+    }
+}
+
+component RecordingTab inherits VerticalLayout {
+    spacing: 12px;
+    CaptureCard {}
+    Card {
+        title: "Instant Replay: save the last…";
+        sub: "Each button saves the last part of your play when you press its key. For example 1:00 and 1:10 and 5:00 on three different keys. Up to 5.";
+        for b[i] in Prefs.buttons : ButtonRow { data: b; number: i + 1; }
+        Hint { text: Prefs.memory; font-size: 10px; }
+        HorizontalLayout { alignment: start; ToolButton { height: 30px; text: "+  Add another button"; enabled: !Prefs.full; clicked => { Prefs.add-button(); } } }
+    }
+    Card {
+        title: "Shortcuts"; sub: "Recording, marking a moment, opening the last clip and more.";
+        HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "All shortcuts…"; clicked => { Prefs.open-tab(4); } } }
+    }
+    Card {
+        title: "Video quality";
+        Label { text: Prefs.quality; font-size: 12px; font-weight: 400; }
+        HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "Change quality…"; clicked => { Prefs.open-capture(); } } }
+    }
+}
+
+component MicTab inherits VerticalLayout {
+    spacing: 12px;
+    Card {
+        title: "Which microphone?"; sub: "It gets a sound track of its own, so you can mute or change it later.";
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            Dropdown { width: 460px; options: Prefs.mics; value: Prefs.mic; picked(i) => { Prefs.pick-mic(i); } }
+            VerticalLayout { alignment: center; ToolButton { height: 32px; text: "Refresh devices"; clicked => { Prefs.refresh-mics(); } } }
+        }
+    }
+    Card {
+        title: "When should your microphone be recorded?";
+        HorizontalLayout { alignment: start; PillBar { options: ["Always on", "Only while I hold a key"]; value: Prefs.talk-mode; picked(i) => { Prefs.pick-talk(i); } } }
+        for k in Prefs.mic-keys : KeyLine { data: k; }
+        Label { text: Prefs.talk-text; font-size: 12px; color: Prefs.talking ? Theme.accent : Theme.text-secondary; }
+    }
+    Card {
+        title: "Noise";
+        SwitchLine {
+            title: "Reduce keyboard and fan noise"; checked: Prefs.noise; clicked => { Prefs.switch(0); }
+            sub: "Off by default. It can make your voice sound a little processed, so turn it on only if you need it.";
+        }
+    }
+}
+
+component FolderLine inherits Rectangle {
+    in property <FolderRow> data; in property <string> action; in property <color> ink: Theme.text-primary;
+    in property <bool> tick; // it can be chosen together with others
+    callback clicked(); callback picked();
+    height: 42px; border-radius: 8px; background: data.picked ? Theme.accent-soft : tick && whole.has-hover ? Theme.bg-hover : Theme.bg-sidebar;
+    whole := TouchArea { enabled: tick; mouse-cursor: tick ? pointer : default; clicked => { root.picked(); } }
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 8px; spacing: 10px;
+        if tick : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px; height: 18px; border-radius: 5px; border-width: 1px; border-color: data.picked ? Theme.accent : Theme.text-secondary; background: data.picked ? Theme.accent : transparent;
+                if data.picked : Icon { text: "\u{E73E}"; font-size: 11px; color: Theme.accent-text; }
+            }
+        }
+        VerticalLayout {
+            alignment: center; spacing: 1px; horizontal-stretch: 1;
+            Label { text: data.path; font-size: 12px; font-weight: 400; }
+            if data.sub != "" : Hint { text: data.sub; font-size: 10px; }
+        }
+        if action != "" : VerticalLayout { alignment: center; ToolButton { text: action; ink: root.ink; clicked => { root.clicked(); } } }
+    }
+}
+
+struct Hold { keys: string, what: string }
+
+component HoldLine inherits HorizontalLayout {
+    in property <Hold> data;
+    height: 30px; spacing: 10px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 104px; height: 22px; border-radius: 5px; border-width: 1px; border-color: Theme.border; background: Theme.bg-base;
+            Text { text: data.keys; font-size: 10px; font-weight: 700; color: Theme.text-primary; }
+        }
+    }
+    Label { text: data.what; font-size: 12px; font-weight: 400; vertical-alignment: center; horizontal-stretch: 1; }
+}
+
+component ShortcutsTab inherits VerticalLayout {
+    property <[Hold]> left: [
+        { keys: "Space  /  K", what: "Play / pause" }, { keys: "←   →", what: "5 seconds back / forward" },
+        { keys: "[   ]", what: "One picture back / forward" }, { keys: "I", what: "A cut starts here" },
+        { keys: "O", what: "The cut ends here" }, { keys: "Delete", what: "Remove the chosen cut" },
+    ];
+    property <[Hold]> right: [
+        { keys: "M", what: "Mark this moment with a ★" }, { keys: "F", what: "Full screen" },
+        { keys: "H", what: "Show / hide the buttons in full screen" }, { keys: "Page Up / Down", what: "The clip before / after" },
+        { keys: "Ctrl + K", what: "Search in the Gallery" }, { keys: "Esc", what: "Back / close" },
+    ];
+    spacing: 12px;
+    Hint { text: "These work everywhere, also inside a game. Click a field, then press the keys or a mouse button."; }
+    for g in Prefs.shortcuts : Card { title: g.title; gap: 0px; for k in g.rows : KeyLine { data: k; title-width: 260px; } }
+    Card {
+        title: "While you watch a clip"; sub: "Fixed keys. They work only inside SMC.";
+        HorizontalLayout {
+            spacing: 16px;
+            VerticalLayout { alignment: start; horizontal-stretch: 1; for h in left : HoldLine { data: h; } }
+            VerticalLayout { alignment: start; horizontal-stretch: 1; for h in right : HoldLine { data: h; } }
+        }
+    }
+}
+
+component LibraryTab inherits VerticalLayout {
+    property <bool> listed;
+    spacing: 12px;
+    Card {
+        title: "Where new clips are saved"; sub: "Clips you already have stay where they are.";
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                height: 32px; horizontal-stretch: 1; border-radius: 8px; border-width: 1px; border-color: Theme.border; background: Theme.bg-base;
+                Label { x: 12px; width: parent.width - 24px; text: Prefs.folder; font-size: 12px; font-weight: 400; }
+            }
+            ToolButton { height: 32px; text: "Change…"; clicked => { Prefs.browse(); } }
+        }
+    }
+    Card {
+        title: "Clips you already have"; sub: "Videos in these folders also appear in the Gallery. Nothing is moved or copied.";
+        if Prefs.folders.length > 0 : Rectangle {
+            height: 42px; border-radius: 8px; background: head.has-hover ? Theme.bg-hover : Theme.bg-sidebar;
+            head := TouchArea { mouse-cursor: pointer; clicked => { listed = !listed; } }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 14px; spacing: 10px;
+                Icon { text: "\u{E8B7}"; font-size: 14px; color: Theme.accent; }
+                Label { text: "My clip folders"; font-size: 12px; vertical-alignment: center; overflow: clip; }
+                Hint { text: Prefs.folders.length == 1 ? "1 folder" : Prefs.folders.length + " folders"; vertical-alignment: center; horizontal-stretch: 1; }
+                Icon { text: listed ? "\u{E70E}" : "\u{E70D}"; font-size: 11px; color: Theme.text-secondary; }
+            }
+        }
+        if listed : VerticalLayout {
+            spacing: 6px; padding-left: 14px;
+            for f[i] in Prefs.folders : FolderLine { data: f; action: "Remove"; ink: Theme.danger; clicked => { Prefs.remove-folder(i); } }
+        }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ToolButton { height: 32px; text: "+  Add a folder"; clicked => { Prefs.add-folder(); } }
+            ToolButton { height: 32px; text: "Find clips on this PC"; enabled: !Prefs.searching; clicked => { Prefs.find-folders(); } }
+        }
+        if Prefs.search-text != "" : Hint { text: Prefs.search-text; }
+        if Prefs.found.length > 0 : HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ToolButton { height: 32px; text: "Select all"; enabled: Prefs.found-picked < Prefs.found.length; clicked => { Prefs.pick-all(true); } }
+            ToolButton { height: 32px; text: "Unselect all"; enabled: Prefs.found-picked > 0; clicked => { Prefs.pick-all(false); } }
+            ToolButton { height: 32px; text: "Add (" + Prefs.found-picked + ")"; on: Prefs.found-picked > 0; enabled: Prefs.found-picked > 0; clicked => { Prefs.add-picked(); } }
+            ToolButton { height: 32px; text: "Close the list"; clicked => { Prefs.close-found(); } }
+        }
+        for f[i] in Prefs.found : FolderLine { data: f; tick: true; picked => { Prefs.pick-found(i); } }
+    }
+    Card {
+        title: "Organising";
+        SwitchLine { title: "Sort new clips into a folder per game"; checked: Prefs.sort; clicked => { Prefs.switch(1); } }
+    }
+}
+
+component GeneralTab inherits VerticalLayout {
+    spacing: 12px;
+    Card {
+        title: "Look"; sub: "Choose the colours of SMC.";
+        HorizontalLayout {
+            spacing: 8px;
+            for t[i] in Setup.themes : Tile {
+                height: 56px; horizontal-stretch: 1; preferred-width: 80px; border-radius: 10px; selected: Setup.theme == i;
+                clicked => { Prefs.pick-theme(i); }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 6px; spacing: 8px;
+                    VerticalLayout { alignment: center; Rectangle { width: 16px; height: 16px; border-radius: 8px; background: t.accent; } }
+                    Label { text: t.name; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+    Card {
+        title: "Gallery";
+        SwitchLine { title: "Play a clip while the mouse rests on it"; sub: "Without sound, until you press the speaker on it."; checked: Prefs.preview; clicked => { Prefs.switch(7); } }
+    }
+    Card {
+        title: "Notifications";
+        SwitchLine { title: "Show a pop-up when a clip is saved"; sub: "Problems are always shown."; checked: Prefs.notify; clicked => { Prefs.switch(2); } }
+        SwitchLine { title: "Play a sound when a clip is saved"; checked: Prefs.sound; clicked => { Prefs.switch(3); } }
+    }
+    Card {
+        title: "Windows";
+        SwitchLine { title: "Start SMC with Windows"; sub: "Quietly, next to the clock."; checked: Prefs.startup; clicked => { Prefs.switch(5); } }
+        SwitchLine { title: "Show “Play Fullscreen in SMC” when I right-click a video"; sub: "Windows 11 hides it behind “Show more options”."; checked: Prefs.explorer; clicked => { Prefs.switch(6); } }
+    }
+    Card {
+        title: "Usage statistics";
+        SwitchLine {
+            title: "Track how long I use the PC and my games"; checked: Prefs.track; clicked => { Prefs.switch(4); }
+            sub: "Stays on this computer. Used only for the Statistics page.";
+        }
+    }
+}
+
+component AboutTab inherits VerticalLayout {
+    spacing: 12px;
+    Card {
+        title: Prefs.version; sub: "SMC looks for new versions by itself, and installs one only when you say so. Your clips and settings stay.";
+        if Prefs.update-text != "" : Label { text: Prefs.update-text; font-size: 12px; color: Prefs.update-ready != "" ? Theme.accent : Theme.text-primary; }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            if Prefs.update-ready != "" : ToolButton { height: 32px; on: true; text: "Update to " + Prefs.update-ready; enabled: !Prefs.update-busy; clicked => { Prefs.update-now(); } }
+            ToolButton { height: 32px; text: "Look for updates"; enabled: !Prefs.update-busy; clicked => { Prefs.look-for-update(); } }
+            ToolButton { height: 32px; text: "What is new"; clicked => { Prefs.whats-new(); } }
+        }
+    }
+    if Prefs.crashed : Card {
+        title: "SMC closed by mistake once"; sub: "A note about it is on this PC. It is not sent anywhere. If you report the problem, add this file.";
+        HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "Show the file"; clicked => { Prefs.open-crash(); } } }
+    }
+    Card {
+        title: "Help";
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            ToolButton { height: 32px; text: "Report a problem or an idea"; clicked => { Feedback.report(); } }
+            ToolButton { height: 32px; text: "Run the setup guide again"; clicked => { Prefs.setup(); } }
+            ToolButton { height: 32px; text: "Open SMC data folder"; clicked => { Prefs.open-data(); } }
+        }
+    }
+    Card {
+        title: "Support SMC"; sub: "SMC is free, and stays free. If you like it, you can support its developer.";
+        HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "Support the developer"; clicked => { Feedback.support(); } } }
+    }
+    Card {
+        title: "Remove SMC"; sub: "Deletes the program and everything it keeps on this PC: settings, statistics, shortcuts. Your clips stay.";
+        HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "Remove SMC completely…"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); clicked => { Prefs.leave(); } } }
+    }
+    Card {
+        title: "Made with"; sub: "OBS Studio records (GPL-2.0), FFmpeg cuts and converts (GPL-3.0). Their licenses are in the folder of SMC.";
+        HorizontalLayout { alignment: start; height: 110px; AboutSlint { width: 220px; } }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    PageHead {
+        x: 0; width: parent.width; title: "Settings"; close => { Prefs.close(); }
+        Hint { x: parent.width - self.width - 56px; text: "Changes are saved automatically"; font-size: 10px; }
+    }
+    // beside the tabs, so that nothing moves under the mouse
+    Text {
+        x: tabs.x + tabs.width + 14px; y: 64px; width: parent.width - self.x - 20px; height: 32px; text: Prefs.problem;
+        font-size: 11px; font-weight: 600; color: Theme.danger; wrap: word-wrap; vertical-alignment: center;
+    }
+    tabs := PillBar { x: 14px; y: 64px; width: self.preferred-width; options: ["Recording", "Microphone", "Library", "General", "Shortcuts", "About"]; value: Prefs.tab; picked(i) => { Prefs.open-tab(i); } }
+    if Prefs.tab == 0 : Scroll { y: 100px; height: parent.height - self.y; RecordingTab {} }
+    if Prefs.tab == 1 : Scroll { y: 100px; height: parent.height - self.y; MicTab {} }
+    if Prefs.tab == 2 : Scroll { y: 100px; height: parent.height - self.y; LibraryTab {} }
+    if Prefs.tab == 3 : Scroll { y: 100px; height: parent.height - self.y; GeneralTab {} }
+    if Prefs.tab == 4 : Scroll { y: 100px; height: parent.height - self.y; ShortcutsTab {} }
+    if Prefs.tab == 5 : Scroll { y: 100px; height: parent.height - self.y; AboutTab {} }
+}
+
+component PresetCard inherits Rectangle {
+    in property <Preset> data;
+    callback clicked <=> u.clicked;
+    height: 204px; border-radius: 10px; border-width: data.used ? 2px : 1px;
+    border-color: data.used ? Theme.accent : Theme.border; background: data.used ? Theme.accent-soft : Theme.bg-sidebar;
+    Text { x: 12px; y: 14px; text: data.recommended ? "RECOMMENDED" : ""; font-size: 9px; font-weight: 700; color: #fbbf24; }
+    Label { x: 12px; y: 38px; text: data.name; font-size: 15px; font-weight: 700; }
+    Label { x: 12px; y: 68px; text: data.spec; font-size: 11px; font-weight: 400; }
+    Hint { x: 12px; y: 98px; text: data.size; font-weight: 700; }
+    Hint { x: 12px; y: 122px; width: parent.width - 24px; height: 38px; text: data.about; font-size: 10px; wrap: word-wrap; }
+    Rectangle {
+        x: 12px; y: 162px; width: parent.width - 24px; height: 30px; border-radius: 8px;
+        background: data.used ? Theme.bg-hover : u.has-hover ? Theme.accent-hover : Theme.accent;
+        Text { text: data.used ? "In use" : "Use this"; font-size: 11px; font-weight: 700; color: data.used ? Theme.text-secondary : Theme.accent-text; }
+        u := TouchArea { enabled: !data.used; mouse-cursor: data.used ? default : pointer; }
+    }
+}
+
+component OwnRow inherits HorizontalLayout {
+    in property <string> title; in property <string> sub;
+    spacing: 10px; height: 34px; alignment: start;
+    Label { width: 130px; text: title; font-size: 12px; font-weight: 400; vertical-alignment: center; }
+    @children
+    Hint { text: sub; vertical-alignment: center; }
+}
+
+component OwnQuality inherits Rectangle {
+    init => { Prefs.open-own(); }
+    border-radius: 8px; background: Theme.bg-sidebar; border-width: Prefs.own-used ? 2px : 1px; border-color: Prefs.own-used ? Theme.accent : Theme.border;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        OwnRow {
+            title: "Resolution"; sub: "Never larger than your screen";
+            PillBar { options: ["720p", "1080p", "1440p", "4K"]; value: Prefs.own-height; picked(i) => { Prefs.own-height = i; Prefs.own-changed(); } }
+        }
+        OwnRow {
+            title: "Frames per second";
+            PillBar { options: ["30", "60", "120"]; value: Prefs.own-fps; picked(i) => { Prefs.own-fps = i; Prefs.own-changed(); } }
+        }
+        OwnRow {
+            title: "Video encoder"; sub: Prefs.own-note;
+            PillBar { options: Prefs.own-encoders; value: Prefs.own-encoder; picked(i) => { Prefs.own-encoder = i; Prefs.own-changed(); } }
+        }
+        OwnRow {
+            title: "Video bitrate (kbps)"; sub: Prefs.own-size;
+            VerticalLayout { alignment: center; Entry { width: 92px; centered: true; text <=> Prefs.own-bitrate; edited => { Prefs.own-changed(); } accepted => { Prefs.use-own(); } } }
+        }
+        OwnRow {
+            title: "Sound (kbps per track)";
+            PillBar { options: ["128", "160", "192", "256", "320"]; value: Prefs.own-sound; picked(i) => { Prefs.own-sound = i; Prefs.own-changed(); } }
+        }
+        OwnRow {
+            title: "File type"; sub: Prefs.own-file == 1 ? "Survives a crash, but some players and sites do not take it" : "Best choice: also survives a crash";
+            PillBar { options: ["MP4", "MKV"]; value: Prefs.own-file; picked(i) => { Prefs.own-file = i; Prefs.own-changed(); } }
+        }
+        HorizontalLayout {
+            spacing: 10px; alignment: start;
+            Rectangle {
+                width: 150px; height: 32px; border-radius: 8px; background: use.has-hover ? Theme.accent-hover : Theme.accent;
+                Text { text: "Use these options"; font-size: 11px; font-weight: 700; color: Theme.accent-text; }
+                use := TouchArea { mouse-cursor: pointer; clicked => { Prefs.use-own(); } }
+            }
+            Hint { text: Prefs.own-used ? "In use for recording and replay" : "For recording and replay. The recorder restarts for a moment."; vertical-alignment: center; color: Prefs.own-used ? Theme.accent : Theme.text-secondary; }
+        }
+    }
+}
+
+export component CapturePage inherits Rectangle {
+    in property <bool> ready;
+    property <bool> more: Prefs.own-used;
+    PageHead { x: 0; width: parent.width; title: "Capture & Quality"; close => { Prefs.close(); } }
+    Scroll {
+        y: 62px; height: parent.height - self.y;
+        Card {
+            title: "Video quality";
+            sub: "Pick one. Bigger numbers look sharper but make bigger files. Sizes are a real limit, so a 3 minute clip will not surprise you.";
+            Text { text: Prefs.pc; font-size: 11px; color: Theme.accent; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 9px;
+                for p[i] in Prefs.presets : PresetCard { horizontal-stretch: 1; preferred-width: 100px; data: p; clicked => { Prefs.pick-preset(i); } }
+            }
+            HorizontalLayout {
+                Label { text: Prefs.now; font-size: 12px; font-weight: 400; vertical-alignment: center; horizontal-stretch: 1; }
+                ToolButton { text: more ? "Fewer options" : "More options"; on: more; clicked => { more = !more; } }
+            }
+            if more : OwnQuality { }
+        }
+        Card {
+            title: "Instant Replay";
+            HorizontalLayout {
+                spacing: 10px;
+                Label { text: Prefs.replay; font-size: 12px; font-weight: 400; vertical-alignment: center; horizontal-stretch: 1; }
+                ToolButton { height: 30px; text: "Edit buttons…"; clicked => { Prefs.open-tab(0); } }
+            }
+        }
+        Card {
+            title: "Audio levels"; sub: "These change how loud each track is in new recordings.";
+            if !root.ready : Hint { text: "The capture engine is not running yet. Your changes are kept and used as soon as it is."; }
+            for v[i] in Prefs.volumes : HorizontalLayout {
+                height: 24px; spacing: 12px;
+                Label { width: 110px; text: v.name; font-size: 12px; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center; horizontal-stretch: 1;
+                    Slider { value: v.percent; most: 100; dim: v.muted; moved(x) => { Prefs.volume(i, round(x)); } done => { Prefs.volume-done(); } }
+                }
+                Hint { width: 40px; text: v.percent + "%"; vertical-alignment: center; horizontal-alignment: right; }
+                ToolButton { width: 74px; height: 24px; text: v.muted ? "Muted" : "On"; ink: v.muted ? Theme.danger : Theme.accent; clicked => { Prefs.mute(i); } }
+            }
+        }
+        CaptureCard {}
+    }
+}

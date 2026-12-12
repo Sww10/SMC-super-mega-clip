@@ -1,0 +1,16 @@
+[package]
+name = "smc-recorder"
+description = "Records: runs OBS, listens to the shortcuts, finds the game, cuts and files the clips. No window."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-core = { path = "../smc-core" }
+smc-json = { path = "../smc-json" }
+smc-store = { path = "../smc-store" }
+smc-media = { path = "../smc-media" }
+smc-audio = { path = "../smc-audio" }
+smc-obs = { path = "../smc-obs" }
+smc-win = { path = "../smc-win" }

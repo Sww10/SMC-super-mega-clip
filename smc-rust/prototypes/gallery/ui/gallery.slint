@@ -1,0 +1,151 @@
+import { ListView } from "std-widgets.slint";
+
+export struct Clip { title: string, game: string, duration: string, age: string, thumb: image }
+
+// Roles, filled from smc_core::theme.
+export global Theme {
+    in property <color> bg-base; in property <color> bg-sidebar; in property <color> bg-surface;
+    in property <color> bg-elevated; in property <color> bg-hover; in property <color> border;
+    in property <color> accent; in property <color> accent-secondary; in property <color> accent-text;
+    in property <color> text-primary; in property <color> text-secondary; in property <color> danger;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon; in property <string> label; in property <bool> active;
+    callback clicked <=> touch.clicked;
+    height: 42px; border-radius: 10px;
+    background: active ? Theme.bg-elevated : touch.has-hover ? Theme.bg-hover : transparent;
+    animate background { duration: 140ms; }
+    Rectangle {
+        x: 0; width: 3px; border-radius: 2px; background: Theme.accent;
+        height: root.active ? 20px : 0px;
+        animate height { duration: 180ms; easing: ease-out; }
+    }
+    HorizontalLayout {
+        padding-left: 14px; spacing: 12px;
+        Text { text: icon; font-family: "Segoe Fluent Icons"; font-size: 16px; vertical-alignment: center;
+               color: active ? Theme.accent : Theme.text-secondary; }
+        Text { text: label; font-size: 13px; font-weight: active ? 600 : 400; vertical-alignment: center;
+               color: active ? Theme.text-primary : Theme.text-secondary; horizontal-stretch: 1; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; }
+}
+
+component WinButton inherits Rectangle {
+    in property <string> icon; in property <color> hot: Theme.bg-hover;
+    callback clicked <=> t.clicked;
+    width: 46px; background: t.has-hover ? hot : transparent;
+    animate background { duration: 120ms; }
+    Text { text: icon; font-family: "Segoe Fluent Icons"; font-size: 10px; color: Theme.text-primary; }
+    t := TouchArea {}
+}
+
+component ClipCard inherits Rectangle {
+    in property <Clip> data;
+    property <float> lift: touch.pressed ? 0.4 : touch.has-hover ? 1 : 0;
+    animate lift { duration: 180ms; easing: ease-out; }
+    Rectangle {
+        y: -4px * lift; height: parent.height; border-radius: 14px; clip: true;
+        background: Theme.bg-surface;
+        animate background { duration: 250ms; }
+        VerticalLayout {
+            Rectangle {
+                height: self.width * 9 / 16; clip: true; background: Theme.bg-elevated;
+                Image {
+                    source: data.thumb; image-fit: cover;
+                    width: parent.width * (1 + 0.05 * lift); height: parent.height * (1 + 0.05 * lift);
+                }
+                Rectangle {
+                    width: 46px; height: 46px; border-radius: 23px; background: Theme.accent; opacity: lift;
+                    Text { text: "\u{E768}"; font-family: "Segoe Fluent Icons"; font-size: 18px; color: Theme.accent-text; }
+                }
+                Rectangle {
+                    x: parent.width - self.width - 8px; y: parent.height - self.height - 8px;
+                    width: d.preferred-width + 12px; height: 20px; border-radius: 6px; background: #000000b0;
+                    d := Text { text: data.duration; font-size: 11px; color: white; }
+                }
+            }
+            VerticalLayout {
+                padding: 12px; spacing: 4px;
+                Text { text: data.title; font-size: 13px; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                HorizontalLayout {
+                    Text { text: data.game; font-size: 11px; color: Theme.accent; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: data.age; font-size: 11px; color: Theme.text-secondary; }
+                }
+            }
+        }
+    }
+    Rectangle {
+        y: -4px * lift; height: parent.height; border-radius: 14px; border-width: 1px + 1px * lift;
+        border-color: Theme.border.mix(Theme.accent, 1 - lift);
+    }
+    touch := TouchArea { mouse-cursor: pointer; }
+}
+
+export component Gallery inherits Window {
+    in property <[[Clip]]> rows;
+    in property <int> clip-count;
+    in property <[string]> theme-names;
+    in-out property <int> theme;
+    in-out property <int> page;
+    in-out property <length> scroll <=> list.content-y;
+    out property <int> columns: max(1, floor((list.width - 48px) / 250px));
+    changed columns => { columns-changed(); }
+    callback columns-changed(); callback pick-theme(int);
+    callback drag(); callback minimize(); callback maximize(); callback close-window();
+
+    title: "SMC"; no-frame: true; background: Theme.bg-base;
+    preferred-width: 1180px; preferred-height: 740px; min-width: 760px; min-height: 480px;
+    default-font-family: "Segoe UI";
+
+    HorizontalLayout {
+        Rectangle {
+            width: 210px; background: Theme.bg-sidebar;
+            animate background { duration: 250ms; }
+            VerticalLayout {
+                padding: 14px; spacing: 4px;
+                Text { text: "SMC"; font-size: 20px; font-weight: 800; color: Theme.text-primary; height: 44px; vertical-alignment: center; }
+                for item[i] in [
+                    { icon: "\u{E80A}", label: "Gallery" }, { icon: "\u{E7C8}", label: "Record" },
+                    { icon: "\u{E9D9}", label: "Stats" }, { icon: "\u{E713}", label: "Settings" },
+                ] : NavItem { icon: item.icon; label: item.label; active: root.page == i; clicked => { root.page = i; } }
+                Rectangle { vertical-stretch: 1; }
+                Text { text: "THEME"; font-size: 10px; font-weight: 700; color: Theme.text-secondary; }
+                for name[i] in theme-names : NavItem {
+                    icon: "\u{E790}"; label: name; active: root.theme == i;
+                    clicked => { root.theme = i; root.pick-theme(i); }
+                }
+            }
+        }
+        VerticalLayout {
+            Rectangle {
+                height: 44px;
+                TouchArea {
+                    pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag(); } }
+                    double-clicked => { root.maximize(); }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    WinButton { icon: "\u{E921}"; clicked => { root.minimize(); } }
+                    WinButton { icon: "\u{E922}"; clicked => { root.maximize(); } }
+                    WinButton { icon: "\u{E8BB}"; hot: Theme.danger; clicked => { root.close-window(); } }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 24px; padding-bottom: 14px; spacing: 12px;
+                Text { text: "Gallery"; font-size: 24px; font-weight: 700; color: Theme.text-primary; }
+                Text { text: clip-count + " clips"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: bottom; horizontal-stretch: 1; }
+            }
+            list := ListView {
+                vertical-stretch: 1;
+                for row in rows : HorizontalLayout {
+                    property <length> card: (list.width - 48px - (root.columns - 1) * 16px) / root.columns;
+                    height: card * 9 / 16 + 76px;
+                    padding-left: 24px; padding-right: 24px; padding-top: 6px; padding-bottom: 10px; spacing: 16px;
+                    alignment: start;
+                    for c in row : ClipCard { data: c; width: card; }
+                }
+            }
+        }
+    }
+}

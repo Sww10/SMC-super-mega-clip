@@ -1,0 +1,25 @@
+# Throwaway prototype for ADR-001 (is Slint right for SMC?). Own workspace, so the real crates
+# get neither its dependencies nor its newer Rust version.
+[workspace]
+
+[package]
+name = "gallery-prototype"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+smc-core = { path = "../../crates/smc-core" }
+slint = { version = "1.19", default-features = false, features = [
+    "std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "unstable-winit-030",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
