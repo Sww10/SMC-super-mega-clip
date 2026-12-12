@@ -1,0 +1,5 @@
+# The language bar on GitHub shows what the program is written in, not the build scripts.
+*.py linguist-detectable=false
+*.bat linguist-detectable=false
+smc-rust/prototypes/** linguist-documentation
+native/_deps/** linguist-vendored
