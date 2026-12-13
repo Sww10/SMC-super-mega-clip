@@ -1,10 +1,10 @@
 //! The picture: decoded and drawn by the graphics card, following the clock of the sound.
 
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::core::{Interface, Result, BOOL};
+use windows::core::{Error, Interface, Result, BOOL};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -27,13 +27,16 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader, MFCreateAttributes,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video, MFVideoArea, MFVideoFormat_NV12, MF_MT_FRAME_RATE,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video, MFVideoArea, MFVideoFormat_NV12, MF_E_INVALID_FORMAT, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
+use smc_media::Tools;
+
+use crate::pipe::Pipe;
 use crate::reader::{self, Session};
 use crate::{Shared, View};
 
@@ -47,6 +50,25 @@ struct Format {
     /// What is meant to be seen.
     seen: RECT,
     rate: (u32, u32),
+}
+
+/// One decoded picture: from Windows, or plain NV12 from FFmpeg.
+enum Picture {
+    Windows(IMFSample),
+    Plain(Vec<u8>),
+}
+
+enum Decoder {
+    Windows(IMFSourceReader, #[allow(dead_code)] IMFDXGIDeviceManager),
+    Pipe(Box<Pipe>),
+}
+
+struct Source {
+    decoder: Decoder,
+    /// What can take over while Windows has not shown that it can read this clip.
+    spare: Option<(Tools, PathBuf)>,
+    /// The last jump.
+    to: f64,
 }
 
 struct Screen {
@@ -127,6 +149,30 @@ impl Screen {
         }
     }
 
+    /// A texture with a picture from normal memory.
+    fn upload(&self, data: *const u8, pitch: u32, size: (u32, u32)) -> Result<ID3D11Texture2D> {
+        let mut t = None;
+        // SAFETY: the caller has `size.1` lines of brightness and half as many of colour at `data`.
+        unsafe {
+            self.device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_DECODER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA { pSysMem: data.cast(), SysMemPitch: pitch, SysMemSlicePitch: 0 }),
+                Some(&mut t),
+            )?;
+        }
+        Ok(t.unwrap())
+    }
+
     /// The picture of a sample as a texture, and which one of an array it is.
     fn texture(&self, sample: &IMFSample, f: &Format) -> Result<(ID3D11Texture2D, u32)> {
         // SAFETY: the pointers stay valid until `Unlock2D`, after the copy.
@@ -143,29 +189,9 @@ impl Screen {
             let b: IMF2DBuffer = buffer.cast()?;
             let (mut data, mut pitch) = (std::ptr::null_mut(), 0);
             b.Lock2D(&mut data, &mut pitch)?;
-            let mut t = None;
-            let made = self.device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: f.whole.0,
-                    Height: f.whole.1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_DECODER.0 as u32,
-                    ..Default::default()
-                },
-                Some(&D3D11_SUBRESOURCE_DATA {
-                    pSysMem: data.cast(),
-                    SysMemPitch: pitch.unsigned_abs(),
-                    SysMemSlicePitch: 0,
-                }),
-                Some(&mut t),
-            );
+            let made = self.upload(data, pitch.unsigned_abs(), f.whole);
             b.Unlock2D()?;
-            made?;
-            Ok((t.unwrap(), 0))
+            Ok((made?, 0))
         }
     }
 
@@ -182,8 +208,11 @@ impl Screen {
         Ok(())
     }
 
-    fn show(&mut self, sample: &IMFSample, f: &Format, view: View) -> Result<()> {
-        let (picture, index) = self.texture(sample, f)?;
+    fn show(&mut self, picture: &Picture, f: &Format, view: View) -> Result<()> {
+        let (picture, index) = match picture {
+            Picture::Windows(sample) => self.texture(sample, f)?,
+            Picture::Plain(data) => (self.upload(data.as_ptr(), f.whole.0, f.whole)?, 0),
+        };
         // SAFETY: every view is made from a live texture and outlives the drawing call.
         unsafe {
             if self.tool.is_none() {
@@ -286,6 +315,69 @@ fn format(r: &IMFSourceReader) -> Result<Format> {
     }
 }
 
+impl Source {
+    fn open(screen: &Screen, file: &Path, tools: Option<Tools>) -> Result<Source> {
+        let spare = tools.map(|t| (t, file.to_path_buf()));
+        // To try the other way on a PC where Windows can decode everything.
+        let without = cfg!(debug_assertions) && std::env::var_os("SMC_PLAY_WITH_FFMPEG").is_some();
+        let opened = if without { Err(MF_E_INVALID_FORMAT.into()) } else { open(screen, file) };
+        match opened {
+            Ok((r, m)) => Ok(Source { decoder: Decoder::Windows(r, m), spare, to: 0.0 }),
+            Err(e) => {
+                let pipe = spare.and_then(|(t, f)| Pipe::open(&t, &f)).ok_or(e)?;
+                Ok(Source { decoder: Decoder::Pipe(Box::new(pipe)), spare: None, to: 0.0 })
+            }
+        }
+    }
+
+    fn duration(&self) -> f64 {
+        match &self.decoder {
+            Decoder::Windows(r, _) => reader::duration(r),
+            Decoder::Pipe(p) => p.duration,
+        }
+    }
+
+    fn format(&self) -> Result<Format> {
+        match &self.decoder {
+            Decoder::Windows(r, _) => format(r),
+            Decoder::Pipe(p) => Ok(Format {
+                whole: p.size,
+                seen: RECT { left: 0, top: 0, right: p.size.0 as i32, bottom: p.size.1 as i32 },
+                rate: (p.fps as u32, 1),
+            }),
+        }
+    }
+
+    fn jump(&mut self, to: f64) -> Result<()> {
+        self.to = to;
+        match &mut self.decoder {
+            Decoder::Windows(r, _) => reader::jump(r, to),
+            Decoder::Pipe(p) => match p.jump(to) {
+                true => Ok(()),
+                false => Err(Error::new(MF_E_INVALID_FORMAT, "The file is damaged or of an unknown kind.")),
+            },
+        }
+    }
+
+    fn read(&mut self) -> Result<Option<(Picture, f64)>> {
+        let problem = match &mut self.decoder {
+            Decoder::Pipe(p) => return Ok(p.read().map(|(d, at)| (Picture::Plain(d), at))),
+            Decoder::Windows(r, _) => match reader::read(r, VIDEO) {
+                Ok(p) => {
+                    self.spare = None;
+                    return Ok(p.map(|(s, at)| (Picture::Windows(s), at)));
+                }
+                Err(e) => e,
+            },
+        };
+        // Some decoders say only now that they can not do it.
+        let pipe = self.spare.take().and_then(|(t, f)| Pipe::open(&t, &f)).ok_or(problem)?;
+        self.decoder = Decoder::Pipe(Box::new(pipe));
+        self.jump(self.to)?;
+        self.read()
+    }
+}
+
 /// Windows normally wakes threads up only every 16 ms; too coarse for 60 pictures per second.
 struct Punctual;
 
@@ -304,21 +396,21 @@ impl Drop for Punctual {
     }
 }
 
-pub fn run(shared: &Shared, file: &Path, window: isize) -> Result<()> {
+pub fn run(shared: &Shared, file: &Path, window: isize, tools: Option<Tools>) -> Result<()> {
     let _session = Session::start()?;
     let mut screen = Screen::new(HWND(window as _))?;
-    let (reader, _manager) = open(&screen, file)?;
-    let mut f = format(&reader)?;
+    let mut source = Source::open(&screen, file, tools)?;
+    let mut f = source.format()?;
     let frame = f64::from(f.rate.1) / f64::from(f.rate.0);
     shared.change(|s| {
-        s.duration = reader::duration(&reader);
+        s.duration = source.duration();
         s.frame = frame;
         s.picture = ((f.seen.right - f.seen.left) as u32, (f.seen.bottom - f.seen.top) as u32);
     });
     let _punctual = Punctual::new();
 
-    let mut now: Option<(IMFSample, f64)> = None;
-    let mut next: Option<(IMFSample, f64)> = None;
+    let mut now: Option<(Picture, f64)> = None;
+    let mut next: Option<(Picture, f64)> = None;
     let (mut over, mut jump) = (false, 0);
     let (mut size, mut view) = ((0, 0), View::default());
     loop {
@@ -333,15 +425,15 @@ pub fn run(shared: &Shared, file: &Path, window: isize) -> Result<()> {
             drop(s);
             let near = now.as_ref().is_some_and(|n| (n.1..n.1 + NEAR).contains(&to)) && !over;
             if !near {
-                reader::jump(&reader, to)?;
+                source.jump(to)?;
                 (next, over) = (None, false);
             }
             // Read on until the picture that is visible at that moment.
             loop {
                 if next.is_none() && !over {
-                    next = reader::read(&reader, VIDEO)?;
+                    next = source.read()?;
                     over = next.is_none();
-                    f = format(&reader)?; // known for sure only once something was decoded
+                    f = source.format()?; // known for sure only once something was decoded
                 }
                 let due = next.as_ref().is_some_and(|n| n.1 <= to + 0.0005);
                 if due || (now.is_none() && next.is_some()) || (!near && next.is_some() && jump != id) {
@@ -356,10 +448,10 @@ pub fn run(shared: &Shared, file: &Path, window: isize) -> Result<()> {
                 }
             }
             jump = id;
-            if let Some((sample, at)) = &now {
+            if let Some((picture, at)) = &now {
                 if size.0 > 0 && size.1 > 0 {
                     screen.resize(size)?;
-                    screen.show(sample, &f, view)?;
+                    screen.show(picture, &f, view)?;
                 }
                 let at = *at;
                 shared.change(|s| (s.shown, s.jump_shown) = (at, id));
@@ -380,7 +472,7 @@ pub fn run(shared: &Shared, file: &Path, window: isize) -> Result<()> {
             // Late pictures are skipped, so the picture never falls behind the sound.
             loop {
                 if next.is_none() && !over {
-                    next = reader::read(&reader, VIDEO)?;
+                    next = source.read()?;
                     over = next.is_none();
                 }
                 if next.as_ref().is_some_and(|n| n.1 <= position + 0.001) {
@@ -391,9 +483,9 @@ pub fn run(shared: &Shared, file: &Path, window: isize) -> Result<()> {
                 }
             }
         }
-        if let Some((sample, at)) = now.as_ref().filter(|_| (fresh || redraw) && size.0 > 0 && size.1 > 0) {
+        if let Some((picture, at)) = now.as_ref().filter(|_| (fresh || redraw) && size.0 > 0 && size.1 > 0) {
             screen.resize(size)?;
-            screen.show(sample, &f, view)?;
+            screen.show(picture, &f, view)?;
             let at = *at;
             shared.lock().shown = at;
         }

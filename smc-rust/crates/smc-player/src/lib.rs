@@ -5,6 +5,7 @@
 //! file, so it can be renamed or deleted right after.
 
 mod audio;
+mod pipe;
 mod place;
 mod reader;
 mod stretch;
@@ -16,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use smc_core::sound::Heard;
+use smc_media::Tools;
 use place::Place;
 
 /// Which part of the picture is visible. `zoom` 1 is all of it; `x` and `y` (0 to 1) move the view.
@@ -107,8 +109,9 @@ pub struct Player {
 
 impl Player {
     /// Open `file` inside the window `parent`, paused at `start`. Call on the thread of that window.
+    /// `tools` decode what Windows can not.
     /// Whether the file can be played is known a moment later: see `problem` and `ready`.
-    pub fn open(parent: isize, file: &Path, start: f64) -> windows::core::Result<Player> {
+    pub fn open(parent: isize, file: &Path, start: f64, tools: Option<Tools>) -> windows::core::Result<Player> {
         let place = Place::new(parent)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -137,7 +140,7 @@ impl Player {
         let window = place.id();
         let (s, f) = (shared.clone(), file.to_path_buf());
         let picture = std::thread::spawn(move || {
-            if let Err(e) = video::run(&s, &f, window) {
+            if let Err(e) = video::run(&s, &f, window, tools) {
                 s.change(|s| {
                     s.problem = Some(e.message());
                     s.playing = false;

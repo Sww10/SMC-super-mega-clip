@@ -243,6 +243,10 @@ disk-wear budget before it replaces OBS's buffer.
    `C:/smc_build/reports.txt` and puts it scrambled into the program. It is not secret from somebody determined: if it
    is misused, make a new one and release again. Without it, GitHub's "new issue" page opens. The report page shows all
    that is sent; the Windows user's name is cut out of paths.
+   **3.0.1.** Clips of other recorders (Medal: HEVC or AV1) need decoders that many PCs lack. When Windows can not open
+   a clip, `smc-player/pipe.rs` takes the pictures from the bundled FFmpeg (at most 1440p60, one process per jump); the
+   sound still comes from Windows. `SMC_PLAY_WITH_FFMPEG=1` forces this way in a debug build.
+
    `python.rs` replaces the Python version: it keeps clip folders and favorites, deletes only files it knows by name, and
    does nothing in a beta. `zip_url` in the manifest is empty, so the Python updater takes the installer (it starts SMC
    afterwards, because Python installs silently). The finished version also removes the beta.

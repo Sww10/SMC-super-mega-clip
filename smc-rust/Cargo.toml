@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/smc-core", "crates/smc-json", "crates/smc-store", "crates/smc-media", "crates/smc-obs", "crates/smc-audio", "crates/smc-win", "crates/smc-recorder", "crates/smc-player", "crates/smc-share", "crates/smc-ui"]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"

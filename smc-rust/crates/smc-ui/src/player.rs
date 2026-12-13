@@ -333,7 +333,7 @@ impl App {
             });
         };
         self.p().set_problem("".into());
-        match Engine::open(window, &path, v.resume.get()) {
+        match Engine::open(window, &path, v.resume.get(), tools()) {
             Ok(e) => {
                 e.set_speed(SPEEDS[v.speed.get()]);
                 e.set_view(v.view.get());

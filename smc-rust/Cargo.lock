@@ -3759,7 +3759,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smc-audio"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3767,15 +3767,15 @@ dependencies = [
 
 [[package]]
 name = "smc-core"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "smc-json"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "smc-media"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "smc-obs"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3793,15 +3793,16 @@ dependencies = [
 
 [[package]]
 name = "smc-player"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-core",
+ "smc-media",
  "windows 0.61.3",
 ]
 
 [[package]]
 name = "smc-recorder"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-audio",
  "smc-core",
@@ -3814,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "smc-share"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-json",
  "smc-win",
@@ -3822,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "smc-store"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3830,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "smc-ui"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "slint",
  "slint-build",
@@ -3848,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "smc-win"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "smc-audio",
  "smc-core",

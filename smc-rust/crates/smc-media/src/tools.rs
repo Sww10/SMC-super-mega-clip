@@ -59,7 +59,7 @@ impl Tools {
     }
 
     /// Ready to start, with all output piped.
-    pub(crate) fn command(&self, tool: &str, args: &[String]) -> Command {
+    pub fn command(&self, tool: &str, args: &[String]) -> Command {
         let mut cmd = Command::new(if tool == "ffprobe" { &self.ffprobe } else { &self.ffmpeg });
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]

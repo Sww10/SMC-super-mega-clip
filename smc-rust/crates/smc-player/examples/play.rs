@@ -47,7 +47,7 @@ fn main() {
         )
         .unwrap()
     };
-    let p = Player::open(window.0 as isize, &file, 0.0).unwrap();
+    let p = Player::open(window.0 as isize, &file, 0.0, smc_media::Tools::locate(std::path::Path::new("."))).unwrap();
     p.set_volume(0.0);
     p.place(0, 0, 960, 540, 0);
     p.show(true);
