@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub mod settings;
 pub mod stats;
 
-pub use settings::{LoadOutcome, Settings};
+pub use settings::{LoadOutcome, Settings, WINDOWS_KEYS};
 
 /// Write a temp file in the same folder, flush it to disk, then replace the target. A crash or
 /// power cut can never leave a half-written file.

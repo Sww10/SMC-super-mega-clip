@@ -58,8 +58,9 @@ pub struct Settings {
     pub game_hello: bool,
     /// A new screenshot is also copied, ready to be sent.
     pub copy_shots: bool,
-    /// Print Screen and Win + Shift + S take a screenshot with SMC, not with Windows.
-    pub windows_shots: bool,
+    /// What Print Screen and Win + Shift + S do, one of `WINDOWS_KEYS`.
+    pub print_key: String,
+    pub snip_key: String,
     /// Pictures of any kind on this PC belong to the page too.
     pub find_pictures: bool,
     /// Names in the Gallery the user moved to Desktop, and those SMC took for programs.
@@ -191,7 +192,8 @@ impl Default for Settings {
             hotkey_to_phone: String::new(),
             game_hello: true,
             copy_shots: true,
-            windows_shots: true,
+            print_key: "area".into(),
+            snip_key: "screen".into(),
             find_pictures: false,
             not_games: vec![],
             are_games: vec![],
@@ -262,6 +264,9 @@ impl Default for Settings {
 // ------------------------------------------------------------------------- tolerant readers
 // A wrong type in the file never aborts loading: that one field just keeps its default.
 
+/// What Print Screen and Win + Shift + S can do: a part of the screen, all of it, or what Windows does with them.
+pub const WINDOWS_KEYS: [&str; 3] = ["area", "screen", "windows"];
+
 fn rd_str(o: &Value, k: &str, d: &mut String) {
     if let Some(s) = o.get(k).and_then(Value::as_str) {
         *d = s.to_string();
@@ -303,7 +308,7 @@ const KNOWN: &[&str] = &[
     "hotkey_mic_mode", "library_folders", "library_scan_on_start", "open_files_with_smc",
     "hotkey_overlay", "hotkey_replay", "hotkey_record", "hotkey_replay_toggle", "hotkey_marker",
     "hotkey_last_clip", "hotkey_copy_clip", "hotkey_mic_mute", "hotkey_follow_mouse", "hotkey_shot", "hotkey_shot_area",
-    "hotkey_last_shot", "hotkey_draw_shot", "hotkey_to_phone", "game_hello", "copy_shots", "windows_shots", "find_pictures", "not_games", "are_games",
+    "hotkey_last_shot", "hotkey_draw_shot", "hotkey_to_phone", "game_hello", "copy_shots", "print_key", "snip_key", "find_pictures", "not_games", "are_games",
     "auto_sort_by_game", "toast_notifications", "quiet_sound", "ui_sounds", "hover_preview", "scrub_sound", "mpc_fullscreen",
     "follow_mouse_monitor", "track_pc_time", "clips_import_mode", "imported_clips", "added_pictures", "picture_folders",
     "gdrive_folder_name", "gdrive_auto_upload", "gdrive_delete_after_upload",
@@ -359,7 +364,13 @@ impl Settings {
         rd_str(root, "hotkey_to_phone", &mut s.hotkey_to_phone);
         rd_bool(root, "game_hello", &mut s.game_hello);
         rd_bool(root, "copy_shots", &mut s.copy_shots);
-        rd_bool(root, "windows_shots", &mut s.windows_shots);
+        for (key, to) in [("print_key", &mut s.print_key), ("snip_key", &mut s.snip_key)] {
+            let mut read = to.clone();
+            rd_str(root, key, &mut read);
+            if WINDOWS_KEYS.contains(&read.as_str()) {
+                *to = read;
+            }
+        }
         rd_bool(root, "find_pictures", &mut s.find_pictures);
         rd_strs(root, "not_games", &mut s.not_games);
         rd_strs(root, "are_games", &mut s.are_games);
@@ -573,7 +584,8 @@ impl Settings {
             ("hotkey_to_phone".into(), st(&self.hotkey_to_phone)),
             ("game_hello".into(), Value::Bool(self.game_hello)),
             ("copy_shots".into(), Value::Bool(self.copy_shots)),
-            ("windows_shots".into(), Value::Bool(self.windows_shots)),
+            ("print_key".into(), st(&self.print_key)),
+            ("snip_key".into(), st(&self.snip_key)),
             ("find_pictures".into(), Value::Bool(self.find_pictures)),
             ("not_games".into(), strs(&self.not_games)),
             ("are_games".into(), strs(&self.are_games)),
@@ -752,6 +764,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_of_windows_keep_a_choice_that_exists() {
+        let read = |t: &str| Settings::from_value(&parse(t).unwrap());
+        let s = read(r#"{"print_key": "windows", "snip_key": "nonsense"}"#);
+        assert_eq!((s.print_key.as_str(), s.snip_key.as_str()), ("windows", "screen"));
+        assert_eq!(Settings::from_value(&s.to_value()).print_key, "windows");
+    }
 
     #[test]
     fn new_shortcuts_do_not_take_keys_the_user_chose() {

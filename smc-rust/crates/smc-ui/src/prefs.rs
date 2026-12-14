@@ -13,7 +13,7 @@ use smc_media::folders::{find, Found};
 use smc_media::library::{self, size_text};
 use smc_media::programs::belongs_to_program;
 use smc_recorder::options::MIC_TRACK;
-use smc_store::Settings;
+use smc_store::{Settings, WINDOWS_KEYS};
 use smc_win::pc::Card;
 use smc_win::pc::{drives, Drive};
 
@@ -271,7 +271,9 @@ impl App {
         ui.set_sort(s.auto_sort_by_game);
         ui.set_notify(s.toast_notifications);
         ui.set_hello(s.game_hello);
-        ui.set_windows_shots(s.windows_shots);
+        let does = |k: &str| WINDOWS_KEYS.iter().position(|w| *w == k).unwrap_or(0) as i32;
+        ui.set_print_key(does(&s.print_key));
+        ui.set_snip_key(does(&s.snip_key));
         ui.set_sound(s.ui_sounds);
         ui.set_preview(s.hover_preview);
         ui.set_track(s.track_pc_time);
@@ -695,6 +697,12 @@ impl App {
             })
         });
         p.on_open_capture(|| with_app(|a| a.open_page(CAPTURE_PAGE)));
+        p.on_pick_windows_key(|snip, i| {
+            with_app(|a| {
+                a.change(|s| *(if snip { &mut s.snip_key } else { &mut s.print_key }) = WINDOWS_KEYS[i as usize].into());
+                a.show_shot_keys();
+            })
+        });
         p.on_pick_capture(|i| {
             with_app(|a| {
                 if a.may_restart() {
@@ -831,7 +839,6 @@ impl App {
                         9 => &mut s.own_engine,
                         10 => &mut s.game_hello,
                         11 => &mut s.copy_shots,
-                        12 => &mut s.windows_shots,
                         5 => return s.run_on_startup = starts_with_windows(),
                         6 => return s.open_files_with_smc = in_explorer_menu(),
                         _ => &mut s.track_pc_time,

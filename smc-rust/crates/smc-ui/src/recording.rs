@@ -10,7 +10,7 @@ use smc_recorder::{Event, Options, Phase, Recorder, State};
 use smc_win::notice::{Message, Notices};
 use smc_win::{MenuItem, Tray};
 
-use crate::draft::{length_name, shown};
+use crate::draft::{length_name, shot_keys, shown};
 use crate::{on_ui, with_app, App, Kind, Press};
 
 const ICON: &[u8] = include_bytes!("../../../../assets/smc.ico");
@@ -263,10 +263,11 @@ impl App {
         let replay = self.ui.get_replay_on();
         let main = c.slots.iter().find(|x| x.primary && x.enabled).or(c.slots.iter().find(|x| x.enabled));
         let save = main.map(|x| (x.hotkey.as_str(), format!("Save the last {}", length_name(x.seconds)))).filter(|_| replay);
+        let shots = shot_keys(&s);
         let all = [
             save.unwrap_or((&s.hotkey_replay_toggle, "Start instant replay".into())),
             (&s.hotkey_record, "Start / stop recording".into()),
-            (&s.hotkey_shot, "Screenshot".into()),
+            (shots[1].as_str(), "Screenshot".into()),
             (&s.hotkey_overlay, "Open SMC".into()),
         ];
         let keys: Vec<(String, String)> = all.into_iter().map(|(k, what)| (shown(k), what)).filter(|k| !k.0.is_empty()).collect();

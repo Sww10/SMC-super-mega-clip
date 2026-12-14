@@ -145,6 +145,14 @@ pub fn shown(keys: &str) -> String {
     Hotkey::parse(keys).map(|h| h.to_string()).unwrap_or_default()
 }
 
+/// The keys that take the whole screen and a part of it, as they stand in the settings: those everybody knows first.
+pub fn shot_keys(s: &Settings) -> [String; 2] {
+    [("screen", &s.hotkey_shot), ("area", &s.hotkey_shot_area)].map(|(what, own)| {
+        let known = [("printscreen", &s.print_key), ("win+shift+s", &s.snip_key)];
+        known.iter().find(|k| k.1 == what).map_or(own.clone(), |k| k.0.into())
+    })
+}
+
 pub fn length_name(seconds: u32) -> String {
     match (seconds / 60, seconds % 60) {
         (0, s) => format!("{s} sec"),

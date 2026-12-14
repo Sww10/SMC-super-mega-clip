@@ -63,19 +63,11 @@ pub struct Options {
     pub exclude_exes: Vec<String>,
     pub levels: [Level; 4],
     pub keys: Vec<(u32, Hotkey)>,
-    /// Print Screen and Win + Shift + S are ours.
-    pub windows_shots: bool,
+    /// What Print Screen and Win + Shift + S do; `None`: what Windows does with them.
+    pub snip: [Option<u32>; 2],
 }
 
 impl Options {
-    /// What Print Screen and Win + Shift + S do. Those the user gave to something else stay there.
-    pub fn snip(&self) -> [Option<u32>; 2] {
-        [("printscreen", KEY_SHOT), ("win+shift+s", KEY_SHOT_AREA)].map(|(k, id)| {
-            let free = !self.keys.iter().any(|(_, used)| Some(*used) == Hotkey::parse(k));
-            (self.windows_shots && free).then_some(id)
-        })
-    }
-
     /// `data`: SMC's own folder.
     pub fn new(s: &Settings, engine: &Path, data: &Path) -> Options {
         let c = s.core_config();
@@ -98,10 +90,20 @@ impl Options {
         let quality = c.picture();
         let slots = c.slots.iter().enumerate().filter(|(_, x)| x.enabled);
         let keys = named.into_iter().chain(slots.map(|(i, x)| (KEY_SLOT + i as u32, x.hotkey.as_str())));
+        let keys: Vec<(u32, Hotkey)> = keys.filter_map(|(id, k)| Some((id, Hotkey::parse(k)?))).collect();
+        let snip = [("printscreen", &s.print_key), ("win+shift+s", &s.snip_key)].map(|(k, does)| {
+            // A shortcut of the user with the same keys comes first.
+            let used = keys.iter().find(|(_, used)| Some(*used) == Hotkey::parse(k));
+            used.map(|u| u.0).or(match does.as_str() {
+                "area" => Some(KEY_SHOT_AREA),
+                "screen" => Some(KEY_SHOT),
+                _ => None,
+            })
+        });
         Options {
-            keys: keys.filter_map(|(id, k)| Some((id, Hotkey::parse(k)?))).collect(),
+            keys,
+            snip,
             push_to_talk: Hotkey::parse(&c.hotkey_mic_ptt).filter(|_| c.mic_mode == MicMode::PushToTalk),
-            windows_shots: s.windows_shots,
             sort_by_game: c.auto_sort_by_game,
             follow_mouse: s.follow_mouse_monitor && c.capture != CaptureMode::Game,
             mic: c.mic_device,
@@ -209,9 +211,9 @@ mod tests {
 
     #[test]
     fn the_keys_of_windows_are_taken_unless_they_are_used() {
-        assert_eq!(options(&Settings::default()).snip(), [Some(KEY_SHOT), Some(KEY_SHOT_AREA)]);
-        assert_eq!(options(&Settings { hotkey_record: "printscreen".into(), ..Settings::default() }).snip(), [None, Some(KEY_SHOT_AREA)]);
-        assert_eq!(options(&Settings { windows_shots: false, ..Settings::default() }).snip(), [None, None]);
+        assert_eq!(options(&Settings::default()).snip, [Some(KEY_SHOT_AREA), Some(KEY_SHOT)]);
+        assert_eq!(options(&Settings { hotkey_record: "printscreen".into(), ..Settings::default() }).snip, [Some(KEY_RECORD), Some(KEY_SHOT)]);
+        assert_eq!(options(&Settings { print_key: "screen".into(), snip_key: "windows".into(), ..Settings::default() }).snip, [Some(KEY_SHOT), None]);
     }
 
     #[test]

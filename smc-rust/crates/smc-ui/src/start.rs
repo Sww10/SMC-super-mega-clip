@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 
-use crate::draft::shown;
+use crate::draft::{shot_keys, shown};
 use crate::{model, with_app, App, Kind, Setup, Stop, Tour};
 
 /// Every so many points become one before blurring; nobody can tell afterwards.
@@ -124,7 +124,7 @@ impl App {
             ("\u{E916}", "Five buttons, five lengths", "From the last 30 seconds to 10 minutes, each with a key of its own. Turn off or remove what you do not need: SMC only keeps what the longest button needs, so it stays light.".into()),
             ("\u{E7C8}", "Record as long as you want", keys(&s.hotkey_record, "% starts a recording, and the same keys stop it. Good for a whole match.", "One click starts a recording, another one stops it. Good for a whole match.")),
             ("\u{E8B9}", "Everything is in the gallery", "Your clips and screenshots live here, sorted by day and by game. Rest the mouse on a clip and it plays. Add the clips you already have on this PC, and make lists, like TikTok or Friends.".into()),
-            ("\u{E722}", "Screenshots you can draw on", keys(&s.hotkey_shot_area, "Press % and choose a part of the screen. Draw, write, or hide a name on it. Draw a circle, hold still, and it becomes a perfect one.", "Choose keys for them in Settings, Shortcuts. You can draw on every picture.")),
+            ("\u{E722}", "Screenshots you can draw on", keys(&shot_keys(&s)[1], "Press % and choose a part of the screen. Draw, write, or hide a name on it. Draw a circle, hold still, and it becomes a perfect one.", "Choose keys for them in Settings, Shortcuts. You can draw on every picture.")),
             ("\u{E9E9}", "Quality, sound and the engine", "How sharp your clips are, your microphone, and what records them. SMC already chose what fits this PC.".into()),
             ("\u{E713}", "Make it yours", "Pick a look, or make your own: every color, several colors that run into each other, and a mixer. It colors the pages, the buttons and the sidebar.".into()),
             ("\u{E8EA}", "Clips on your phone", "Open a clip and press Phone. With WiFi Transfer of ES File Explorer open on your phone, the clip is there at once. Or read a code with the camera, without any app.".into()),

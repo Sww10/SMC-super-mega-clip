@@ -36,7 +36,7 @@ export global Prefs {
     callback browse(); callback add-folder(); callback remove-folder(int); callback find-folders(); 
     in property <int> found-picked; callback pick-found(int); callback pick-all(bool); callback add-picked(); callback close-found();
     // switches; the number says which one
-    in property <bool> noise; in property <bool> sort; in property <bool> notify; in property <bool> sound; in property <bool> track; in property <bool> preview; in property <bool> follow; in property <bool> hello; in property <bool> windows-shots; in property <[KeyRow]> picture-keys;
+    in property <bool> noise; in property <bool> sort; in property <bool> notify; in property <bool> sound; in property <bool> track; in property <bool> preview; in property <bool> follow; in property <bool> hello; in property <int> print-key; in property <int> snip-key; callback pick-windows-key(bool, int); in property <[KeyRow]> picture-keys;
     in property <bool> own-engine; in property <string> own-engine-note; in property <string> engine-advice;
     callback switch(int);
     in property <bool> startup; in property <bool> explorer; in property <bool> crashed;
@@ -328,6 +328,16 @@ component LibraryTab inherits VerticalLayout {
     }
 }
 
+component WindowsKey inherits HorizontalLayout {
+    in property <string> keys; in property <bool> snip; in property <int> value;
+    height: 44px; alignment: start;
+    Label { width: 260px; text: keys; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+    VerticalLayout {
+        alignment: center;
+        PillBar { width: self.preferred-width; options: ["Choose a part", "Whole screen", "Leave it to Windows"]; value: root.value; picked(i) => { Prefs.pick-windows-key(root.snip, i); } }
+    }
+}
+
 component PicturesTab inherits VerticalLayout {
     property <[Hold]> left: [
         { keys: "←   →", what: "The picture before / after" }, { keys: "+   −", what: "Closer / further away" },
@@ -341,8 +351,11 @@ component PicturesTab inherits VerticalLayout {
     Card {
         title: "Keys for pictures"; sub: "They work everywhere, also inside a game. Click a field, then press the keys or a mouse button."; gap: 0px;
         for k in Prefs.picture-keys : KeyLine { data: k; title-width: 260px; }
-        Rectangle { height: 12px; }
-        SwitchLine { title: "Print Screen and Win + Shift + S belong to SMC"; sub: "Print Screen takes the whole screen, Win + Shift + S a part of it. Switched off, or while SMC is closed, Windows takes them as always."; checked: Prefs.windows-shots; clicked => { Prefs.switch(12); } }
+    }
+    Card {
+        title: "The screenshot keys of Windows"; sub: "What they do while SMC is open."; gap: 0px;
+        WindowsKey { keys: "Print Screen"; snip: false; value: Prefs.print-key; }
+        WindowsKey { keys: "Win + Shift + S"; snip: true; value: Prefs.snip-key; }
     }
     Card {
         title: "After a screenshot";

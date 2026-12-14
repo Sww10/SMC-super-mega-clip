@@ -13,7 +13,7 @@ use smc_media::shots::{beside, is_own, one, scan, Places, Shot};
 use smc_win::capture::Picture;
 use smc_win::{files, screen, watch::Watch};
 
-use crate::draft::shown;
+use crate::draft::{shot_keys, shown};
 use crate::gallery::{when, MONTHS};
 use crate::pick::image;
 use crate::{model, on_ui, with_app, App, Kind, Press, ShotAlbum, ShotRow, ShotTile, Shots};
@@ -478,7 +478,8 @@ impl App {
     /// Which keys take one, below the pictures.
     pub(crate) fn show_shot_keys(&self) {
         let s = self.settings.borrow();
-        let text = match (shown(&s.hotkey_shot).as_str(), shown(&s.hotkey_shot_area).as_str()) {
+        let [whole, part] = shot_keys(&s);
+        let text = match (shown(&whole).as_str(), shown(&part).as_str()) {
             ("", "") => "Choose keys for screenshots in Settings, Shortcuts.".to_string(),
             (a, "") => format!("{a} takes the whole screen."),
             ("", b) => format!("{b} takes a part of the screen."),

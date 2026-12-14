@@ -709,7 +709,7 @@ impl Worker {
 
     fn configure(&mut self, new: Options) {
         let old = std::mem::replace(&mut self.options, new);
-        if old.keys != self.options.keys || old.windows_shots != self.options.windows_shots || old.push_to_talk != self.options.push_to_talk {
+        if old.keys != self.options.keys || old.snip != self.options.snip || old.push_to_talk != self.options.push_to_talk {
             self.listen();
         }
         if old.fixed != self.options.fixed {
@@ -734,7 +734,7 @@ impl Worker {
 
     fn take_windows_keys(&mut self) {
         self.snip = None; // the old one first
-        let ids = self.options.snip();
+        let ids = self.options.snip;
         if ids != [None, None] {
             match Snip::start(ids, self.key_tx.clone()) {
                 Ok(s) => self.snip = Some(s),

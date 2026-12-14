@@ -523,3 +523,9 @@ check was tested against files held open for writing.
    passes all others on, and is gone while the user records a shortcut. A combination given to something else stays there.
 
    *License.* GPL-3.0-only (before: only "MIT" in Cargo.toml and no file), because the audio plugin is linked to OBS.
+
+   **3.1.0-beta.13.**
+   *Print Screen and Win + Shift + S* each have a choice of their own (`print_key`, `snip_key`: area, screen, windows) in
+   Settings, Pictures; at first a part and the whole screen. If the user gives one of the two to any other shortcut, that
+   comes first and Windows does not hear it either (`Options::snip`). Texts that name a key for screenshots ask
+   `draft.rs::shot_keys`.

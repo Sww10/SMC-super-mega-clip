@@ -142,6 +142,7 @@ impl fmt::Display for Hotkey {
             Key::Vk(v) if (0x60..=0x69).contains(&v) => write!(f, "NUM {}", v - 0x60),
             Key::Vk(v) if (0x70..=0x87).contains(&v) => write!(f, "F{}", v - 0x6F),
             Key::Vk(v) => match SPECIAL.iter().find(|(_, c)| *c == v) {
+                Some(("printscreen", _)) => write!(f, "PRINT SCREEN"),
                 Some((n, _)) => write!(f, "{}", n.to_uppercase()),
                 None => write!(f, "KEY {v:#04X}"),
             },
