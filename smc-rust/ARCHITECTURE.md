@@ -529,3 +529,5 @@ check was tested against files held open for writing.
    Settings, Pictures; at first a part and the whole screen. If the user gives one of the two to any other shortcut, that
    comes first and Windows does not hear it either (`Options::snip`). Texts that name a key for screenshots ask
    `draft.rs::shot_keys`.
+
+   **3.2.0.** The finished version of everything from 3.1.0-beta.1 to beta.13; there is no 3.1.0.
