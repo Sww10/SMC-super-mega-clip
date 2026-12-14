@@ -8,6 +8,9 @@ Result in C:/smc_build/release/<version>/: SMC_Setup.exe and version.json. Nothi
 Reports of users go to the Discord webhook in C:/smc_build/reports.txt (one line, kept out of the
 repository because whoever has it can post there). Without that file SMC opens GitHub instead.
 
+With the server of SMC (../cloud) its address stands in C:/smc_build/cloud.txt. Then the program does not know the
+webhook at all: the server sends the cards.
+
 Needs Rust, Inno Setup 6, the engine in ../_engine/obs, and the shared GPL build of FFmpeg from
 github.com/BtbN/FFmpeg-Builds unpacked below C:/smc_build/deps/ffmpeg.
 """
@@ -34,11 +37,13 @@ BROWSER = "obs-browser"
 FFMPEG = ["ffmpeg.exe", "ffprobe.exe", "avcodec-*.dll", "avdevice-*.dll", "avfilter-*.dll", "avformat-*.dll",
           "avutil-*.dll", "swresample-*.dll", "swscale-*.dll"]
 RUNTIME = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
-NOTES = """SMC uses these programs. Each runs on its own and has its own license:
+NOTES = """SMC itself is free software: GPL-3.0, see LICENSE.txt.
+
+It uses these programs. Each runs on its own and has its own license:
 
 OBS Studio    GPL-2.0    _engine/obs/LICENSE_OBS_GPLv2.txt   https://github.com/obsproject/obs-studio
 FFmpeg        GPL-3.0    ffmpeg/LICENSE.txt                  https://github.com/BtbN/FFmpeg-Builds
-Slint         Royalty-free License 2.0                       https://slint.dev
+Slint         GPL-3.0                                        https://slint.dev
 
 The audio plugin for OBS (smc-audio-sources.dll) is part of SMC:
 https://github.com/Sww10/SMC-super-mega-clip/tree/main/native/plugin
@@ -60,6 +65,15 @@ def reports():
     return bytes(b ^ key[i % len(key)] for i, b in enumerate(address.encode())).hex()
 
 
+def cloud():
+    file = BUILD / "cloud.txt"
+    address = file.read_text(encoding="utf-8-sig").strip().rstrip("/") if file.is_file() else ""
+    if address and not re.fullmatch(r"https://[\w.-]+", address):
+        stop("C:/smc_build/cloud.txt has no https address in it")
+    print("Server:", address or "none (no C:/smc_build/cloud.txt)")
+    return address
+
+
 def linker(path):
     """Version of the C++ tools a program was made with, e.g. (14, 51)."""
     d = Path(path).read_bytes()[:4096]
@@ -78,7 +92,8 @@ def build():
     for path, name in cut:
         flags.append(f"--remap-path-prefix={path}={name}")
     env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), "CARGO_TARGET_DIR": str(target),
-           "SMC_DEV_ENGINE": "", "SMC_REPORTS": reports()}
+           "SMC_DEV_ENGINE": "", "SMC_CLOUD": cloud()}
+    env["SMC_REPORTS"] = "" if env["SMC_CLOUD"] else reports()
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "smc-ui"], cwd=RUST, env=env, check=True)
     exe = target / "release" / "smc.exe"
     data = exe.read_bytes().lower()
@@ -94,6 +109,7 @@ def stage(exe, to):
     to.mkdir(parents=True)
     shutil.copy2(exe, to / "SMC.exe")
     (to / "THIRD_PARTY.txt").write_text(NOTES, encoding="utf-8")
+    shutil.copy2(REPO / "LICENSE", to / "LICENSE.txt")
 
     obs = to / "_engine" / "obs"
     skip = lambda _, names: [n for n in names if n in (BROWSER, "config", "logs") or n.lower().endswith(".pdb")]

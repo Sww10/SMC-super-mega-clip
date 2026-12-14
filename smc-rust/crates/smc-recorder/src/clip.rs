@@ -130,7 +130,7 @@ fn folder_name(game: &str) -> String {
 }
 
 /// `x.mp4`, or `x (2).mp4` if that exists: never overwrite a clip.
-fn free_name(path: &Path) -> PathBuf {
+pub(crate) fn free_name(path: &Path) -> PathBuf {
     let (stem, ext) = parts(path);
     let numbered = (2..).map(|n| path.with_file_name(format!("{stem} ({n}).{ext}")));
     std::iter::once(path.to_path_buf()).chain(numbered).find(|p| !p.exists()).unwrap_or_else(|| path.into())

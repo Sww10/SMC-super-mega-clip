@@ -7,6 +7,8 @@ use smc_win::apps::{self, AppWindow};
 
 /// A clip made this long after leaving the game still belongs to it.
 const REMEMBER: Duration = Duration::from_secs(180);
+/// Some games go on without a window after they were closed, and Steam may keep them like that for minutes.
+const NO_WINDOW: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Game {
@@ -17,7 +19,12 @@ pub struct Game {
 
 #[derive(Default)]
 pub struct Playing {
+    /// The last one on screen, and when it was: for the name of a clip made right after leaving it.
     last: Option<(Game, Instant)>,
+    /// It is still open.
+    open: bool,
+    /// Since when it has no window.
+    bare: Option<Instant>,
     /// Where its window is; `None` while it is minimized.
     pub place: Option<(i32, i32)>,
 }
@@ -33,26 +40,26 @@ impl Playing {
         let seen = apps::foreground().and_then(game).or_else(|| apps::visible().into_iter().find_map(game));
         let (seen, place) = seen.unzip();
         self.place = place;
-        self.update(seen, Instant::now(), &apps::is_running);
+        self.update(seen, Instant::now(), &apps::is_running, &apps::has_window);
     }
 
-    fn update(&mut self, seen: Option<Game>, now: Instant, running: &dyn Fn(u32) -> bool) {
+    fn update(&mut self, seen: Option<Game>, now: Instant, running: &dyn Fn(u32) -> bool, window: &dyn Fn(u32) -> bool) {
         match seen {
-            Some(g) => self.last = Some((g, now)),
+            Some(g) => (self.last, self.open, self.bare) = (Some((g, now)), true, None),
+            // A minimized game is still played: its sound goes on. A closed one is over at once; only its name
+            // stays a while, so that "save what just happened" right after quitting is filed correctly.
             None => {
-                // Keep a minimized game, for its sound; forget a closed one after a while, so that
-                // "save what just happened" right after quitting is still filed correctly.
-                let gone = |(g, t): &(Game, Instant)| !running(g.pid) && now.duration_since(*t) > REMEMBER;
-                if self.last.as_ref().is_some_and(gone) {
-                    self.last = None;
-                }
+                let Some((g, _)) = self.last.as_ref().filter(|_| self.open) else { return };
+                let bare = if window(g.pid) { None } else { Some(self.bare.unwrap_or(now)) };
+                self.bare = bare;
+                self.open = running(g.pid) && bare.is_none_or(|t| now.duration_since(t) < NO_WINDOW);
             }
         }
     }
 
-    /// Whose sound belongs on the game track.
+    /// What is open now, on screen or minimized: its sound belongs on the game track.
     pub fn game(&self) -> Option<&Game> {
-        self.last.as_ref().map(|(g, _)| g)
+        self.last.as_ref().filter(|_| self.open).map(|(g, _)| g)
     }
 
     /// The name a clip made now is filed under.
@@ -72,13 +79,32 @@ mod tests {
         let t = Instant::now();
         let mut p = Playing::default();
         assert_eq!(p.clip_name(), DESKTOP);
-        p.update(Some(g.clone()), t, &|_| true);
+        p.update(Some(g.clone()), t, &|_| true, &|_| true);
         assert_eq!(p.clip_name(), "FiveM");
-        p.update(None, t + Duration::from_secs(9999), &|_| true);
+        p.update(None, t + Duration::from_secs(9999), &|_| true, &|_| true);
         assert_eq!(p.game(), Some(&g), "minimized");
-        p.update(None, t + Duration::from_secs(60), &|_| false);
-        assert!(p.game().is_some(), "just closed");
-        p.update(None, t + Duration::from_secs(200), &|_| false);
+        p.update(None, t + Duration::from_secs(10_000), &|_| false, &|_| false);
+        assert!(p.game().is_none(), "closed: over at once");
+        assert_eq!(p.clip_name(), "FiveM", "but what just happened was in it");
+    }
+
+    #[test]
+    fn a_game_without_a_window_is_closed() {
+        let g = Game { name: "Cuphead".into(), exe: "Cuphead.exe".into(), pid: 7 };
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut p = Playing::default();
+        p.update(Some(g.clone()), t, &|_| true, &|_| true);
+        p.update(None, at(2), &|_| true, &|_| false);
+        p.update(None, at(4), &|_| true, &|_| true);
+        p.update(None, at(7), &|_| true, &|_| false);
+        p.update(None, at(11), &|_| true, &|_| false);
+        assert!(p.game().is_some(), "it only changes its window");
+        p.update(None, at(13), &|_| true, &|_| false);
         assert!(p.game().is_none());
+        p.update(None, at(15), &|_| true, &|_| true);
+        assert!(p.game().is_none(), "over until it is on screen again");
+        p.update(Some(g), at(17), &|_| true, &|_| true);
+        assert!(p.game().is_some());
     }
 }

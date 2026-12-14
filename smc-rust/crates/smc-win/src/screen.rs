@@ -3,17 +3,18 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, SetLayeredWindowAttributes,
+    GetCursorPos, GetForegroundWindow, SetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_POPUP, WS_THICKFRAME, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SystemParametersInfoW, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_POPUP, WS_THICKFRAME, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_TOPMOST,
-    LWA_ALPHA, LWA_COLORKEY, SW_HIDE, SW_SHOWNA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOZORDER, WM_NCACTIVATE, WM_NCPAINT, WM_STYLECHANGING, WS_SYSMENU, LWA_ALPHA, LWA_COLORKEY, SW_HIDE, SW_SHOWNA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// Real pixels.
@@ -52,6 +53,17 @@ pub fn mouse() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut p) }.ok().map(|()| (p.x, p.y))
 }
 
+/// The window the user is in, to give it back later with `to_front`.
+pub fn front() -> isize {
+    // SAFETY: plain query.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+pub fn to_front(window: isize) {
+    // SAFETY: plain call; it does nothing if the window is gone.
+    let _ = unsafe { SetForegroundWindow(HWND(window as _)) };
+}
+
 /// Whether the user is in a window of this program; None while Windows is switching.
 pub fn in_front() -> Option<bool> {
     let mut pid = 0;
@@ -60,6 +72,37 @@ pub fn in_front() -> Option<bool> {
         let front = GetForegroundWindow();
         (!front.is_invalid() && GetWindowThreadProcessId(front, Some(&mut pid)) != 0).then(|| pid == std::process::id())
     }
+}
+
+/// How much of our window can be seen, 0 to 1.
+pub fn fade_to(window: isize, part: f32) {
+    let w = HWND(window as _);
+    // SAFETY: plain calls; windows that are gone make them fail, which changes nothing.
+    unsafe {
+        let style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if style as u32 & WS_EX_LAYERED.0 == 0 {
+            if part >= 1.0 {
+                return;
+            }
+            SetWindowLongPtrW(w, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        }
+        let _ = SetLayeredWindowAttributes(w, COLORREF(0), (part.clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+    }
+}
+
+/// Windows treats the window as shown, but nobody sees it. For the moment in which it is made ready.
+pub fn cloak(window: isize, on: bool) {
+    let on = i32::from(on);
+    // SAFETY: the value is a BOOL that lives as long as the call.
+    let _ = unsafe { DwmSetWindowAttribute(HWND(window as _), DWMWA_CLOAK, (&raw const on).cast(), 4) };
+}
+
+/// Some people switch moving things off in Windows.
+pub fn likes_motion() -> bool {
+    let mut on = 1i32;
+    // SAFETY: the call writes one BOOL.
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    on != 0
 }
 
 /// Keep our window over all others, or put it behind the one the user is in.
@@ -80,6 +123,25 @@ pub fn stay_on_top(window: isize, on: bool) {
 /// The colour (red, green, blue) that is a hole, also for the mouse, in windows made by `float`.
 const HOLE: [u8; 4] = [1, 2, 3, 0];
 
+/// The window library gives every window a title bar and only covers it, also again later. Without the frame of Windows 11
+/// (see `float`) the old one was then painted over the picture on some PCs: a white bar with a name and a cross.
+unsafe extern "system" fn bare(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    /// Two messages without a name: paint the title bar, paint the frame.
+    const WM_NCUAHDRAWCAPTION: u32 = 0xAE;
+    const WM_NCUAHDRAWFRAME: u32 = 0xAF;
+    match msg {
+        WM_STYLECHANGING if wp.0 as i32 == GWL_STYLE.0 => {
+            // SAFETY: with this message `lp` points to the two styles, and the new one may be changed.
+            let s = &mut *(lp.0 as *mut STYLESTRUCT);
+            s.styleNew = s.styleNew & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU).0 | WS_POPUP.0;
+            LRESULT(0)
+        }
+        WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
+        WM_NCACTIVATE => LRESULT(1),
+        _ => DefSubclassProc(w, msg, wp, lp),
+    }
+}
+
 /// Make `window` float over `owner`, see-through and never taking the keyboard. It begins invisible.
 pub fn float(window: isize, owner: isize) {
     let w = HWND(window as _);
@@ -91,8 +153,9 @@ pub fn float(window: isize, owner: isize) {
         for (what, value) in [(DWMWA_NCRENDERING_POLICY, 1), (DWMWA_WINDOW_CORNER_PREFERENCE, 1), (DWMWA_BORDER_COLOR, 0xFFFF_FFFEu32)] {
             let _ = DwmSetWindowAttribute(w, what, (&raw const value).cast(), 4);
         }
-        let style = GetWindowLongPtrW(w, GWL_STYLE) & !((WS_CAPTION | WS_THICKFRAME).0 as isize);
-        SetWindowLongPtrW(w, GWL_STYLE, style | WS_POPUP.0 as isize);
+        let _ = SetWindowSubclass(w, Some(bare), 1, 0);
+        SetWindowLongPtrW(w, GWL_STYLE, GetWindowLongPtrW(w, GWL_STYLE)); // `bare` takes the frame away
+        let _ = SetWindowPos(w, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         SetWindowLongPtrW(w, GWLP_HWNDPARENT, owner);
     }
     fade(window, 0);
@@ -138,6 +201,7 @@ pub struct Local {
     pub day: u16,
     pub hour: u16,
     pub minute: u16,
+    pub second: u16,
 }
 
 /// The date and time on the user's clock.
@@ -151,7 +215,7 @@ pub fn local(t: SystemTime) -> Local {
         FileTimeToSystemTime(&f, &mut utc).and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut here))
     };
     let s = if done.is_ok() { here } else { utc };
-    Local { year: s.wYear, month: s.wMonth.clamp(1, 12), day: s.wDay, hour: s.wHour, minute: s.wMinute }
+    Local { year: s.wYear, month: s.wMonth.clamp(1, 12), day: s.wDay, hour: s.wHour, minute: s.wMinute, second: s.wSecond }
 }
 
 #[cfg(test)]

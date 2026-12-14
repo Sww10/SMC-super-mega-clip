@@ -1,0 +1,10 @@
+Answers to reports. SMC reads this file and shows each person the answer to their own report.
+
+How to answer:
+  1. Copy the number of the report from Discord, for example #K7QM-2XWD.
+  2. Write it below on a line of its own, and the answer under it. Any language, as many lines as you like.
+  3. Commit the change. SMC shows it within two hours, or when the person opens "Report a problem".
+
+Everybody can read this file, so no names and nothing private in it.
+Answers older than two months can be removed.
+

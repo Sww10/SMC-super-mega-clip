@@ -1,0 +1,9 @@
+[package]
+name = "smc-draw"
+description = "Drawing on a picture: pens, arrows, text, hidden parts, undo, and strokes that become perfect shapes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

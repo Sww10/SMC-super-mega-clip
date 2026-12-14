@@ -1,56 +1,160 @@
 import { Theme } from "theme.slint";
-import { Icon, Title, Label, Hint, Caption, Button, Tile, SwitchRow, Dropdown } from "widgets.slint";
+import { Icon, PillBar, Title, Label, Hint, Caption, Button, Tile, SwitchRow, Dropdown, Glider, ScrollBar } from "widgets.slint";
 
-export struct ThemeTile { name: string, base: color, surface: color, accent: color, secondary: color }
+export struct ThemeTile { name: string, by: string, own: bool, base: [color], angle: float, side: [color], side-angle: float, surface: color, card: color, accent: color, secondary: color, ink: color }
 export struct Choice { title: string, sub: string, recommended: bool }
+export struct Replay { time: string, keys: string, on: bool }
 export struct Shortcut { title: string, sub: string, value: string }
 
 export global Setup {
     in-out property <bool> open;
+    in-out property <bool> aside; // not seen while a picture of the app is taken
+    in property <image> behind; in property <bool> has-behind;
+    in property <bool> intro; callback intro-done(); callback tour();
+    in property <string> engine; // what will record
     in property <bool> cancellable;
     in-out property <int> step;
     in property <[ThemeTile]> themes; in-out property <int> theme;
+    // themes other people made, to choose from right at the start
+    in-out property <int> look-tab; in property <[ThemeTile]> looks; in property <[int]> look-ids; in property <int> look-used: -1;
+    callback find-looks(); callback pick-look(int);
     in property <string> pc;
     in property <[Choice]> qualities; in-out property <int> quality;
     in-out property <int> capture; in-out property <bool> follow;
-    in property <[string]> lengths; in-out property <int> length;
+    in property <[Replay]> replays; in property <[string]> times; in property <string> replay-note;
+    callback switch-replay(int); callback replay-time(int, int);
     in property <[Shortcut]> shortcuts; in-out property <int> listening: -1; in property <string> problem;
     in-out property <bool> push-to-talk;
     in property <[string]> mics; in property <string> mic;
     in property <string> folder; in property <string> folder-problem;
     in-out property <bool> sort; in-out property <bool> sound;
     in-out property <bool> explorer; in-out property <bool> startup;
+    callback make-theme(int); // -1: a new one
     callback pick-theme(int); callback record(int); callback clear(int); callback stop-recording();
     callback pick-mic(int); callback browse(); callback finish(); callback cancel();
+}
+
+// One theme as a small window in its own colours.
+export component LookTile inherits Rectangle {
+    in property <ThemeTile> t; in property <bool> on; callback clicked(); callback edit();
+    property <length> wide: self.width;
+    border-radius: 12px; clip: true; background: Theme.run(t.base, t.angle);
+    Rectangle { x: 0; y: 0; width: wide * 0.26; height: parent.height; background: Theme.run(t.side, t.side-angle); }
+    Rectangle { x: 8px; y: 12px; width: wide * 0.26 - 16px; height: 4px; border-radius: 2px; background: t.ink.with-alpha(0.55); }
+    Rectangle { x: 8px; y: 22px; width: wide * 0.26 - 16px; height: 4px; border-radius: 2px; background: t.ink.with-alpha(0.25); }
+    Rectangle { x: 8px; y: 32px; width: wide * 0.26 - 16px; height: 4px; border-radius: 2px; background: t.ink.with-alpha(0.25); }
+    Rectangle { x: wide * 0.26 + 10px; y: 12px; width: wide * 0.74 - 20px; height: 26px; border-radius: 6px; background: t.accent; }
+    Rectangle { x: wide * 0.26 + 10px; y: 46px; width: wide * 0.37 - 14px; height: 18px; border-radius: 5px; background: t.card; }
+    Rectangle { x: wide * 0.63 + 4px; y: 46px; width: wide * 0.37 - 14px; height: 18px; border-radius: 5px; background: t.secondary; }
+    Text { x: wide * 0.26 + 10px; y: parent.height - (t.by != "" && !t.own ? 36px : 28px); width: wide * 0.74 - 14px; text: t.name; font-size: 12px; font-weight: 600; color: t.ink; overflow: elide; }
+    if t.by != "" && !t.own : Text { x: wide * 0.26 + 10px; y: parent.height - 20px; width: wide * 0.74 - 14px; text: "by " + t.by; font-size: 9px; color: t.ink.with-alpha(0.7); overflow: elide; }
+    Rectangle {
+        border-radius: 12px; border-width: on ? 3px : touch.has-hover ? 2px : 1px;
+        border-color: on ? Theme.accent : touch.has-hover ? Theme.text-secondary : Theme.border;
+    }
+    if on : Rectangle {
+        x: 8px; y: parent.height - 28px; width: 18px; height: 18px; border-radius: 9px; background: Theme.accent;
+        Icon { text: "\u{E73E}"; font-size: 10px; color: Theme.accent-text; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    if t.own : Rectangle {
+        x: parent.width - 31px; y: parent.height - 31px; width: 25px; height: 25px; border-radius: 13px; background: pen.has-hover ? Theme.accent-hover : Theme.accent;
+        Icon { text: "\u{E70F}"; font-size: 11px; color: Theme.accent-text; }
+        pen := TouchArea { mouse-cursor: pointer; clicked => { root.edit(); } }
+    }
+}
+
+// Every theme as a small window in its own colours.
+export component ThemeGrid inherits Rectangle {
+    callback picked(int);
+    property <int> across: 5; property <length> gap: 10px; in property <length> tall: 104px;
+    property <length> wide: (root.width - (across - 1) * gap) / across;
+    height: ceil((Setup.themes.length + 1) / across) * (tall + gap) - gap;
+    Rectangle {
+        x: 0; y: 0; width: wide; height: tall; border-radius: 12px; border-width: new.has-hover ? 2px : 1px; border-color: new.has-hover ? Theme.accent : Theme.border;
+        background: @linear-gradient(135deg, #ff4d6d 0%, #a855f7 35%, #3b82f6 65%, #2dd4bf 100%);
+        Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-radius: 10px; background: new.has-hover ? Theme.bg-hover : Theme.bg-elevated; animate background { duration: 140ms; } }
+        VerticalLayout {
+            alignment: center; spacing: 5px;
+            Icon { text: "\u{E790}"; font-size: 22px; color: Theme.accent-ink; }
+            Label { text: "Make your own"; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
+            Hint { text: "every color is yours"; font-size: 10px; horizontal-alignment: center; }
+        }
+        new := TouchArea { mouse-cursor: pointer; clicked => { Setup.make-theme(-1); } }
+    }
+    for t[i] in Setup.themes : LookTile {
+        x: mod(i + 1, across) * (wide + gap); y: floor((i + 1) / across) * (tall + gap); width: wide; height: tall;
+        t: t; on: Setup.theme == i; clicked => { root.picked(i); } edit => { Setup.make-theme(i); }
+    }
 }
 
 component Page inherits VerticalLayout {
     in property <string> title; in property <string> sub;
     spacing: 8px; alignment: start;
+    property <bool> here; init => { here = true; }
+    opacity: here ? 1 : 0; animate opacity { duration: 260ms; easing: ease-out; }
     Title { text: title; }
     Hint { text: sub; font-size: 12px; }
     Rectangle { height: 2px; }
     @children
 }
 
-component LookPage inherits Page {
-    title: "Pick your colour"; sub: "Choose the look of SMC. You can change it any time in Settings.";
-    HorizontalLayout {
-        spacing: 10px;
-        for t[i] in Setup.themes : Tile {
-            height: 150px; horizontal-stretch: 1; preferred-width: 100px; selected: Setup.theme == i;
-            clicked => { Setup.pick-theme(i); }
+// Where the themes below come from: two halves, and the light moves to the one that is chosen.
+component LookSwitch inherits Rectangle {
+    property <length> half: (self.width - 8px) / 2;
+    height: 54px; border-radius: 15px; background: Theme.bg-surface; border-width: 1px; border-color: Theme.border;
+    Rectangle { x: 4px + Setup.look-tab * half; y: 4px; width: half; height: parent.height - 8px; border-radius: 12px; background: Theme.accent; animate x { duration: 220ms; easing: ease-out; } }
+    for o[i] in [{ icon: "\u{E790}", name: "By SMC", sub: Setup.themes.length + " looks, or your own" }, { icon: "\u{E716}", name: "Community", sub: Setup.looks.length == 0 ? "made by people who use SMC" : Setup.looks.length + " made by people who use SMC" }] : Rectangle {
+        property <bool> on: Setup.look-tab == i; property <brush> ink: on ? Theme.accent-text : t.has-hover ? Theme.text-primary : Theme.text-secondary;
+        x: 4px + i * half; y: 4px; width: half; height: parent.height - 8px;
+        HorizontalLayout {
+            alignment: center; spacing: 11px;
+            Icon { text: o.icon; font-size: 19px; color: ink; }
             VerticalLayout {
-                padding: 12px; spacing: 10px;
-                Rectangle {
-                    background: t.base; border-radius: 8px; vertical-stretch: 1;
-                    Rectangle { x: 8px; y: 8px; width: 12px; height: parent.height - 16px; border-radius: 4px; background: t.surface; }
-                    Rectangle { x: 28px; y: 8px; width: parent.width - 36px; height: 22px; border-radius: 4px; background: t.accent; }
-                    Rectangle { x: 28px; y: 38px; width: (parent.width - 36px) * 0.6; height: 10px; border-radius: 4px; background: t.secondary; }
-                }
-                Label { text: t.name; horizontal-alignment: center; font-size: 12px; }
+                alignment: center; spacing: 1px;
+                Text { text: o.name; font-size: 13px; font-weight: 700; color: ink; }
+                Text { text: o.sub; font-size: 10px; color: ink; opacity: 0.8; }
             }
         }
+        t := TouchArea { mouse-cursor: pointer; clicked => { Setup.look-tab = i; } }
+    }
+}
+
+component LookPage inherits Page {
+    property <int> at: Setup.look-tab; changed at => { if (at == 1) { Setup.find-looks(); } }
+    title: "Welcome to SMC. Pick your look"; sub: "It changes at once, here and behind this window. Or make your own, color by color. You can change it any time in Settings.";
+    LookSwitch { }
+    if Setup.look-tab == 1 : Rectangle {
+        height: 428px; clip: true;
+        others := Glider {
+            property <int> across: 5; property <length> gap: 10px; property <length> tall: 104px;
+            property <length> full: ceil(Setup.looks.length / across) * (tall + gap) - gap;
+            property <length> wide: (self.width - (full > self.height ? 14px : 0px) - (across - 1) * gap) / across;
+            x: 0; y: 0; width: parent.width; height: parent.height; content-width: self.width; content-height: max(self.height, full);
+            for t[i] in Setup.looks : LookTile {
+                x: mod(i, others.across) * (others.wide + others.gap); y: floor(i / others.across) * (others.tall + others.gap); width: others.wide; height: others.tall;
+                t: t; on: Setup.look-used == Setup.look-ids[i]; clicked => { Setup.pick-look(Setup.look-ids[i]); }
+            }
+        }
+        ScrollBar { x: parent.width - 8px; y: 0; height: parent.height; content-y: others.content-y; jump(y) => { others.jump(y); } content-height: others.content-height; }
+    }
+    if Setup.look-tab == 0 : Rectangle {
+        height: 428px; clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height; content-width: self.width; content-height: grid.height;
+            grid := ThemeGrid { x: 0; y: 0; width: flick.width - (self.height > flick.height ? 14px : 0px); picked(i) => { Setup.pick-theme(i); } }
+        }
+        ScrollBar { x: parent.width - 8px; y: 0; height: parent.height; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+    }
+}
+
+component Note inherits Rectangle {
+    in property <string> icon; in property <string> text;
+    border-radius: 12px; background: Theme.soft-panel;
+    HorizontalLayout {
+        padding: 12px; padding-left: 16px; padding-right: 16px; spacing: 12px;
+        Icon { text: icon; font-size: 16px; color: Theme.panel-ink; }
+        Text { text: root.text; font-size: 12px; color: Theme.text-primary; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
     }
 }
 
@@ -62,7 +166,7 @@ component QualityPage inherits Page {
         HorizontalLayout {
             padding-left: 18px; padding-right: 18px; spacing: 14px;
             Icon { text: Setup.quality == i ? "\u{E73E}" : "\u{EA3A}"; font-size: 14px; width: 18px;
-                   color: Setup.quality == i ? Theme.accent : Theme.text-secondary; }
+                   color: Setup.quality == i ? Theme.panel-ink : Theme.text-secondary; }
             VerticalLayout {
                 alignment: center; spacing: 2px; horizontal-stretch: 1;
                 Label { text: q.title; }
@@ -73,6 +177,36 @@ component QualityPage inherits Page {
                 Rectangle {
                     height: 22px; width: r.preferred-width + 20px; border-radius: 11px; background: Theme.accent;
                     r := Text { text: "Recommended"; font-size: 10px; font-weight: 700; color: Theme.accent-text; }
+                }
+            }
+        }
+    }
+    Note { icon: "\u{E9E9}"; text: Setup.engine; }
+}
+
+// One replay button: a click turns it on or off, the small arrow changes its length.
+component ReplayTile inherits Rectangle {
+    in property <Replay> data; in property <int> at;
+    height: 104px;
+    Tile { width: 100%; height: 100%; selected: data.on; clicked => { Setup.switch-replay(at); } }
+    Icon { x: 12px; y: 12px; text: data.on ? "\u{E73E}" : "\u{EA3A}"; font-size: 12px; color: data.on ? Theme.panel-ink : Theme.text-secondary; }
+    Text { y: 28px; text: data.time; font-size: 24px; font-weight: 700; color: data.on ? Theme.text-primary : Theme.text-secondary; }
+    Text { y: 66px; text: data.on ? (data.keys == "" ? "no key yet" : data.keys) : "off"; font-size: 12px; font-weight: 600; color: data.on ? Theme.panel-ink : Theme.text-secondary; }
+    Rectangle {
+        x: parent.width - 34px; y: 6px; width: 28px; height: 24px; border-radius: 7px; background: t.has-hover ? Theme.bg-hover : transparent;
+        Icon { text: "\u{E70D}"; font-size: 10px; color: Theme.text-primary; }
+        t := TouchArea { mouse-cursor: pointer; clicked => { popup.show(); } }
+    }
+    popup := PopupWindow {
+        x: parent.width - 96px; y: 32px - self.height / 2; width: 92px; height: Setup.times.length * 26px + 8px;
+        Rectangle {
+            background: Theme.bg-elevated; border-radius: 9px; border-width: 1px; border-color: Theme.border;
+            VerticalLayout {
+                padding: 4px;
+                for q[i] in Setup.times : Rectangle {
+                    height: 26px; border-radius: 5px; background: pick.has-hover ? Theme.bg-hover : transparent;
+                    Label { x: 12px; text: q; font-size: 12px; color: q == data.time ? Theme.accent-ink : Theme.text-primary; }
+                    pick := TouchArea { mouse-cursor: pointer; clicked => { Setup.replay-time(at, i); } }
                 }
             }
         }
@@ -102,19 +236,16 @@ component RecordPage inherits Page {
         title: "Follow the mouse between screens"; enabled: Setup.capture != 2; checked <=> Setup.follow;
         sub: Setup.capture == 2 ? "Not used with Game Only" : "With two screens or more: the one your mouse is on is recorded";
     }
-    Caption { text: "INSTANT REPLAY: HOW FAR BACK A CLIP GOES"; }
+    Caption { text: "INSTANT REPLAY: PRESS A KEY, AND THE LAST MOMENTS ARE A CLIP"; }
     HorizontalLayout {
-        spacing: 8px;
-        for l[i] in Setup.lengths : Tile {
-            height: 40px; horizontal-stretch: 1; preferred-width: 60px; border-radius: 20px; selected: Setup.length == i;
-            clicked => { Setup.length = i; }
-            Label { text: l; }
-        }
+        spacing: 10px;
+        for r[i] in Setup.replays : ReplayTile { horizontal-stretch: 1; preferred-width: 60px; data: r; at: i; }
     }
+    Note { icon: "\u{E777}"; text: Setup.replay-note; }
 }
 
 component ControlsPage inherits Page {
-    title: "Your shortcuts"; sub: "Press a key combination while you play. No need to open SMC.";
+    title: "Your shortcuts"; sub: "They work while you play. Click one to change it.";
     for s[i] in Setup.shortcuts : HorizontalLayout {
         spacing: 8px; height: 40px;
         VerticalLayout {
@@ -137,8 +268,8 @@ component ControlsPage inherits Page {
         }
     }
     Text { text: Setup.problem; height: 14px; font-size: 11px; font-weight: 600; color: Theme.danger; }
-    SwitchRow { title: "Record my mic only while I hold the key"; sub: Setup.shortcuts[2].value == "" ? "Set a push-to-talk key first" : "";
-                enabled: Setup.shortcuts[2].value != ""; checked <=> Setup.push-to-talk; }
+    SwitchRow { title: "Record my mic only while I hold the key"; sub: Setup.shortcuts[4].value == "" ? "Set a push-to-talk key first" : "";
+                enabled: Setup.shortcuts[4].value != ""; checked <=> Setup.push-to-talk; }
     Caption { text: "MICROPHONE"; }
     Dropdown { up: true; options: Setup.mics; value: Setup.mic; picked(i) => { Setup.pick-mic(i); } }
 }
@@ -158,13 +289,32 @@ component FinishPage inherits Page {
     Text { text: Setup.folder-problem; height: 14px; font-size: 11px; font-weight: 600; color: Theme.danger; }
     SwitchRow { title: "Name and sort clips by game"; sub: "Detects the game, even in full screen"; checked <=> Setup.sort; }
     SwitchRow { title: "Save sound"; sub: "A subtle chime when a clip is saved"; checked <=> Setup.sound; }
-    SwitchRow { title: "“Play in SMC” in the right-click menu"; sub: "Open any video fullscreen from Explorer"; checked <=> Setup.explorer; }
-    SwitchRow { title: "Start with Windows"; sub: "Runs quietly in the system tray"; checked <=> Setup.startup; }
+    Rectangle {
+        border-radius: 16px; border-width: 2px; border-color: Theme.accent; background: Theme.soft-panel;
+        VerticalLayout {
+            padding: 16px; padding-left: 18px; padding-right: 18px; spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout { alignment: center; Rectangle { width: 38px; height: 38px; border-radius: 12px; background: Theme.accent; Icon { text: "\u{E945}"; font-size: 18px; color: Theme.accent-text; } } }
+                VerticalLayout {
+                    alignment: center; spacing: 3px; horizontal-stretch: 1;
+                    Label { text: "Leave these on, and no moment gets lost"; font-size: 15px; font-weight: 700; }
+                    Text { text: "The best clip is the one you did not expect. SMC starts with your PC and waits quietly beside the clock, so every game is ready to be saved, and you never have to remember to open it."; font-size: 11px; color: Theme.text-primary; wrap: word-wrap; }
+                }
+                VerticalLayout { alignment: start; Rectangle { height: 22px; width: good.preferred-width + 20px; border-radius: 11px; background: Theme.accent; good := Text { text: "Recommended"; font-size: 10px; font-weight: 700; color: Theme.accent-text; } } }
+            }
+            SwitchRow { title: "Start with Windows"; sub: "Ready before your first game. Light: it records with your graphics card, not your processor"; checked <=> Setup.startup; }
+            SwitchRow { title: "“Play in SMC” in the right-click menu"; sub: "Any video, in full screen, straight from Explorer"; checked <=> Setup.explorer; }
+        }
+    }
 }
 
 export component Wizard inherits Rectangle {
     Rectangle {
-        width: min(820px, root.width - 48px); height: min(600px, root.height - 24px);
+        width: min(820px, root.width - 48px); height: min(680px, root.height - 24px);
+        drop-shadow-blur: 40px; drop-shadow-offset-y: 14px; drop-shadow-color: Theme.shadow;
+        property <bool> here; init => { here = true; }
+        y: (parent.height - self.height) / 2 + (here ? 0px : 26px); opacity: here ? 1 : 0; animate y, opacity { duration: 420ms; easing: ease-out; }
         border-radius: 18px; border-width: 1px; border-color: Theme.border; background: Theme.bg-surface;
         VerticalLayout {
             padding: 24px; spacing: 14px;

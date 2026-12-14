@@ -38,7 +38,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match step {
                     0 => setup.invoke_pick_theme(3),
                     1 => setup.set_quality(0),
-                    2 => setup.set_length(4),
                     _ => {}
                 }
                 if step < 4 {
@@ -85,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             14..=18 => {
                 shot(&format!("settings{}", step - 14));
-                ui.global::<Prefs>().invoke_open_tab((step - 13).min(4));
+                ui.global::<Prefs>().invoke_open_tab((step - 13).min(5));
                 if step == 18 {
                     ui.invoke_go(2);
                 }
@@ -110,8 +109,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             21 => {
                 shot("stats");
-                ui.global::<Usage>().invoke_pick_range(1);
-                ui.global::<Usage>().set_cleaning(true);
+                ui.global::<Usage>().invoke_pick_view(2);
+                ui.global::<Usage>().invoke_open_report();
             }
             22 => {
                 shot("stats30");
@@ -124,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     app.run(false)?;
     let s = smc_store::Settings::load(&file).settings;
-    assert_eq!((s.theme_id.as_str(), s.quality_preset.as_str()), (smc_core::theme::themes()[3].id, "balanced"));
+    assert_eq!((s.theme_id.as_str(), s.quality_preset.as_str()), (smc_core::theme::themes()[3].id.as_str(), "balanced"));
     assert_eq!((s.audio_levels[2].percent, s.replay_slots[1].seconds), (40, 70));
     assert_eq!((s.share_service.as_str(), s.discord_webhook.as_str()), ("catbox", ""), "a wrong webhook is refused");
     assert_eq!((s.replay_seconds, s.setup_completed), (601, true));

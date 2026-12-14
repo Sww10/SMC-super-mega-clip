@@ -7,6 +7,10 @@ pub type DayNo = i64;
 
 /// Older days are forgotten.
 const KEEP_DAYS: i64 = 400;
+const KEEP_STORY: i64 = 60;
+const MOST_SPANS: usize = 300;
+/// Away for more minutes than this is a break.
+const BREAK: i64 = 5;
 /// Programs that belong to Windows, or are us.
 pub const SYSTEM: [&str; 8] = [
     "Desktop", "File Explorer", "Lock screen", "SMC", "Start menu", "Windows Search", "Windows Shell", "Windows app",
@@ -43,11 +47,42 @@ pub struct Day {
     pub recording: u64,
     pub games: BTreeMap<String, u64>,
     pub apps: BTreeMap<String, u64>,
+    /// Seconds in games and in other programs, for each hour. All 0 for days of older versions.
+    pub hours: [[u64; 2]; 24],
+    /// What followed what. Forgotten earlier than the rest.
+    pub story: Vec<Span>,
+    /// The longest time without a break, in minutes, and how many breaks there were.
+    pub longest: u64,
+    pub breaks: u64,
+}
+
+/// One program for a while, from and to a minute of the day.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub from: u16,
+    pub to: u16,
+    pub game: bool,
+    pub name: String,
+}
+
+/// A day and the minute in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    pub day: DayNo,
+    pub minute: u16,
+}
+
+impl Moment {
+    fn total(self) -> i64 {
+        self.day * 1440 + i64::from(self.minute)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub days: BTreeMap<DayNo, Day>,
+    /// Since when the user sits here without a break, and when they were last seen.
+    pub run: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +90,7 @@ pub struct Bar {
     pub day: DayNo,
     pub label: String,
     pub pc: u64,
+    pub games: u64,
 }
 
 /// Everything about the last so many days. Lists: most used first.
@@ -72,12 +108,74 @@ pub struct Summary {
 
 impl Stats {
     /// `secs` more in front of `name`.
-    pub fn add(&mut self, today: DayNo, secs: u64, name: &str, is_game: bool, recording: bool) {
-        self.days.retain(|d, _| *d > today - KEEP_DAYS);
-        let day = self.days.entry(today).or_default();
+    pub fn add(&mut self, now: Moment, secs: u64, name: &str, is_game: bool, recording: bool) {
+        self.days.retain(|d, _| *d > now.day - KEEP_DAYS);
+        self.days.range_mut(..=now.day - KEEP_STORY).for_each(|(_, d)| d.story.clear());
+        let t = now.total();
+        let rested = self.run.is_none_or(|(_, last)| t - last > BREAK || t < last);
+        let from = if rested { t } else { self.run.map_or(t, |r| r.0) };
+        self.run = Some((from, t));
+        let day = self.days.entry(now.day).or_default();
+        day.breaks += u64::from(rested && day.pc > 0);
+        day.longest = day.longest.max((t - from) as u64);
+        day.hours[usize::from(now.minute / 60).min(23)][usize::from(!is_game)] += secs;
+        if !SYSTEM.contains(&name) {
+            day.tell(now.minute, name, is_game);
+        }
         day.pc += secs;
         day.recording += if recording { secs } else { 0 };
         *if is_game { &mut day.games } else { &mut day.apps }.entry(name.to_string()).or_default() += secs;
+    }
+
+    /// Minutes at the PC without a break until now.
+    pub fn sitting(&self, now: Moment) -> i64 {
+        self.run.filter(|(_, last)| now.total() - last <= BREAK).map_or(0, |(from, last)| last - from)
+    }
+
+    /// How long one program was used on each of the last days, the newest at the end.
+    pub fn history(&self, name: &str, today: DayNo, days: i64) -> Vec<(DayNo, u64)> {
+        let on = |d: &Day| d.games.get(name).or(d.apps.get(name)).copied().unwrap_or(0);
+        (today - days + 1..=today).map(|d| (d, self.days.get(&d).map_or(0, on))).collect()
+    }
+
+    /// The week that began on this Sunday, if there is something to say about it.
+    pub fn report(&self, sunday: DayNo) -> Option<Report> {
+        let s = self.summary(sunday + 6, 7);
+        if s.pc < 600 {
+            return None;
+        }
+        let mut hours = [0u64; 24];
+        let (mut longest, mut used, mut weekend) = (0, 0, 0);
+        for (no, d) in self.days.range(sunday..sunday + 7) {
+            d.hours.iter().zip(&mut hours).for_each(|(h, sum)| *sum += h[0] + h[1]);
+            longest = longest.max(d.longest);
+            used += usize::from(d.pc > 0);
+            weekend += if matches!(weekday(*no), "Fri" | "Sat") { d.pc } else { 0 };
+        }
+        let counted = hours.iter().sum::<u64>().max(1);
+        let part = |of: &[usize]| of.iter().map(|h| hours[*h]).sum::<u64>() as f64 / counted as f64;
+        let peak = (0..24).filter(|h| hours[*h] > 0).max_by_key(|h| hours[*h]);
+        let games: u64 = s.games.iter().map(|g| g.1).sum();
+        let title = if games * 10 > s.pc * 6 {
+            ("The Player", "Most of your week was play")
+        } else if part(&[22, 23, 0, 1, 2, 3]) > 0.38 {
+            ("The Night Owl", "Your PC is busiest when others sleep")
+        } else if part(&[5, 6, 7, 8, 9, 10]) > 0.38 {
+            ("The Early Bird", "You get things done before noon")
+        } else if longest >= 240 {
+            ("The Marathon Runner", "Once you sit down, you stay")
+        } else if weekend * 2 > s.pc {
+            ("The Weekend Hero", "Friday and Saturday are yours")
+        } else if s.apps.len() >= 14 {
+            ("The Explorer", "A little of everything, every day")
+        } else {
+            ("The All-Rounder", "Work, play and breaks, well mixed")
+        };
+        let best = s.bars.iter().max_by_key(|b| b.pc).map(|b| (b.day, b.pc))?;
+        let mut top: Vec<(String, u64, bool)> = s.games.iter().map(|(n, t)| (n.clone(), *t, true)).collect();
+        top.extend(s.apps.iter().map(|(n, t)| (n.clone(), *t, false)));
+        top.sort_by_key(|t| std::cmp::Reverse(t.1));
+        Some(Report { title, games, best, longest, used, peak, top, week: s })
     }
 
     pub fn summary(&self, today: DayNo, days: i64) -> Summary {
@@ -91,7 +189,7 @@ impl Stats {
                 (_, true) => weekday(day).into(),
                 _ => date(day).2.to_string(),
             };
-            s.bars.push(Bar { day, label, pc: d.pc });
+            s.bars.push(Bar { day, label, pc: d.pc, games: d.games.values().sum() });
             s.pc += d.pc;
             s.recording += d.recording;
             for (from, to) in [(&d.games, &mut games), (&d.apps, &mut apps)] {
@@ -113,6 +211,51 @@ impl Stats {
         (s.system, s.apps) = sorted(apps).into_iter().partition(|(n, _)| SYSTEM.contains(&n.as_str()));
         s
     }
+}
+
+impl Day {
+    /// The user is in this program now.
+    fn tell(&mut self, minute: u16, name: &str, game: bool) {
+        // A glance at something else does not split the story.
+        if self.story.last().is_some_and(|s| s.name != name && s.to == s.from && minute <= s.to + 1) {
+            self.story.pop();
+        }
+        let full = self.story.len() >= MOST_SPANS;
+        match self.story.last_mut() {
+            Some(s) if s.name == name && minute <= s.to + 5 && minute >= s.from => s.to = s.to.max(minute),
+            _ if full => {}
+            _ => self.story.push(Span { from: minute, to: minute, game, name: name.into() }),
+        }
+    }
+
+    /// The first and the last hour something was done in.
+    pub fn awake(&self) -> Option<(usize, usize)> {
+        let on = |h: &usize| self.hours[*h] != [0, 0];
+        Some(((0..24).find(on)?, (0..24).rev().find(on)?))
+    }
+}
+
+/// What a week was like.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub title: (&'static str, &'static str),
+    pub games: u64,
+    /// The day with the most, and how long that was.
+    pub best: (DayNo, u64),
+    /// Minutes without a break.
+    pub longest: u64,
+    /// Days with the PC on.
+    pub used: usize,
+    /// The busiest hour; unknown for older weeks.
+    pub peak: Option<usize>,
+    /// Games and programs, most used first: name, seconds, is a game.
+    pub top: Vec<(String, u64, bool)>,
+    pub week: Summary,
+}
+
+/// The Sunday at or before this day.
+pub fn sunday(day: DayNo) -> DayNo {
+    day - (day + 4).rem_euclid(7)
 }
 
 impl Summary {
@@ -163,7 +306,7 @@ pub fn date(day: DayNo) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-fn weekday(day: DayNo) -> &'static str {
+pub fn weekday(day: DayNo) -> &'static str {
     ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][day.rem_euclid(7) as usize]
 }
 
@@ -183,10 +326,11 @@ mod tests {
     fn a_week_in_numbers() {
         let today = day_no(2026, 12, 12);
         let mut s = Stats::default();
-        s.add(today - 13, 100, "Discord", false, false);
-        s.add(today - 1, 50, "Cuphead", true, true);
-        s.add(today, 70, &app_name("chrome.exe"), false, false);
-        s.add(today, 30, &app_name("explorer.exe"), false, false);
+        let at = |day, minute| Moment { day, minute };
+        s.add(at(today - 13, 5), 100, "Discord", false, false);
+        s.add(at(today - 1, 600), 50, "Cuphead", true, true);
+        s.add(at(today, 60), 70, &app_name("chrome.exe"), false, false);
+        s.add(at(today, 61), 30, &app_name("explorer.exe"), false, false);
         let w = s.summary(today, 7);
         assert_eq!((w.pc, w.recording, w.before, w.bars.len()), (150, 50, 100, 7));
         assert_eq!((w.bars[6].label.as_str(), w.bars[5].label.as_str(), w.bars[5].pc), ("Today", "Fri", 50));
@@ -195,8 +339,33 @@ mod tests {
         assert_eq!(w.system, [("File Explorer".to_string(), 30)]);
         assert_eq!(w.change(), "+50% vs the 7 days before");
         assert_eq!(s.summary(today, 30).change(), "");
-        s.add(today + 500, 1, "x", false, false);
+        s.add(at(today + 500, 0), 1, "x", false, false);
         assert_eq!(s.days.len(), 1);
+    }
+
+    #[test]
+    fn a_day_tells_its_story() {
+        let day = day_no(2026, 12, 13);
+        assert_eq!((weekday(day), sunday(day), sunday(day + 6), sunday(day - 1)), ("Sun", day, day, day - 7));
+        let mut s = Stats::default();
+        let mut see = |minutes: std::ops::Range<u16>, name: &str, game| {
+            minutes.for_each(|minute| s.add(Moment { day, minute }, 60, name, game, false));
+        };
+        see(600..660, "Cuphead", true);
+        see(660..661, "Discord", false); // a glance
+        see(661..700, "Cuphead", true);
+        see(700..720, "Discord", false);
+        see(800..830, "Cuphead", true); // after a break
+        let d = &s.days[&day];
+        let story: Vec<_> = d.story.iter().map(|x| (x.from, x.to, x.name.as_str())).collect();
+        assert_eq!(story, [(600, 699, "Cuphead"), (700, 719, "Discord"), (800, 829, "Cuphead")]);
+        assert_eq!((d.longest, d.breaks, d.awake()), (119, 1, Some((10, 13))));
+        assert_eq!(d.hours[11], [39 * 60, 21 * 60]);
+        assert_eq!((s.sitting(Moment { day, minute: 831 }), s.sitting(Moment { day, minute: 850 })), (29, 0));
+        assert_eq!(s.history("Cuphead", day, 2), [(day - 1, 0), (day, 129 * 60)]);
+        let r = s.report(day).unwrap();
+        assert_eq!((r.title.0, r.best.0, r.peak, r.used, r.top[0].0.as_str()), ("The Player", day, Some(11), 1, "Cuphead"));
+        assert_eq!(s.report(day - 7), None);
     }
 
     #[test]

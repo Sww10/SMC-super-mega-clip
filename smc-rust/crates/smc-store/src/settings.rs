@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use smc_core::config::{CaptureMode, Config, Custom, Encoder, Level, MicDevice, MicMode};
+use smc_core::hotkey::find_clash;
 use smc_core::replay::{self, Slot};
 use smc_json::{parse, to_string_pretty, Value};
 
@@ -47,6 +48,20 @@ pub struct Settings {
     pub hotkey_copy_clip: String,
     pub hotkey_mic_mute: String,
     pub hotkey_follow_mouse: String,
+    /// Screenshots: the whole screen, and a part the user chooses.
+    pub hotkey_shot: String,
+    pub hotkey_shot_area: String,
+    pub hotkey_last_shot: String,
+    pub hotkey_draw_shot: String,
+    pub hotkey_to_phone: String,
+    /// The most important keys are shown when a game starts.
+    pub game_hello: bool,
+    /// A new screenshot is also copied, ready to be sent.
+    pub copy_shots: bool,
+    /// Print Screen and Win + Shift + S take a screenshot with SMC, not with Windows.
+    pub windows_shots: bool,
+    /// Pictures of any kind on this PC belong to the page too.
+    pub find_pictures: bool,
     /// Names in the Gallery the user moved to Desktop, and those SMC took for programs.
     pub not_games: Vec<String>,
     pub are_games: Vec<String>,
@@ -63,6 +78,9 @@ pub struct Settings {
     pub track_pc_time: bool,
     pub clips_import_mode: String,
     pub imported_clips: Vec<String>,
+    /// Pictures the user added, and folders of pictures. They stay where they are.
+    pub added_pictures: Vec<String>,
+    pub picture_folders: Vec<String>,
     pub gdrive_folder_name: String,
     pub gdrive_auto_upload: bool,
     pub gdrive_delete_after_upload: bool,
@@ -90,6 +108,45 @@ pub struct Settings {
     /// it. New in this version.
     pub first_use: i64,
     pub rated: bool,
+    /// The folders of games that older versions had put in the Gallery are taken out.
+    pub games_sorted_out: bool,
+    /// Record with SMC's own engine; off: with OBS.
+    pub own_engine: bool,
+    /// How big the pictures on the Screenshots page are, 0 to 3.
+    pub shot_size: i64,
+    /// The user's own themes, each as its code.
+    pub own_themes: Vec<String>,
+    /// Colours for drawing, as "#RRGGBB".
+    pub draw_colors: Vec<String>,
+    /// The user's lists of clips: what each is called, and what is in it.
+    pub lists: Vec<(String, Vec<String>)>,
+    /// Those that stand in the menu of every clip.
+    pub pinned_lists: Vec<String>,
+    /// Deleted clips do not go to the Recycle Bin first.
+    pub delete_forever: bool,
+    /// Themes of other people the user took, each as "id|code".
+    pub taken_themes: Vec<String>,
+    /// The user's own themes everybody can see, each as "own id|id on the server".
+    pub shared_themes: Vec<String>,
+    /// How long a program may be used in a day: "name|minutes".
+    pub app_limits: Vec<String>,
+    /// Minutes at the PC after which SMC says it is time for a break; 0: never.
+    pub rest_after: i64,
+    /// The Sunday whose report was shown, as the number of the day.
+    pub last_report: i64,
+    /// Tells two votes for a theme apart; says nothing about who it is.
+    pub voter: String,
+    /// The receiving app on the phone, "192.168.1.5:5050"; clips go straight there.
+    pub phone_app: String,
+    /// Clips go there, and not to the page of SMC on the phone.
+    pub phone_other: bool,
+    /// What the address for the phone ends with, so that nobody else in the network finds it.
+    pub phone_key: String,
+    /// The phone may come in even when nothing is being sent; and Windows lets it through.
+    pub phone_stays: bool,
+    pub phone_allowed: bool,
+    /// What is copied on this PC can be seen on the phone.
+    pub phone_clip: bool,
     /// Keys this version does not know (kept so nothing is lost on save).
     pub extra: Vec<(String, Value)>,
 }
@@ -109,9 +166,9 @@ impl Default for Settings {
             capture_mode: "auto".into(),
             quality_preset: "balanced".into(),
             quality_custom: Custom::default(),
-            replay_seconds: 60,
+            replay_seconds: 601,
             settings_version: SETTINGS_VERSION,
-            replay_slots: replay::normalize(vec![]),
+            replay_slots: replay::usual(),
             mic_mode: "always".into(),
             hotkey_mic_ptt: String::new(),
             hotkey_mic_mode: String::new(),
@@ -127,6 +184,15 @@ impl Default for Settings {
             hotkey_copy_clip: String::new(),
             hotkey_mic_mute: String::new(),
             hotkey_follow_mouse: String::new(),
+            hotkey_shot: "alt+x".into(),
+            hotkey_shot_area: "alt+c".into(),
+            hotkey_last_shot: String::new(),
+            hotkey_draw_shot: String::new(),
+            hotkey_to_phone: String::new(),
+            game_hello: true,
+            copy_shots: true,
+            windows_shots: true,
+            find_pictures: false,
             not_games: vec![],
             are_games: vec![],
             auto_sort_by_game: true,
@@ -140,6 +206,8 @@ impl Default for Settings {
             track_pc_time: true,
             clips_import_mode: String::new(),
             imported_clips: vec![],
+            added_pictures: vec![],
+            picture_folders: vec![],
             gdrive_folder_name: "SMC".into(),
             gdrive_auto_upload: false,
             gdrive_delete_after_upload: false,
@@ -166,6 +234,26 @@ impl Default for Settings {
             discord_webhook: String::new(),
             first_use: 0,
             rated: false,
+            games_sorted_out: false,
+            own_engine: true,
+            shot_size: 1,
+            own_themes: vec![],
+            draw_colors: vec![],
+            lists: vec![],
+            pinned_lists: vec![],
+            shared_themes: vec![],
+            app_limits: vec![],
+            rest_after: 0,
+            last_report: 0,
+            phone_other: false,
+            delete_forever: false,
+            taken_themes: vec![],
+            voter: String::new(),
+            phone_app: String::new(),
+            phone_key: String::new(),
+            phone_stays: false,
+            phone_allowed: false,
+            phone_clip: false,
             extra: vec![],
         }
     }
@@ -214,14 +302,17 @@ const KNOWN: &[&str] = &[
     "replay_seconds", "settings_version", "replay_slots", "mic_mode", "hotkey_mic_ptt",
     "hotkey_mic_mode", "library_folders", "library_scan_on_start", "open_files_with_smc",
     "hotkey_overlay", "hotkey_replay", "hotkey_record", "hotkey_replay_toggle", "hotkey_marker",
-    "hotkey_last_clip", "hotkey_copy_clip", "hotkey_mic_mute", "hotkey_follow_mouse", "not_games", "are_games",
+    "hotkey_last_clip", "hotkey_copy_clip", "hotkey_mic_mute", "hotkey_follow_mouse", "hotkey_shot", "hotkey_shot_area",
+    "hotkey_last_shot", "hotkey_draw_shot", "hotkey_to_phone", "game_hello", "copy_shots", "windows_shots", "find_pictures", "not_games", "are_games",
     "auto_sort_by_game", "toast_notifications", "quiet_sound", "ui_sounds", "hover_preview", "scrub_sound", "mpc_fullscreen",
-    "follow_mouse_monitor", "track_pc_time", "clips_import_mode", "imported_clips",
+    "follow_mouse_monitor", "track_pc_time", "clips_import_mode", "imported_clips", "added_pictures", "picture_folders",
     "gdrive_folder_name", "gdrive_auto_upload", "gdrive_delete_after_upload",
     "gdrive_local_sync_dir", "update_manifest_url", "run_on_startup", "clips_per_page",
     "favorites", "auto_cleanup_gb", "track_labels", "theme_id", "mic_noise_suppression",
     "audio_mode", "audio_mic_device", "audio_game_exe", "audio_exclude_exes",
-    "audio_levels", "share_service", "discord_webhook", "first_use", "rated",
+    "audio_levels", "share_service", "discord_webhook", "first_use", "rated", "games_sorted_out", "own_engine", "shot_size",
+    "own_themes", "draw_colors", "lists", "delete_forever", "taken_themes", "voter", "phone_app", "phone_key", "phone_stays", "phone_allowed",
+    "pinned_lists", "shared_themes", "app_limits", "rest_after", "last_report", "phone_other", "phone_clip",
 ];
 
 impl Settings {
@@ -261,6 +352,15 @@ impl Settings {
         rd_str(root, "hotkey_copy_clip", &mut s.hotkey_copy_clip);
         rd_str(root, "hotkey_mic_mute", &mut s.hotkey_mic_mute);
         rd_str(root, "hotkey_follow_mouse", &mut s.hotkey_follow_mouse);
+        rd_str(root, "hotkey_shot", &mut s.hotkey_shot);
+        rd_str(root, "hotkey_shot_area", &mut s.hotkey_shot_area);
+        rd_str(root, "hotkey_last_shot", &mut s.hotkey_last_shot);
+        rd_str(root, "hotkey_draw_shot", &mut s.hotkey_draw_shot);
+        rd_str(root, "hotkey_to_phone", &mut s.hotkey_to_phone);
+        rd_bool(root, "game_hello", &mut s.game_hello);
+        rd_bool(root, "copy_shots", &mut s.copy_shots);
+        rd_bool(root, "windows_shots", &mut s.windows_shots);
+        rd_bool(root, "find_pictures", &mut s.find_pictures);
         rd_strs(root, "not_games", &mut s.not_games);
         rd_strs(root, "are_games", &mut s.are_games);
         rd_bool(root, "auto_sort_by_game", &mut s.auto_sort_by_game);
@@ -274,6 +374,8 @@ impl Settings {
         rd_bool(root, "track_pc_time", &mut s.track_pc_time);
         rd_str(root, "clips_import_mode", &mut s.clips_import_mode);
         rd_strs(root, "imported_clips", &mut s.imported_clips);
+        rd_strs(root, "added_pictures", &mut s.added_pictures);
+        rd_strs(root, "picture_folders", &mut s.picture_folders);
         rd_str(root, "gdrive_folder_name", &mut s.gdrive_folder_name);
         rd_bool(root, "gdrive_auto_upload", &mut s.gdrive_auto_upload);
         rd_bool(root, "gdrive_delete_after_upload", &mut s.gdrive_delete_after_upload);
@@ -292,6 +394,33 @@ impl Settings {
         rd_str(root, "share_service", &mut s.share_service);
         rd_str(root, "discord_webhook", &mut s.discord_webhook);
         rd_i64(root, "first_use", &mut s.first_use);
+        rd_bool(root, "games_sorted_out", &mut s.games_sorted_out);
+        rd_bool(root, "own_engine", &mut s.own_engine);
+        rd_i64(root, "shot_size", &mut s.shot_size);
+        rd_strs(root, "own_themes", &mut s.own_themes);
+        rd_strs(root, "draw_colors", &mut s.draw_colors);
+        rd_bool(root, "delete_forever", &mut s.delete_forever);
+        rd_strs(root, "taken_themes", &mut s.taken_themes);
+        rd_str(root, "voter", &mut s.voter);
+        rd_str(root, "phone_app", &mut s.phone_app);
+        for l in root.get("lists").and_then(Value::as_arr).unwrap_or_default() {
+            let mut one = (String::new(), vec![]);
+            rd_str(l, "name", &mut one.0);
+            rd_strs(l, "clips", &mut one.1);
+            if !one.0.trim().is_empty() {
+                s.lists.push(one);
+            }
+        }
+        rd_strs(root, "pinned_lists", &mut s.pinned_lists);
+        rd_strs(root, "shared_themes", &mut s.shared_themes);
+        rd_strs(root, "app_limits", &mut s.app_limits);
+        rd_i64(root, "rest_after", &mut s.rest_after);
+        rd_i64(root, "last_report", &mut s.last_report);
+        rd_bool(root, "phone_other", &mut s.phone_other);
+        rd_str(root, "phone_key", &mut s.phone_key);
+        rd_bool(root, "phone_stays", &mut s.phone_stays);
+        rd_bool(root, "phone_allowed", &mut s.phone_allowed);
+        rd_bool(root, "phone_clip", &mut s.phone_clip);
         rd_bool(root, "rated", &mut s.rated);
         if let Some(v) = root.get("quality_custom") {
             let n = |k: &str, usual: u32| v.get(k).and_then(Value::as_i64).and_then(|n| n.try_into().ok()).unwrap_or(usual);
@@ -345,6 +474,17 @@ impl Settings {
             s.settings_version = SETTINGS_VERSION;
         }
         s.replay_slots = replay::normalize(std::mem::take(&mut s.replay_slots));
+        // A file from before screenshots: their usual keys must not take over what the user chose.
+        let taken: Vec<String> = [
+            &s.hotkey_overlay, &s.hotkey_record, &s.hotkey_replay_toggle, &s.hotkey_marker, &s.hotkey_last_clip,
+            &s.hotkey_copy_clip, &s.hotkey_mic_mute, &s.hotkey_follow_mouse, &s.hotkey_mic_ptt, &s.hotkey_mic_mode,
+        ].into_iter().chain(s.replay_slots.iter().map(|x| &x.hotkey)).cloned().collect();
+        let others: Vec<(&str, &str)> = taken.iter().map(|k| ("", k.as_str())).collect();
+        for (key, keys) in [("hotkey_shot", &mut s.hotkey_shot), ("hotkey_shot_area", &mut s.hotkey_shot_area)] {
+            if root.get(key).is_none() && find_clash(&others, keys).is_some() {
+                keys.clear();
+            }
+        }
         if s.mic_mode != "always" && s.mic_mode != "ptt" {
             s.mic_mode = "always".into();
         }
@@ -426,6 +566,15 @@ impl Settings {
             ("hotkey_copy_clip".into(), st(&self.hotkey_copy_clip)),
             ("hotkey_mic_mute".into(), st(&self.hotkey_mic_mute)),
             ("hotkey_follow_mouse".into(), st(&self.hotkey_follow_mouse)),
+            ("hotkey_shot".into(), st(&self.hotkey_shot)),
+            ("hotkey_shot_area".into(), st(&self.hotkey_shot_area)),
+            ("hotkey_last_shot".into(), st(&self.hotkey_last_shot)),
+            ("hotkey_draw_shot".into(), st(&self.hotkey_draw_shot)),
+            ("hotkey_to_phone".into(), st(&self.hotkey_to_phone)),
+            ("game_hello".into(), Value::Bool(self.game_hello)),
+            ("copy_shots".into(), Value::Bool(self.copy_shots)),
+            ("windows_shots".into(), Value::Bool(self.windows_shots)),
+            ("find_pictures".into(), Value::Bool(self.find_pictures)),
             ("not_games".into(), strs(&self.not_games)),
             ("are_games".into(), strs(&self.are_games)),
             ("auto_sort_by_game".into(), Value::Bool(self.auto_sort_by_game)),
@@ -439,6 +588,8 @@ impl Settings {
             ("track_pc_time".into(), Value::Bool(self.track_pc_time)),
             ("clips_import_mode".into(), st(&self.clips_import_mode)),
             ("imported_clips".into(), strs(&self.imported_clips)),
+            ("added_pictures".into(), strs(&self.added_pictures)),
+            ("picture_folders".into(), strs(&self.picture_folders)),
             ("gdrive_folder_name".into(), st(&self.gdrive_folder_name)),
             ("gdrive_auto_upload".into(), Value::Bool(self.gdrive_auto_upload)),
             ("gdrive_delete_after_upload".into(), Value::Bool(self.gdrive_delete_after_upload)),
@@ -461,6 +612,29 @@ impl Settings {
             ("share_service".into(), st(&self.share_service)),
             ("discord_webhook".into(), st(&self.discord_webhook)),
             ("first_use".into(), Value::Int(self.first_use)),
+            ("games_sorted_out".into(), Value::Bool(self.games_sorted_out)),
+            ("own_engine".into(), Value::Bool(self.own_engine)),
+            ("shot_size".into(), Value::Int(self.shot_size)),
+            ("own_themes".into(), strs(&self.own_themes)),
+            ("draw_colors".into(), strs(&self.draw_colors)),
+            (
+                "lists".into(),
+                Value::Arr(self.lists.iter().map(|(n, c)| Value::Obj(vec![("name".into(), st(n)), ("clips".into(), strs(c))])).collect()),
+            ),
+            ("delete_forever".into(), Value::Bool(self.delete_forever)),
+            ("taken_themes".into(), strs(&self.taken_themes)),
+            ("voter".into(), st(&self.voter)),
+            ("phone_app".into(), st(&self.phone_app)),
+            ("pinned_lists".into(), strs(&self.pinned_lists)),
+            ("shared_themes".into(), strs(&self.shared_themes)),
+            ("app_limits".into(), strs(&self.app_limits)),
+            ("rest_after".into(), Value::Int(self.rest_after)),
+            ("last_report".into(), Value::Int(self.last_report)),
+            ("phone_other".into(), Value::Bool(self.phone_other)),
+            ("phone_key".into(), st(&self.phone_key)),
+            ("phone_stays".into(), Value::Bool(self.phone_stays)),
+            ("phone_allowed".into(), Value::Bool(self.phone_allowed)),
+            ("phone_clip".into(), Value::Bool(self.phone_clip)),
             ("rated".into(), Value::Bool(self.rated)),
             (
                 "audio_levels".into(),
@@ -578,6 +752,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_shortcuts_do_not_take_keys_the_user_chose() {
+        let read = |t: &str| Settings::from_value(&parse(t).unwrap());
+        let s = read(r#"{"settings_version": 2, "hotkey_marker": "alt+x"}"#);
+        assert_eq!((s.hotkey_marker.as_str(), s.hotkey_shot.as_str(), s.hotkey_shot_area.as_str()), ("alt+x", "", "alt+c"));
+        let s = read(r#"{"settings_version": 2, "hotkey_shot": "f9", "hotkey_shot_area": ""}"#);
+        assert_eq!((s.hotkey_shot.as_str(), s.hotkey_shot_area.as_str()), ("f9", ""));
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("smc_store_{name}_{}", std::process::id()));

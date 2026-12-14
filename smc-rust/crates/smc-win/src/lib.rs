@@ -10,6 +10,7 @@
 pub mod apps;
 pub mod autostart;
 pub mod bin;
+pub mod capture;
 pub mod dpi;
 pub mod explorer;
 pub mod files;
@@ -20,13 +21,17 @@ pub mod http;
 pub mod keys;
 pub mod mic;
 pub mod monitor;
+pub mod network;
 pub mod notice;
 pub mod pc;
 pub mod record;
 pub mod screen;
 pub mod single;
+pub mod snip;
 pub mod sound;
 pub mod tray;
+pub mod watch;
+pub mod words;
 
 pub use hotkeys::{Binding, HotkeyManager};
 pub use mic::WasapiMics;

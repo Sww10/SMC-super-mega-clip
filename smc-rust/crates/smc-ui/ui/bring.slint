@@ -1,0 +1,121 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, ToolButton, ScrollBar, Glider, BackPill } from "widgets.slint";
+
+// Clips that are somewhere on this PC already: found, sorted by where they come from, and taken with one click.
+
+export struct BringTile { id: int, name: string, sub: string, time: string, has-thumb: bool, chosen: bool }
+// Either the head of a place, or some of its clips beside each other.
+export struct BringRow { y: length, head: bool, group: int, name: string, sub: string, path: string, recorder: bool, open: bool, some: bool, all: bool, tiles: [BringTile] }
+
+export global Bring {
+    in property <bool> open; in property <bool> looking; in property <string> about;
+    in property <[BringRow]> rows; in property <length> height;
+    in property <int> count; in property <int> chosen; in property <string> chosen-size;
+    callback show(); callback close(); callback again(); callback add-folder();
+    callback unfold(int); callback choose-group(int); callback choose(int); callback choose-all(bool);
+    callback add();
+    pure callback picture(int) -> image;
+}
+
+component Check inherits Rectangle {
+    in property <bool> all; in property <bool> some; in property <bool> dark; // dark: over a picture
+    width: 22px; height: 22px; border-radius: 7px; border-width: all || some ? 0px : 2px; border-color: dark ? white : Theme.text-secondary;
+    background: all || some ? Theme.accent : dark ? #00000080 : transparent;
+    if all || some : Icon { text: all ? "\u{E73E}" : "\u{E738}"; font-size: 12px; color: Theme.accent-text; }
+}
+
+export component BringPage inherits Rectangle {
+    property <length> head: 66px; property <length> tile: 146px; // the same numbers as in bring.rs
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 64px; background: Theme.bg-surface;
+        BackPill { x: 12px; text: "Back to clips"; clicked => { Bring.close(); } }
+        HorizontalLayout {
+            x: 150px; width: parent.width - 380px; spacing: 12px;
+            VerticalLayout { alignment: center; Rectangle { width: 38px; height: 38px; border-radius: 11px; background: Theme.accent; Icon { text: "\u{E896}"; font-size: 17px; color: Theme.accent-text; } } }
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Label { text: "Add clips from this PC"; font-size: 16px; font-weight: 700; }
+                Hint { text: Bring.about; }
+            }
+        }
+        HorizontalLayout {
+            x: parent.width - self.width - 14px; width: self.preferred-width; height: 34px; spacing: 6px;
+            ToolButton { height: 34px; text: "Choose a folder…"; clicked => { Bring.add-folder(); } }
+            ToolButton { height: 34px; icon: "\u{E72C}"; enabled: !Bring.looking; clicked => { Bring.again(); } }
+        }
+    }
+    Rectangle {
+        x: 0; y: 64px; width: parent.width; height: parent.height - 64px - 62px; clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height; step: 144px;
+            content-width: self.width; content-height: max(self.height, Bring.height + 24px);
+            changed content-height => { if (self.content-y < self.height - self.content-height) { self.jump(self.height - self.content-height); } }
+            for r in Bring.rows : Rectangle {
+                property <length> tall: r.head ? root.head : root.tile;
+                property <bool> near: r.y + tall > -flick.content-y - 200px && r.y < -flick.content-y + flick.height + 200px;
+                x: 16px; y: 12px + r.y; width: flick.width - 40px; height: tall;
+                if near && r.head : Rectangle {
+                    x: 0; y: 0; width: parent.width; height: root.head - 8px; border-radius: 12px; background: h.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                    animate background { duration: 120ms; }
+                    h := TouchArea { mouse-cursor: pointer; clicked => { Bring.unfold(r.group); } }
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 16px; spacing: 14px;
+                        VerticalLayout { alignment: center; TouchArea { width: 22px; height: 22px; mouse-cursor: pointer; clicked => { Bring.choose-group(r.group); } Check { all: r.all; some: r.some; } } }
+                        Icon { text: r.recorder ? "\u{E714}" : "\u{E8B7}"; font-size: 18px; color: Theme.accent-ink; }
+                        VerticalLayout {
+                            alignment: center; spacing: 3px; horizontal-stretch: 1;
+                            Label { text: r.name; font-size: 14px; font-weight: 700; }
+                            Hint { text: r.path; }
+                        }
+                        Hint { text: r.sub; font-size: 12px; vertical-alignment: center; overflow: clip; }
+                        Icon { text: r.open ? "\u{E70E}" : "\u{E70D}"; font-size: 11px; }
+                    }
+                }
+                if near && !r.head : HorizontalLayout {
+                    x: 6px; y: 0; width: parent.width - 12px; height: root.tile - 10px; spacing: 10px; alignment: start;
+                    for t in r.tiles : Rectangle {
+                        property <length> wide: (flick.width - 52px - 4 * 10px) / 5;
+                        width: wide; border-radius: 10px; background: Theme.card; border-width: t.chosen ? 2px : 1px; border-color: t.chosen ? Theme.accent : m.has-hover ? Theme.text-secondary : Theme.border;
+                        m := TouchArea { mouse-cursor: pointer; clicked => { Bring.choose(t.id); } }
+                        shot := Rectangle {
+                            x: 4px; y: 4px; width: parent.width - 8px; height: root.tile - 10px - 46px; border-radius: 7px; clip: true; background: Theme.bg-base;
+                            if t.has-thumb : Image { width: parent.width; height: parent.height; source: Bring.picture(t.id); image-fit: cover; }
+                            if !t.has-thumb : Icon { text: "\u{E714}"; font-size: 18px; }
+                            Check { x: 6px; y: 6px; all: t.chosen; dark: true; visible: t.chosen || m.has-hover; }
+                            if t.time != "" : Rectangle {
+                                x: parent.width - self.width - 5px; y: parent.height - 22px; width: tm.preferred-width + 10px; height: 17px; border-radius: 4px; background: #0b0b0d;
+                                tm := Text { text: t.time; font-size: 10px; font-weight: 700; color: white; }
+                            }
+                        }
+                        Label { x: 8px; y: shot.height + 8px; width: parent.width - 16px; text: t.name; font-size: 11px; }
+                        Hint { x: 8px; y: shot.height + 24px; width: parent.width - 16px; text: t.sub; font-size: 10px; }
+                    }
+                }
+            }
+        }
+        ScrollBar { x: parent.width - 14px; y: 4px; height: parent.height - 12px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+        if Bring.count == 0 : VerticalLayout {
+            alignment: center; spacing: 10px;
+            Icon { text: Bring.looking ? "\u{E721}" : "\u{E8B7}"; font-size: 34px; color: Theme.accent-ink; }
+            Label { text: Bring.looking ? "Looking through this PC…" : "No other clips found"; font-size: 16px; font-weight: 700; horizontal-alignment: center; }
+            Hint { text: Bring.looking ? "Medal, ShadowPlay, Outplayed, Xbox, Steam, OBS and all your folders. It takes up to a minute." : "Everything is in SMC already, or it lies in a folder you can choose above."; font-size: 12px; horizontal-alignment: center; }
+        }
+    }
+    Rectangle {
+        x: 0; y: parent.height - 62px; width: parent.width; height: 62px; background: Theme.bg-sidebar;
+        HorizontalLayout {
+            padding: 12px; padding-left: 18px; padding-right: 16px; spacing: 10px;
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Label { text: Bring.chosen == 0 ? "Nothing selected" : Bring.chosen + (Bring.chosen == 1 ? " clip" : " clips") + " selected · " + Bring.chosen-size; }
+                Hint { text: "They stay where they are. SMC only shows them, so this takes no space."; }
+            }
+            ToolButton { height: 38px; text: Bring.chosen < Bring.count || Bring.count == 0 ? "Select everything" : "Select nothing"; enabled: Bring.count > 0; clicked => { Bring.choose-all(Bring.chosen < Bring.count); } }
+            Rectangle {
+                width: yes.preferred-width + 44px; border-radius: 11px; opacity: Bring.chosen > 0 ? 1 : 0.45; background: add.has-hover ? Theme.accent-hover : Theme.accent;
+                yes := Text { text: "Add to SMC"; font-size: 13px; font-weight: 700; color: Theme.accent-text; }
+                add := TouchArea { enabled: Bring.chosen > 0; mouse-cursor: pointer; clicked => { Bring.add(); } }
+            }
+        }
+    }
+}

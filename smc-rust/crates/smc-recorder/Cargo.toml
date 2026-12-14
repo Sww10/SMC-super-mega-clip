@@ -14,3 +14,4 @@ smc-media = { path = "../smc-media" }
 smc-audio = { path = "../smc-audio" }
 smc-obs = { path = "../smc-obs" }
 smc-win = { path = "../smc-win" }
+smc-engine = { path = "../smc-engine" }

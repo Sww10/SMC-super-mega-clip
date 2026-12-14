@@ -16,6 +16,7 @@ fn main() -> std::io::Result<()> {
         foreground: (0xf4, 0xf5, 0xfb),
         muted: (0x9a, 0x9e, 0xc4),
         millis: 6000,
+        keys: vec![],
     };
     // Without a button first.
     n.show(smc_win::notice::Message {
@@ -28,6 +29,16 @@ fn main() -> std::io::Result<()> {
         ..m.clone()
     });
     std::thread::sleep(std::time::Duration::from_millis(2000));
+    let keys = [("ALT + S", "Save the last 1 min"), ("ALT + R", "Start / stop recording"), ("ALT + X", "Screenshot"), ("CTRL + SHIFT + F9", "Open SMC")];
+    n.show(smc_win::notice::Message {
+        title: "ROB RUN".into(),
+        text: "SMC is ready  ·  instant replay is on".into(),
+        hint: String::new(),
+        button: None,
+        keys: keys.map(|(a, b)| (a.into(), b.into())).into(),
+        ..m.clone()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(4000));
     n.show(m);
     // A picture may follow: cargo run -p smc-win --example notice -- <picture>
     if let Some(p) = std::env::args().nth(1) {

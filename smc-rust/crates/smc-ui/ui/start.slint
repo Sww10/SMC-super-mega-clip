@@ -1,0 +1,134 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Button } from "widgets.slint";
+import { Tour, Stop } from "tour.slint";
+
+// The first minute with SMC: its name appears, the app opens, and a short walk shows what is where.
+
+export component TourView inherits TouchArea {
+    property <Stop> stop: Tour.stops[max(0, Tour.step)];
+    property <bool> middle: Tour.w <= 0px;
+    property <bool> last: Tour.step == Tour.stops.length - 1;
+    property <length> l: middle ? root.width / 2 : Tour.x - 6px; property <length> t: middle ? root.height / 2 : Tour.y - 4px;
+    property <length> w: middle ? 0px : Tour.w + 12px; property <length> h: middle ? 0px : Tour.h + 8px;
+    animate l, t, w, h { duration: 340ms; easing: cubic-bezier(0.3, 0.9, 0.3, 1); }
+    property <bool> here; init => { here = true; }
+    property <color> dark: #000000.with-alpha(here ? 0.62 : 0);
+    animate dark { duration: 300ms; }
+    Rectangle { x: 0; y: 0; width: root.width; height: max(0px, t); background: dark; }
+    Rectangle { x: 0; y: t + h; width: root.width; height: max(0px, root.height - t - h); background: dark; }
+    Rectangle { x: 0; y: t; width: max(0px, l); height: h; background: dark; }
+    Rectangle { x: l + w; y: t; width: max(0px, root.width - l - w); height: h; background: dark; }
+    if !middle : Rectangle { x: l; y: t; width: w; height: h; border-radius: 4px; border-width: 2px; border-color: Theme.accent; }
+
+    Rectangle {
+        property <bool> side: !middle && l + w + 400px < root.width && w < 400px;
+        width: middle ? 440px : 370px; height: box.preferred-height;
+        x: middle ? (root.width - self.width) / 2 : side ? l + w + 18px : clamp(l + w / 2 - self.width / 2, 12px, root.width - self.width - 12px);
+        y: middle ? (root.height - self.height) / 2 : side ? clamp(t + h / 2 - self.height / 2, 12px, root.height - self.height - 12px)
+            : t + h + self.height + 30px < root.height ? t + h + 16px : max(12px, t - self.height - 16px);
+        animate x, y { duration: 340ms; easing: cubic-bezier(0.3, 0.9, 0.3, 1); }
+        border-radius: 18px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+        drop-shadow-blur: 30px; drop-shadow-offset-y: 10px; drop-shadow-color: Theme.shadow;
+        opacity: here ? 1 : 0; animate opacity { duration: 300ms; }
+        box := VerticalLayout {
+            padding: 20px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 40px; height: 40px; border-radius: 12px; background: Theme.accent; Icon { text: stop.icon; font-size: 18px; color: Theme.accent-text; } }
+                }
+                Label { text: stop.title; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+            }
+            Text { text: stop.text; font-size: 13px; color: Theme.text-primary; wrap: word-wrap; }
+            Rectangle { height: 2px; }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center; horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 5px; alignment: start;
+                        for s[i] in Tour.stops : Rectangle {
+                            width: i == Tour.step ? 18px : 6px; height: 6px; border-radius: 3px; background: i == Tour.step ? Theme.accent : Theme.border;
+                            animate width { duration: 200ms; }
+                        }
+                    }
+                }
+                if !last : Button { text: "Skip"; clicked => { Tour.done(); } }
+                if Tour.step > 0 && !last : Button { text: "Back"; clicked => { Tour.back(); } }
+                Button { primary: true; text: Tour.step == 0 ? "Show me" : last ? "Let's go" : "Next"; clicked => { if (last) { Tour.done(); } else { Tour.next(); } } }
+            }
+        }
+    }
+}
+
+// The name of the app, then two curtains open and the app is there. Everything hangs on one clock.
+export component Intro inherits TouchArea {
+    callback done();
+    property <float> t;
+    animate t { duration: 3100ms; easing: linear; }
+    init => { t = 1; }
+    Timer { interval: 3150ms; running: true; triggered => { self.running = false; root.done(); } }
+
+    pure function part(from: float, to: float) -> float { return clamp((t - from) / (to - from), 0, 1); }
+    pure function soft(p: float) -> float { return 1 - (1 - p) * (1 - p) * (1 - p); }
+    // a little too far, and back
+    pure function spring(p: float) -> float { return 1 + 2.7 * (p - 1) * (p - 1) * (p - 1) + 1.7 * (p - 1) * (p - 1); }
+    pure function both(p: float) -> float { return p * p * (3 - 2 * p); }
+
+    property <float> opens: both(part(0.80, 1.0));
+    property <float> gone: part(0.76, 0.84); // the name makes room
+    property <length> mid: root.height / 2;
+    // the curtains
+    Rectangle { x: 0; y: -opens * mid - 1px; width: root.width; height: mid + 1px; background: Theme.bg-base; }
+    Rectangle { x: 0; y: mid + opens * mid; width: root.width; height: mid + 1px; background: Theme.bg-base; }
+    Rectangle { x: 0; y: mid - opens * mid - 1px; width: root.width; height: 2px; background: Theme.accent; opacity: opens > 0 ? 1 - opens : 0; }
+    Rectangle { x: 0; y: mid + opens * mid - 1px; width: root.width; height: 2px; background: Theme.accent; opacity: opens > 0 ? 1 - opens : 0; }
+
+    Rectangle {
+        opacity: 1 - gone;
+        Rectangle {
+            property <float> p: soft(part(0.05, 0.5));
+            width: 900px; height: 900px; opacity: p;
+            background: @radial-gradient(circle, Theme.accent.with-alpha(0.22) 0%, Theme.accent.with-alpha(0.07) 30%, Theme.accent.with-alpha(0) 60%);
+        }
+        // rings that spread from the middle
+        for i in 3 : Rectangle {
+            property <float> p: part(0.04 + i * 0.07, 0.50 + i * 0.07);
+            width: 60px + 720px * soft(p); height: self.width; border-radius: self.width / 2;
+            border-width: 2px; border-color: mod(i, 2) == 0 ? Theme.accent : Theme.accent-secondary; opacity: p > 0 && p < 1 ? (1 - p) * 0.5 : 0;
+        }
+        // sparks
+        for i in 22 : Rectangle {
+            property <float> p: part(0.16 + mod(i, 4) * 0.015, 0.56 + mod(i, 5) * 0.03);
+            property <angle> way: i * 360deg / 22 + mod(i, 3) * 7deg;
+            property <length> far: (120px + mod(i * 37, 100) * 2.6px) * soft(p);
+            width: (6px + mod(i, 3) * 4px) * (1 - p * 0.6); height: self.width; border-radius: self.width / 2;
+            x: root.width / 2 + far * cos(way) - self.width / 2; y: mid + far * sin(way) - self.height / 2;
+            background: mod(i, 2) == 0 ? Theme.accent : Theme.accent-secondary; opacity: p > 0 ? 1 - p : 0;
+        }
+        Image {
+            property <float> p: part(0.04, 0.24);
+            width: 132px * (0.6 + 0.4 * spring(p)) * (1 + gone * 0.12); height: self.width; y: mid - 152px - self.height / 2;
+            source: @image-url("../../../../assets/smc.png"); image-rendering: smooth; opacity: min(1, p * 2);
+        }
+        // S M C
+        for letter[i] in ["S", "M", "C"] : Text {
+            property <float> p: part(0.10 + i * 0.055, 0.28 + i * 0.055);
+            x: root.width / 2 + (i - 1) * (116px + 26px * gone) - self.width / 2; y: mid - 78px + (1 - spring(p)) * 74px;
+            text: letter; font-size: 128px * (1 + gone * 0.12); font-weight: 800; color: i == 1 ? Theme.accent-ink : Theme.text-primary; opacity: min(1, p * 2);
+        }
+        Rectangle {
+            property <float> p: soft(part(0.36, 0.54));
+            y: mid + 94px; width: 330px * p; height: 4px; border-radius: 2px; background: Theme.accent; opacity: p;
+        }
+        Text {
+            property <float> p: soft(part(0.42, 0.62));
+            y: mid + 114px; text: "Super Mega Clip"; font-size: 21px; font-weight: 600; letter-spacing: 16px - 12px * p; color: Theme.text-primary; opacity: p;
+        }
+        Text {
+            property <float> p: soft(part(0.52, 0.68));
+            y: mid + 150px + (1 - p) * 10px; text: "Never miss the moment"; font-size: 13px; color: Theme.text-secondary; opacity: p;
+        }
+    }
+}

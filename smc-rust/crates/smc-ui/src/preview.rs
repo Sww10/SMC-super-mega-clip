@@ -8,7 +8,7 @@ use slint::{ComponentHandle, TimerMode};
 use smc_media::library::time_text;
 use smc_player::Player as Engine;
 
-use crate::{tools, with_app, App, Ask, Library, Player};
+use crate::{tools, with_app, App, Library, Player};
 
 /// The newest clip in the sidebar; the others are counted from 0.
 const LATEST: i32 = -2;
@@ -52,9 +52,7 @@ impl App {
     }
 
     fn start_preview(&self, id: i32) {
-        let quiet = !self.ui.global::<Ask>().get_open()
-            && self.ui.get_menu_for() < 0
-            && !self.ui.global::<Player>().get_open();
+        let quiet = !self.covered() && !self.ui.global::<Player>().get_open();
         let clip = if id == LATEST { self.latest_clip() } else { self.clip(id) };
         let (Some(clip), Some(window), true) = (clip, self.window_id(), quiet) else { return };
         let Ok(e) = Engine::open(window, &clip.path, self.places.borrow().of(&clip.path), tools()) else { return };
@@ -89,7 +87,7 @@ impl App {
 
     fn show_preview(&self) {
         let l = self.ui.global::<Library>();
-        if self.ui.get_menu_for() >= 0 || self.ui.global::<Ask>().get_open() {
+        if self.covered() {
             return self.end_preview();
         }
         let mut broken = false;

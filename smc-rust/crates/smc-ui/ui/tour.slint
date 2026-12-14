@@ -1,0 +1,22 @@
+// What the tour is about and where it stands; see start.slint for how it looks.
+
+export struct Stop { icon: string, title: string, text: string }
+
+export global Tour {
+    in-out property <int> step: -1; // -1: not running
+    in property <[Stop]> stops;
+    // what the step is about; no width: nothing, the card stands in the middle
+    in-out property <length> x; in-out property <length> y; in-out property <length> w; in-out property <length> h;
+    callback next(); callback back(); callback done();
+}
+
+// Fills something the tour talks about, and says where that is when its turn comes.
+export component TourSpot inherits Rectangle {
+    in property <int> at;
+    property <bool> now: Tour.step == at;
+    property <length> ax: self.absolute-position.x; property <length> ay: self.absolute-position.y;
+    function tell() { if (now) { Tour.x = self.absolute-position.x; Tour.y = self.absolute-position.y; Tour.w = self.width; Tour.h = self.height; } }
+    init => { tell(); }
+    changed now => { tell(); }
+    changed ax => { tell(); } changed ay => { tell(); } changed width => { tell(); } changed height => { tell(); }
+}

@@ -1,0 +1,436 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, ToolButton, PillBar, Dropdown, ScrollBar, Glider, BackButton, MenuItem, SelectBar } from "widgets.slint";
+
+// One picture in the grid; where it lies in its row.
+export struct ShotTile { id: int, x: length, width: length, has-thumb: bool, chosen: bool, favorite: bool }
+// Pictures of one height beside each other. The first row of a day has its name on top.
+export struct ShotRow { y: length, height: length, title: string, about: string, tiles: [ShotTile] }
+// All pictures of a game. cover: the newest of them
+export struct ShotAlbum { name: string, count: string, cover: int, has-cover: bool }
+
+// The page with the screenshots.
+export global Shots {
+    in property <[ShotRow]> rows; in property <length> height; in property <string> summary; in property <string> keys;
+    in property <string> game; in property <string> about; // the game that is open, and how many it has
+    in property <[string]> games; callback pick-game(int);
+    in property <[ShotAlbum]> albums; in-out property <int> tab; // 0 everything, 1 favorites, 2 games
+    in property <int> sort; callback pick-sort(int); callback pick-tab(int);
+    in property <int> count; // all of them
+    callback open-game(string);
+    callback size(int); // 1 bigger, -1 smaller
+    in property <bool> biggest; in property <bool> smallest;
+    pure callback picture(int) -> image; // asked only for those in view
+    pure callback cover(int) -> image;
+    callback open(int); callback copy-one(int); callback favorite-one(int);
+    // for the one that is seen in full, that has the menu, or all that are chosen
+    callback copy(); callback delete(); callback show(); callback to-phone();
+    callback back() -> bool; // close whatever is open on the page; false: nothing was
+    // choosing several
+    in-out property <bool> selecting; in property <int> chosen;
+    callback switch-selecting(); callback choose(int); callback choose-all();
+    in-out property <int> menu-for: -1; in-out property <length> menu-x; in-out property <length> menu-y;
+    // the one that is seen in full; -1: none
+    in property <int> viewing: -1; in property <image> view; in property <string> view-title; in property <string> view-sub;
+    in property <[int]> strip; // it and those beside it
+    in property <bool> view-favorite; in property <float> view-shape: 1.78;
+    // those beside it, already there when the hand pulls them in
+    in property <bool> has-before; in property <image> before; in property <float> before-shape: 1;
+    in property <bool> has-after; in property <image> after; in property <float> after-shape: 1;
+    in-out property <int> swipe; // an arrow key: -1 or 1
+    callback favorite(); callback edit();
+    in property <bool> guest; // opened from outside, not one of SMC's
+    callback keep(); callback add-files(); callback add-folder(); callback be-viewer(); in-out property <bool> adding;
+    in property <bool> finding; callback switch-finding(); // all pictures of this PC belong here too
+    in property <bool> copies; in property <[string]> folders; callback remove-folder(int);
+    in-out property <float> zoom: 1; in-out property <float> key-zoom; // + or - was pressed
+    callback look-close(); // now every point of it is wanted
+    in-out property <bool> wants-close;
+    // where the one that is open lies in the grid; no width: nowhere in view
+    in-out property <length> from-x; in-out property <length> from-y; in-out property <length> from-w; in-out property <length> from-h;
+    callback close-view(); callback turn(int);
+    callback view-size(length, length);
+}
+
+// A picture as a button.
+component Press inherits Rectangle {
+    in property <string> icon; in property <bool> danger; in property <bool> enabled: true; in property <color> ink: Theme.text-primary;
+    callback clicked <=> t.clicked;
+    width: 32px; height: 32px; border-radius: 8px; background: t.has-hover ? Theme.bg-hover : transparent; opacity: enabled ? 1 : 0.35;
+    animate background { duration: 120ms; }
+    Icon { text: icon; font-size: 15px; color: danger && t.has-hover ? Theme.danger : ink; }
+    t := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; }
+}
+
+component Tile inherits Rectangle {
+    in property <ShotTile> data;
+    border-radius: 6px; clip: true; background: Theme.bg-surface;
+    property <bool> me: Shots.viewing == data.id;
+    function tell() { if (me) { Shots.from-x = self.absolute-position.x; Shots.from-y = self.absolute-position.y; Shots.from-w = self.width; Shots.from-h = self.height; } }
+    changed me => { tell(); }
+    init => { tell(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (Shots.selecting) { Shots.choose(data.id); } else { Shots.open(data.id); tell(); } }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                Shots.menu-x = self.absolute-position.x + self.mouse-x; Shots.menu-y = self.absolute-position.y + self.mouse-y;
+                Shots.menu-for = data.id;
+            }
+        }
+    }
+    if data.has-thumb : Image { width: parent.width; height: parent.height; source: Shots.picture(data.id); image-fit: cover; }
+    if !data.has-thumb : Icon { text: "\u{E722}"; font-size: 22px; }
+    Rectangle {
+        border-radius: 6px; border-width: data.chosen ? 3px : over ? 2px : 0px;
+        border-color: data.chosen ? Theme.accent : white.transparentize(0.35);
+        background: data.chosen ? #00000055 : transparent;
+    }
+    if Shots.selecting : Rectangle {
+        x: parent.width - 28px; y: parent.height - 28px; width: 20px; height: 20px; border-radius: 10px;
+        border-width: data.chosen ? 0px : 2px; border-color: white; background: data.chosen ? Theme.accent : #00000066;
+        if data.chosen : Icon { text: "\u{E73E}"; font-size: 11px; color: Theme.accent-text; }
+    }
+    property <bool> over: touch.has-hover || copy.has-hover || star.has-hover;
+    if data.favorite || (over && !Shots.selecting) : Rectangle {
+        x: 6px; y: 6px; width: 28px; height: 28px; border-radius: 14px; background: star.has-hover ? #2a2a32 : #101012d0;
+        Icon { text: data.favorite ? "\u{E735}" : "\u{E734}"; font-size: 13px; color: data.favorite ? #fbbf24 : white; }
+    }
+    star := TouchArea { x: 6px; y: 6px; width: 28px; height: 28px; enabled: !Shots.selecting; mouse-cursor: pointer; clicked => { Shots.favorite-one(data.id); } }
+    // Sending one needs no second step.
+    Rectangle {
+        visible: !Shots.selecting && over;
+        x: parent.width - 34px; y: 6px; width: 28px; height: 28px; border-radius: 14px; background: copy.has-hover ? Theme.accent : #101012d0;
+        Icon { text: "\u{E8C8}"; font-size: 12px; color: copy.has-hover ? Theme.accent-text : white; }
+        copy := TouchArea { enabled: !Shots.selecting; mouse-cursor: pointer; clicked => { Shots.copy-one(data.id); } }
+    }
+}
+
+component Album inherits Rectangle {
+    in property <ShotAlbum> data;
+    frame := Rectangle {
+        x: 0; y: 0; width: parent.width; height: parent.height - 48px; border-radius: 12px; clip: true; background: Theme.bg-surface;
+        if data.has-cover : Image { width: parent.width; height: parent.height; source: Shots.cover(data.cover); image-fit: cover; }
+        if !data.has-cover : Icon { text: "\u{E722}"; font-size: 26px; }
+        Rectangle { border-radius: 12px; border-width: t.has-hover ? 2px : 0px; border-color: white.transparentize(0.35); }
+    }
+    Label { x: 2px; y: frame.height + 8px; width: parent.width - 4px; text: data.name; font-size: 13px; font-weight: 700; }
+    Hint { x: 2px; y: frame.height + 26px; width: parent.width - 4px; text: data.count; }
+    t := TouchArea { mouse-cursor: pointer; clicked => { Shots.open-game(data.name); } }
+}
+
+component Turn inherits Rectangle {
+    in property <string> icon; callback clicked <=> t.clicked;
+    in property <bool> near; out property <bool> has-hover: t.has-hover;
+    width: 44px; height: 44px; border-radius: 22px; background: t.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+    opacity: near || t.has-hover ? 1 : 0;
+    animate opacity { duration: 160ms; }
+    Icon { text: icon; font-size: 14px; color: Theme.text-primary; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+// One picture in full. It grows out of its place in the grid and goes back there; pulled down it follows the hand,
+// as on a phone. The wheel, a double click or + and - look closer.
+component Viewer inherits Rectangle {
+    // 0 at its place in the grid, 1 open
+    property <float> open: 0;
+    property <bool> leaving;
+    property <bool> settled: open >= 0.999;
+    animate open { duration: 240ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    init => { Shots.view-size(room.width, room.height); Shots.zoom = 1; open = 1; }
+    public function leave() { if (!leaving) { leaving = true; Shots.zoom = 1; open = 0; gone.running = true; } }
+    gone := Timer { interval: 230ms; running: false; triggered => { self.running = false; Shots.close-view(); } }
+    property <bool> wish: Shots.wants-close;
+    changed wish => { if (Shots.wants-close) { Shots.wants-close = false; leave(); } }
+
+    // pulled by the hand
+    property <length> dx; property <length> dy; property <bool> pulling;
+    animate dx, dy { duration: pulling ? 0ms : 200ms; easing: ease-out; }
+    // and to the side: all of them move together
+    property <length> slide; property <bool> sliding: true; property <int> landing;
+    property <length> span: root.width + 24px;
+    animate slide { duration: sliding ? 0ms : 280ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
+    function land() { if (landing != 0) { sliding = true; arrive.running = false; go-on(landing); } }
+    function go-on(to: int) { landing = 0; slide = 0px; Shots.turn(to); }
+    arrive := Timer { interval: 285ms; running: false; triggered => { self.running = false; land(); } }
+    function go(to: int) {
+        land();
+        if (leaving) { return; }
+        sliding = false;
+        if (to < 0 ? Shots.has-before : Shots.has-after) { Shots.zoom = 1; landing = to; slide = to < 0 ? span : -span; arrive.running = true; }
+        else { slide = 0px; }
+    }
+    property <int> key: Shots.swipe;
+    changed key => { if (Shots.swipe != 0) { go(Shots.swipe); Shots.swipe = 0; } }
+    property <float> away: clamp(abs(dy / 1px) / 420, 0, 1);
+
+    clip: true;
+    background: Theme.bg-base.with-alpha(open * (1 - away * 0.75));
+    over := TouchArea {
+        scroll-event(e) => { if (Shots.zoom == 1) { go(e.delta-y > 0 ? -1 : 1); } return accept; }
+    }
+
+    property <bool> quiet: pulling || slide != 0px || Shots.zoom > 1.01 || !settled; // only the picture
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 54px; opacity: pulling || !settled ? 0 : 1; animate opacity { duration: 140ms; }
+        BackButton { x: 12px; clicked => { leave(); } }
+        VerticalLayout {
+            x: 170px; width: parent.width - 380px; alignment: center; spacing: 1px;
+            Label { text: Shots.view-title; font-weight: 700; horizontal-alignment: center; }
+            Hint { text: Shots.view-sub; horizontal-alignment: center; }
+        }
+        HorizontalLayout {
+            x: parent.width - self.width - 12px; width: self.preferred-width; height: 34px; spacing: 4px;
+            if Shots.zoom > 1.01 : ToolButton { height: 32px; text: round(Shots.zoom * 100) + "%"; on: true; clicked => { zoom-to(1, room.width / 2, room.height / 2); } }
+            if Shots.guest : ToolButton { height: 32px; text: "Add to SMC"; on: true; clicked => { Shots.keep(); } }
+            Press { icon: Shots.view-favorite ? "\u{E735}" : "\u{E734}"; ink: Shots.view-favorite ? Theme.warn : Theme.text-primary; clicked => { Shots.favorite(); } }
+            Press { icon: "\u{E8EA}"; clicked => { Shots.to-phone(); } }
+            Press { icon: "\u{E838}"; clicked => { Shots.show(); } }
+            Press { icon: "\u{E74D}"; danger: true; clicked => { Shots.delete(); } }
+            Press { icon: "\u{E8C8}"; clicked => { Shots.copy(); } }
+            Rectangle {
+                width: 78px; height: 32px; border-radius: 10px; background: edit.has-hover ? Theme.accent-hover : Theme.accent;
+                HorizontalLayout {
+                    alignment: center; spacing: 7px;
+                    Icon { text: "\u{E70F}"; font-size: 13px; color: Theme.accent-text; }
+                    Text { text: "Edit"; font-size: 12px; font-weight: 700; color: Theme.accent-text; vertical-alignment: center; }
+                }
+                edit := TouchArea { mouse-cursor: pointer; clicked => { Shots.edit(); } }
+            }
+        }
+    }
+
+    // The middle of what is seen, as a part of the picture.
+    property <float> mx: 0.5; property <float> my: 0.5;
+    property <length> fit-w: min(room.width, room.height * Shots.view-shape);
+    property <length> fit-h: fit-w / Shots.view-shape;
+    pure function held(v: float, size: length, seen: length) -> float {
+        return size <= seen ? 0.5 : clamp(v, seen / size / 2, 1 - seen / size / 2);
+    }
+    function zoom-to(z: float, x: length, y: length) {
+        // What is under the mouse stays there.
+        if (Shots.zoom == 1) { mx = 0.5; my = 0.5; }
+        px = mx + (x - room.width / 2) / (fit-w * Shots.zoom); py = my + (y - room.height / 2) / (fit-h * Shots.zoom);
+        Shots.zoom = clamp(z, 1, 12) < 1.04 ? 1 : clamp(z, 1, 12);
+        mx = held(px - (x - room.width / 2) / (fit-w * Shots.zoom), fit-w * Shots.zoom, room.width);
+        my = held(py - (y - room.height / 2) / (fit-h * Shots.zoom), fit-h * Shots.zoom, room.height);
+        if (Shots.zoom > 1) { Shots.look-close(); }
+    }
+    property <float> px; property <float> py;
+    property <float> asked: Shots.key-zoom;
+    changed asked => { if (Shots.key-zoom != 0) { zoom-to(Shots.key-zoom > 0 ? Shots.zoom * 1.4 : Shots.zoom / 1.4, room.width / 2, room.height / 2); Shots.key-zoom = 0; } }
+    property <int> which: Shots.viewing;
+    changed which => { Shots.zoom = 1; mx = 0.5; my = 0.5; dx = 0px; dy = 0px; }
+
+    room := Rectangle {
+        x: 16px; y: 58px; width: parent.width - 32px; height: parent.height - 58px - 76px; clip: settled && Shots.zoom > 1;
+        property <length> w: fit-w; property <length> h: fit-h;
+        changed w => { Shots.view-size(self.width, self.height); }
+        // where it is in the grid
+        property <bool> known: Shots.from-w > 0px;
+        property <length> gw: known ? Shots.from-w : fit-w * 0.8; property <length> gh: known ? Shots.from-h : fit-h * 0.8;
+        property <length> gx: known ? Shots.from-x - self.absolute-position.x : (self.width - gw) / 2;
+        property <length> gy: known ? Shots.from-y - self.absolute-position.y : (self.height - gh) / 2;
+        // and now
+        property <length> zw: fit-w * Shots.zoom * (1 - away * 0.35); property <length> zh: fit-h * Shots.zoom * (1 - away * 0.35);
+        property <length> zx: self.width / 2 - zw * mx + dx + slide; property <length> zy: self.height / 2 - zh * my + dy;
+        Rectangle {
+            x: gx + (parent.zx - gx) * open; y: gy + (parent.zy - gy) * open; width: gw + (parent.zw - gw) * open; height: gh + (parent.zh - gh) * open;
+            border-radius: settled && !pulling ? 0px : 8px; clip: true; opacity: parent.known ? 1 : open;
+            Image { width: 100%; height: 100%; source: Shots.view; image-fit: cover; }
+        }
+        if Shots.has-before && slide > 0px : Image {
+            property <length> w: min(parent.width, parent.height * Shots.before-shape);
+            width: w; height: w / Shots.before-shape; x: (parent.width - w) / 2 + slide - span; source: Shots.before; image-fit: fill;
+        }
+        if Shots.has-after && slide < 0px : Image {
+            property <length> w: min(parent.width, parent.height * Shots.after-shape);
+            width: w; height: w / Shots.after-shape; x: (parent.width - w) / 2 + slide + span; source: Shots.after; image-fit: fill;
+        }
+        grab := TouchArea {
+            // how fast the hand is, in px for each ms
+            property <length> vx; property <duration> vt; property <float> speed;
+            property <length> sx; property <length> sy; property <bool> far; property <int> way; // 1 down, 2 to the side
+            mouse-cursor: Shots.zoom > 1 ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { land(); sx = self.mouse-x; sy = self.mouse-y; far = false; way = 0; speed = 0; vx = self.mouse-x; vt = animation-tick(); }
+                else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    pulling = false;
+                    if (way == 1 && dy > 110px) { leave(); } else {
+                        dx = 0px; dy = 0px;
+                        if (way == 2) {
+                            if (animation-tick() - vt > 90ms) { speed = 0; } // it rested before it let go
+                            if (abs(speed) > 0.3 ? speed * (slide / 1px) > 0 : abs(slide / root.width) > 0.3) { go(slide > 0px ? -1 : 1); } else { sliding = false; slide = 0px; }
+                        }
+                    }
+                    way = 0;
+                } else if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    Shots.menu-x = self.absolute-position.x + self.mouse-x; Shots.menu-y = self.absolute-position.y + self.mouse-y; Shots.menu-for = Shots.viewing;
+                }
+            }
+            moved => {
+                if (!far && abs((self.mouse-x - sx) / 1px) + abs((self.mouse-y - sy) / 1px) > 6) {
+                    far = true; way = abs((self.mouse-y - sy) / 1px) >= abs((self.mouse-x - sx) / 1px) ? 1 : 2;
+                }
+                if (far && Shots.zoom > 1) {
+                    mx = held(mx - (self.mouse-x - sx) / (fit-w * Shots.zoom), fit-w * Shots.zoom, room.width);
+                    my = held(my - (self.mouse-y - sy) / (fit-h * Shots.zoom), fit-h * Shots.zoom, room.height);
+                    sx = self.mouse-x; sy = self.mouse-y; way = 0;
+                } else if (far && !leaving && way == 2) {
+                    sliding = true;
+                    // past the last one it only gives a little
+                    slide = (self.mouse-x - sx) * ((self.mouse-x > sx ? Shots.has-before : Shots.has-after) ? 1 : 0.25);
+                    if (animation-tick() - vt > 16ms) { speed = (self.mouse-x - vx) / 1px / ((animation-tick() - vt) / 1ms); vx = self.mouse-x; vt = animation-tick(); }
+                } else if (far && !leaving) {
+                    pulling = true;
+                    dx = (self.mouse-x - sx) * 0.6;
+                    dy = max(0px, self.mouse-y - sy);
+                }
+            }
+            double-clicked => { zoom-to(Shots.zoom > 1 ? 1 : 2.5, self.mouse-x, self.mouse-y); }
+            scroll-event(e) => { zoom-to(e.delta-y > 0 ? Shots.zoom * 1.22 : Shots.zoom / 1.22, self.mouse-x, self.mouse-y); return accept; }
+        }
+    }
+    property <bool> inside: (over.has-hover || grab.has-hover || left.has-hover || right.has-hover) && !quiet;
+    left := Turn { x: 24px; y: room.y + (room.height - self.height) / 2; visible: Shots.has-before; near: inside; icon: "\u{E76B}"; clicked => { go(-1); } }
+    right := Turn { x: parent.width - 68px; y: room.y + (room.height - self.height) / 2; visible: Shots.has-after; near: inside; icon: "\u{E76C}"; clicked => { go(1); } }
+    // the others, small
+    Rectangle {
+        x: 16px; y: parent.height - 64px; width: parent.width - 32px; height: 48px; clip: true; opacity: pulling || !settled ? 0 : 1; animate opacity { duration: 140ms; }
+        HorizontalLayout {
+            x: (parent.width - self.width) / 2; width: self.preferred-width; spacing: 3px;
+            for id in Shots.strip : Rectangle {
+                property <bool> now: id == Shots.viewing;
+                width: now ? 78px : 34px; border-radius: 4px; clip: true; background: Theme.bg-surface;
+                Image { width: parent.width; height: parent.height; source: Shots.picture(id); image-fit: cover; opacity: now || t.has-hover ? 1 : 0.6; }
+                Rectangle { border-radius: 4px; border-width: now ? 2px : 0px; border-color: Theme.accent; }
+                t := TouchArea { mouse-cursor: pointer; clicked => { Shots.open(id); } }
+            }
+        }
+    }
+}
+
+export component ShotsPage inherits Rectangle {
+    property <bool> inside-game: Shots.game != "";
+    property <bool> albums: Shots.tab == 2 && !inside-game;
+    property <bool> empty: Shots.count == 0;
+
+    // Nothing on the left moves, whatever is chosen there.
+    if !empty : Rectangle {
+        x: 12px; y: 12px; width: parent.width - 24px; height: 32px;
+        if !inside-game : PillBar { x: 0; width: self.preferred-width; quiet: true; options: ["All", "★ Favorites", "By game"]; value: Shots.tab; picked(i) => { Shots.pick-tab(i); } }
+        if inside-game : HorizontalLayout {
+            x: 0; spacing: 8px; alignment: start;
+            BackButton { clicked => { Shots.back(); } }
+            Label { text: Shots.game; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+            Hint { text: Shots.about; vertical-alignment: center; }
+        }
+        if !albums : HorizontalLayout {
+            x: parent.width - self.width; width: self.preferred-width; spacing: 8px;
+            ToolButton { height: 32px; text: "+ Add"; clicked => { Shots.adding = true; } }
+            Rectangle {
+                width: 70px; border-radius: 9px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+                Press { x: 3px; width: 31px; height: 26px; icon: "\u{E71F}"; enabled: !Shots.smallest; clicked => { Shots.size(-1); } }
+                Press { x: 36px; width: 31px; height: 26px; icon: "\u{E8A3}"; enabled: !Shots.biggest; clicked => { Shots.size(1); } }
+            }
+            if !inside-game : Dropdown { width: 150px; height: 32px; border-radius: 9px; options: Shots.games; value: Shots.games[0]; picked(i) => { Shots.pick-game(i); } }
+            Dropdown { width: 106px; height: 32px; border-radius: 9px; options: ["Newest", "Oldest", "Largest"]; value: self.options[Shots.sort]; picked(i) => { Shots.pick-sort(i); } }
+        }
+    }
+    if Shots.selecting && !albums : SelectBar {
+        x: 12px; y: parent.height - 58px; width: parent.width - 24px;
+        count: Shots.chosen; all => { Shots.choose-all(); } delete => { Shots.delete(); }
+        ToolButton { height: 30px; text: "To my phone"; enabled: Shots.chosen > 0; clicked => { Shots.to-phone(); } }
+        ToolButton { height: 30px; text: "Copy"; enabled: Shots.chosen > 0; clicked => { Shots.copy(); } }
+    }
+
+    // everything, or one game
+    if !albums && !empty : Rectangle {
+        x: 0; y: 54px; width: parent.width; height: parent.height - self.y - (Shots.selecting ? 70px : 0px); clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height; step: 144px;
+            content-width: self.width; content-height: max(self.height, Shots.height + 44px);
+            changed content-height => { if (self.content-y < self.height - self.content-height) { self.jump(self.height - self.content-height); } }
+            for row in Shots.rows : Rectangle {
+                property <length> head: row.title == "" ? 0px : 40px;
+                property <bool> near: row.y + row.height + head > -flick.content-y - 250px && row.y < -flick.content-y + flick.height + 250px;
+                x: 16px; y: row.y; width: flick.width - 38px; height: row.height + head;
+                if near && row.title != "" : HorizontalLayout {
+                    x: 2px; y: 8px; height: 26px; spacing: 10px; alignment: start;
+                    Text { text: row.title; font-size: 15px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                    Hint { text: row.about; vertical-alignment: center; }
+                }
+                if near : Rectangle {
+                    x: 0; y: head; width: parent.width; height: row.height;
+                    for t in row.tiles : Tile { x: t.x; y: 0; width: t.width; height: row.height; data: t; }
+                }
+            }
+            if Shots.rows.length == 0 : VerticalLayout {
+                alignment: center; spacing: 10px;
+                Icon { text: "\u{E734}"; font-size: 34px; }
+                Hint { text: "Press the star on a picture, and you find it here."; font-size: 12px; horizontal-alignment: center; }
+            }
+            Hint { x: 18px; y: Shots.height + 12px; visible: Shots.rows.length > 0; width: flick.width - 50px; text: Shots.keys; }
+        }
+        ScrollBar { visible: flick.content-height > flick.height; x: parent.width - 14px; y: 4px; height: parent.height - 12px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+    }
+
+    if albums && !empty : shelf := Rectangle {
+        x: 0; y: 54px; width: parent.width; height: parent.height - self.y; clip: true;
+        property <int> columns: max(2, floor((self.width - 22px) / 240px));
+        property <length> side: (self.width - 38px - (columns - 1) * 16px) / columns;
+        property <length> pace: side * 0.68 + 64px;
+        covers := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height; step: 144px;
+            content-width: self.width; content-height: max(self.height, ceil(Shots.albums.length / shelf.columns) * shelf.pace + 20px);
+            for a[i] in Shots.albums : Album { x: 16px + mod(i, shelf.columns) * (shelf.side + 16px); y: 8px + floor(i / shelf.columns) * shelf.pace; width: shelf.side; height: shelf.pace - 16px; data: a; }
+        }
+        ScrollBar { visible: covers.content-height > covers.height; x: parent.width - 14px; y: 4px; height: parent.height - 12px; content-y: covers.content-y; jump(y) => { covers.jump(y); } content-height: covers.content-height; }
+    }
+
+    if empty : VerticalLayout {
+        x: 30px; width: parent.width - 60px; alignment: center; spacing: 10px;
+        Icon { text: "\u{E722}"; font-size: 40px; }
+        Label { text: "No pictures yet"; font-size: 16px; font-weight: 700; horizontal-alignment: center; }
+        Hint { text: Shots.keys; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+        HorizontalLayout { alignment: center; ToolButton { height: 34px; text: "Add pictures of mine"; on: true; clicked => { Shots.adding = true; } } }
+    }
+
+    if Shots.viewing >= 0 : Viewer { width: parent.width; height: parent.height; }
+
+    if Shots.adding : TouchArea {
+        x: 0; y: 0; width: root.width; height: root.height; clicked => { Shots.adding = false; }
+        Rectangle {
+            x: empty ? (root.width - self.width) / 2 : max(12px, root.width - self.width - 300px); y: empty ? root.height / 2 + 70px : 50px; width: 270px; height: 142px;
+            border-radius: 10px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+            TouchArea { }
+            VerticalLayout {
+                padding: 6px;
+                MenuItem { icon: "\u{E8B9}"; text: "Choose pictures"; clicked => { Shots.adding = false; Shots.add-files(); } }
+                MenuItem { icon: "\u{E8B7}"; text: "Add a whole folder"; clicked => { Shots.adding = false; Shots.add-folder(); } }
+                MenuItem { icon: Shots.finding ? "\u{E73E}" : "\u{E721}"; text: Shots.finding ? "Finds the pictures of this PC" : "Find all pictures on this PC"; clicked => { Shots.adding = false; Shots.switch-finding(); } }
+                MenuItem { icon: "\u{E7F8}"; text: "Open all my pictures with SMC"; clicked => { Shots.adding = false; Shots.be-viewer(); } }
+            }
+        }
+    }
+
+    if Shots.menu-for >= 0 : TouchArea {
+        x: 0; y: 0; width: root.width; height: root.height;
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Shots.menu-for = -1; } }
+        Rectangle {
+            x: clamp(Shots.menu-x - root.absolute-position.x, 4px, root.width - self.width - 4px);
+            y: clamp(Shots.menu-y - root.absolute-position.y, 4px, root.height - self.height - 4px);
+            width: 200px; height: 236px; border-radius: 9px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+            TouchArea { }
+            VerticalLayout {
+                padding: 6px;
+                MenuItem { icon: "\u{E8B9}"; text: "Open"; clicked => { Shots.open(Shots.menu-for); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E8C8}"; text: "Copy"; clicked => { Shots.copy(); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E8EA}"; text: "Send to my phone"; clicked => { Shots.to-phone(); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E70F}"; text: "Draw on it"; clicked => { Shots.edit(); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E734}"; text: "Add / remove favorite"; clicked => { Shots.favorite(); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E838}"; text: "Show in Explorer"; clicked => { Shots.show(); Shots.menu-for = -1; } }
+                MenuItem { icon: "\u{E74D}"; text: "Delete"; danger: true; clicked => { Shots.delete(); Shots.menu-for = -1; } }
+            }
+        }
+    }
+}

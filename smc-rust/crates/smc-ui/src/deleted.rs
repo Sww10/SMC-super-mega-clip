@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use slint::{ComponentHandle, Image, Model, VecModel};
-use smc_media::library::{is_clip_name, size_text, Places};
+use smc_media::library::{is_clip, is_clip_name, size_text, Places};
 use smc_win::bin::{self, Deleted as Gone};
 
 use crate::gallery::{file_name, when, Question};
@@ -18,6 +18,7 @@ const PICTURE_WIDTH: u32 = 192;
 #[derive(Default)]
 pub(crate) struct Page {
     list: RefCell<Vec<Gone>>,
+    chosen: RefCell<HashSet<usize>>,
 }
 
 /// Clips of the folders SMC shows; what else the user deleted is not our business.
@@ -42,7 +43,8 @@ impl App {
         ui.set_looking(true);
         let (places, dir) = (self.places_to_look(), self.data.join(PICTURES));
         std::thread::spawn(move || {
-            let list = bin::deleted(|was| ours(&places, was));
+            let mut list = bin::deleted(|was| ours(&places, was));
+            list.retain(|g| is_clip(&g.file)); // program code can be called ".ts" too
             let (all, pictures) = (list.clone(), dir.clone());
             on_ui(move |a| a.show_deleted(all, &pictures));
             let keep: HashSet<PathBuf> = list.iter().map(|g| picture_of(&dir, g)).collect();
@@ -72,17 +74,20 @@ impl App {
         ui.set_looking(false);
         let bytes = size_text(list.iter().map(|g| g.bytes).sum());
         ui.set_about(match list.len() {
-            0 => "No deleted clips".into(),
-            1 => format!("1 deleted clip · {bytes}").into(),
-            n => format!("{n} deleted clips · {bytes}").into(),
+            0 => "Clips you delete wait here".into(),
+            1 => format!("1 clip waits here and takes up {bytes}").into(),
+            n => format!("{n} clips wait here and take up {bytes}").into(),
         });
+        self.deleted.chosen.borrow_mut().clear();
+        ui.set_chosen(0);
         ui.set_rows(model(list.iter().map(|g| GoneRow {
+            chosen: false,
             name: g.was.file_stem().unwrap_or_default().to_string_lossy().as_ref().into(),
             sub: format!(
-                "{}  ·  deleted {}  ·  {}",
+                "{}  ·  {}  ·  {}",
+                size_text(g.bytes),
                 g.was.parent().map(file_name).unwrap_or_default(),
-                when(g.when),
-                size_text(g.bytes)
+                when(g.when)
             )
             .into(),
             has_thumb: picture_of(pictures, g).is_file(),
@@ -93,6 +98,7 @@ impl App {
     pub(crate) fn open_deleted(&self, open: bool) {
         self.end_preview();
         self.ui.global::<Deleted>().set_open(open);
+        self.ui.global::<Deleted>().set_selecting(false);
         if open {
             self.find_deleted();
         } else {
@@ -105,11 +111,12 @@ impl App {
             let failed = restore(&list);
             on_ui(move |a| {
                 match (list.len(), failed) {
-                    (1, 0) => a.toast(Kind::Done, "Clip restored", &file_name(&list[0].was)),
-                    (n, 0) => a.toast(Kind::Done, &format!("{n} clips restored"), "They are back where they were"),
+                    (1, 0) => a.toast(Kind::Done, "Restored", &file_name(&list[0].was)),
+                    (n, 0) => a.toast(Kind::Done, &format!("{n} files restored"), "They are back where they were"),
                     (_, n) => a.toast(Kind::Problem, &format!("{n} not restored"), "Is there enough room on the drive?"),
                 }
                 a.find_clips();
+                a.find_shots();
                 if a.ui.global::<Deleted>().get_open() {
                     a.find_deleted();
                 }
@@ -157,8 +164,29 @@ impl App {
         });
     }
 
+    /// One of them; -1 those that are chosen, -2 all.
     fn gone(&self, i: i32) -> Vec<Gone> {
-        self.deleted.list.borrow().get(i as usize).cloned().into_iter().collect()
+        let (list, chosen) = (self.deleted.list.borrow(), self.deleted.chosen.borrow());
+        match i {
+            -2 => list.clone(),
+            -1 => list.iter().enumerate().filter(|(i, _)| chosen.contains(i)).map(|(_, g)| g.clone()).collect(),
+            i => list.get(i as usize).cloned().into_iter().collect(),
+        }
+    }
+
+    fn choose_gone(&self, change: impl FnOnce(&mut HashSet<usize>, usize)) {
+        let (ui, list) = (self.ui.global::<Deleted>(), self.deleted.list.borrow());
+        let mut chosen = self.deleted.chosen.borrow_mut();
+        change(&mut chosen, list.len());
+        let rows = ui.get_rows();
+        for (i, row) in rows.iter().enumerate() {
+            let on = chosen.contains(&i);
+            if row.chosen != on {
+                rows.set_row_data(i, GoneRow { chosen: on, ..row });
+            }
+        }
+        ui.set_chosen(chosen.len() as i32);
+        ui.set_chosen_size(size_text(chosen.iter().filter_map(|i| list.get(*i)).map(|g| g.bytes).sum()).into());
     }
 
     pub(crate) fn connect_deleted(&self) {
@@ -167,9 +195,26 @@ impl App {
         d.on_show(|| with_app(|a| a.open_deleted(true)));
         d.on_close(|| with_app(|a| a.open_deleted(false)));
         d.on_restore(|i| with_app(|a| a.bring_back(a.gone(i))));
-        d.on_restore_all(|| with_app(|a| a.bring_back(a.deleted.list.borrow().clone())));
+        d.on_choose(|i| {
+            with_app(|a| {
+                a.choose_gone(|c, _| {
+                    if !c.remove(&(i as usize)) {
+                        c.insert(i as usize);
+                    }
+                })
+            })
+        });
+        d.on_choose_all(|on| with_app(|a| a.choose_gone(|c, n| *c = if on { (0..n).collect() } else { HashSet::new() })));
+        d.set_forever(self.settings.borrow().delete_forever);
+        d.on_switch_forever(|| {
+            with_app(|a| {
+                let on = !a.settings.borrow().delete_forever;
+                a.settings.borrow_mut().delete_forever = on;
+                a.save();
+                a.ui.global::<Deleted>().set_forever(on);
+            })
+        });
         d.on_erase(|i| with_app(|a| a.ask_erase(a.gone(i))));
-        d.on_empty(|| with_app(|a| a.ask_erase(a.deleted.list.borrow().clone())));
         d.on_picture(|i| {
             let mut image = Image::default();
             with_app(|a| {

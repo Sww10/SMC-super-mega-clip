@@ -8,20 +8,22 @@ use slint::{ComponentHandle, Model, SharedString, VecModel};
 use smc_audio::mic;
 use smc_core::config::{preset, Config, Custom, Encoder, MicMode, AUDIO_KBPS, CUSTOM, FPS, HEIGHTS, PRESETS};
 use smc_core::hotkey::find_clash;
-use smc_core::replay::{buffer_seconds, label, BUFFER_LIMIT, parse_length, Slot, MAX_SLOTS};
-use smc_core::theme::themes;
+use smc_core::replay::{self, buffer_seconds, label, BUFFER_LIMIT, parse_length, Slot, MAX_SLOTS};
 use smc_media::folders::{find, Found};
-use smc_media::library::size_text;
+use smc_media::library::{self, size_text};
+use smc_media::programs::belongs_to_program;
 use smc_recorder::options::MIC_TRACK;
 use smc_store::Settings;
+use smc_win::pc::Card;
+use smc_win::pc::{drives, Drive};
 
-use crate::draft::{check_folder, shown, CAPTURES};
+use crate::draft::{check_folder, default_clips_dir, not_the_drive, shown, CAPTURES};
 use crate::system::{in_explorer_menu, starts_with_windows};
-use crate::{model, on_ui, with_app, App, FolderRow, KeyGroup, KeyRow, Kind, Player, Prefs, Preset, ReplayButton, Volume};
+use crate::{model, on_ui, with_app, App, DriveRow, FolderRow, KeyGroup, KeyRow, Kind, Player, Prefs, Preset, ReplayButton, Volume};
 
 const CAPTURE_PAGE: i32 = 1;
 const SETTINGS_PAGE: i32 = 4;
-const QUICK: [u32; 8] = [15, 30, 60, 90, 120, 180, 300, 600];
+pub(crate) const QUICK: [u32; 11] = [15, 30, 60, 90, 120, 180, 300, 420, 600, 900, 1200];
 /// In the order of `Settings::audio_levels`.
 const TRACKS: [&str; 4] = ["Game", "Discord", "Microphone", "Other apps"];
 /// In the order the page shows them.
@@ -46,6 +48,11 @@ const COPY_CLIP: i32 = 7;
 const MIC_MUTE: i32 = 8;
 const FOLLOW: i32 = 9;
 const SLOT: i32 = 10;
+const SHOT: i32 = 20;
+const SHOT_AREA: i32 = 21;
+const LAST_SHOT: i32 = 22;
+const DRAW_SHOT: i32 = 23;
+const TO_PHONE: i32 = 24;
 
 /// Every shortcut: which one, what it does (for "already used for ..."), its keys.
 fn shortcuts(s: &Settings) -> Vec<(i32, String, String)> {
@@ -60,6 +67,11 @@ fn shortcuts(s: &Settings) -> Vec<(i32, String, String)> {
         (COPY_CLIP, "copying the last clip", &s.hotkey_copy_clip),
         (MIC_MUTE, "muting the microphone", &s.hotkey_mic_mute),
         (FOLLOW, "following the mouse", &s.hotkey_follow_mouse),
+        (SHOT, "screenshots", &s.hotkey_shot),
+        (SHOT_AREA, "screenshots of a part", &s.hotkey_shot_area),
+        (LAST_SHOT, "opening the last picture", &s.hotkey_last_shot),
+        (DRAW_SHOT, "drawing on the last picture", &s.hotkey_draw_shot),
+        (TO_PHONE, "sending to the phone", &s.hotkey_to_phone),
     ]
     .map(|(id, what, keys)| (id, what.to_string(), keys.clone()))
     .into();
@@ -90,6 +102,11 @@ fn set_shortcut(s: &mut Settings, id: i32, keys: &str) -> Result<(), String> {
         COPY_CLIP => s.hotkey_copy_clip = keys,
         MIC_MUTE => s.hotkey_mic_mute = keys,
         FOLLOW => s.hotkey_follow_mouse = keys,
+        SHOT => s.hotkey_shot = keys,
+        SHOT_AREA => s.hotkey_shot_area = keys,
+        LAST_SHOT => s.hotkey_last_shot = keys,
+        DRAW_SHOT => s.hotkey_draw_shot = keys,
+        TO_PHONE => s.hotkey_to_phone = keys,
         TALK => edit(s, |c| {
             if keys.is_empty() {
                 c.mic_mode = MicMode::Always;
@@ -105,6 +122,15 @@ fn set_shortcut(s: &mut Settings, id: i32, keys: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The five usual buttons, without the keys that do something else here.
+fn usual_for(s: &Settings) -> Vec<Slot> {
+    let all = shortcuts(s);
+    let taken: Vec<(&str, &str)> = all.iter().filter(|k| k.0 < SLOT).map(|(_, what, k)| (what.as_str(), k.as_str())).collect();
+    let mut v = replay::usual();
+    v.iter_mut().filter(|x| find_clash(&taken, &x.hotkey).is_some()).for_each(|x| x.hotkey.clear());
+    v
+}
+
 fn edit(s: &mut Settings, f: impl FnOnce(&mut Config)) {
     let mut c = s.core_config();
     f(&mut c);
@@ -112,12 +138,13 @@ fn edit(s: &mut Settings, f: impl FnOnce(&mut Config)) {
 }
 
 /// "1:00", always with minutes, as it is typed.
-fn clock(secs: u32) -> String {
+pub(crate) fn clock(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 #[derive(Default)]
 pub(crate) struct Page {
+    drives: RefCell<Vec<Drive>>,
     /// Rows are changed in place, so that a slider is not replaced while it is dragged.
     volumes: Rc<VecModel<Volume>>,
     /// What the search found, and whether the user ticked it.
@@ -125,6 +152,8 @@ pub(crate) struct Page {
     /// Push-to-talk was chosen before it had a key.
     wants_talk: Cell<bool>,
     pub talking: Cell<bool>,
+    /// Whether our own engine records, and what it makes; or why not although the user wishes for it.
+    pub own: RefCell<(bool, String)>,
 }
 
 impl App {
@@ -144,10 +173,28 @@ impl App {
             primary: x.primary,
         })));
         ui.set_full(c.slots.len() >= MAX_SLOTS);
+        ui.set_usual(c.slots == usual_for(&s));
         let longest = buffer_seconds(&c.slots) - 1;
         let mb = q.mb_per_minute() * f64::from(longest) / 60.0;
-        ui.set_memory(if mb < f64::from(BUFFER_LIMIT) {
-            format!("SMC keeps the last {} in memory (about {mb:.0} MB of RAM) so every button above is ready.", clock(longest))
+        let (own, engine) = self.prefs.own.borrow().clone();
+        ui.set_own_engine(s.own_engine);
+        ui.set_engine_advice(self.engine_advice().into());
+        ui.set_own_engine_note(match () {
+            _ if !s.own_engine => "OBS records now. It needs much more memory; use it only if something looks wrong with SMC's engine.".into(),
+            _ if engine.is_empty() => "Starting…".into(),
+            _ if own => engine.clone().into(),
+            _ => format!("OBS records for now: {engine}.").into(),
+        });
+        ui.set_memory(if own {
+            // There the sound waits as it is: four tracks, 46 MB a minute.
+            let mb = (f64::from(q.bitrate_kbps) * 60.0 / 8000.0 + 46.0) * f64::from(longest) / 60.0;
+            format!(
+                "SMC keeps only what your longest button needs: the last {}, about {:.1} GB on the disk, none of it in memory. Turn that button off, and it keeps less at once.",
+                clock(longest),
+                mb / 1000.0
+            )
+        } else if mb < f64::from(BUFFER_LIMIT) {
+            format!("SMC keeps only what your longest button needs: the last {}, about {mb:.0} MB of memory. Turn that button off, and it keeps less at once.", clock(longest))
         } else {
             let fits = (f64::from(BUFFER_LIMIT) / q.mb_per_minute() * 60.0) as u32;
             format!("At this quality only the last {} fit in memory. Lower the bitrate for longer replays.", clock(fits))
@@ -158,6 +205,13 @@ impl App {
             let off = if x.enabled { "" } else { "  (off)" };
             row(SLOT + i as i32, &format!("Save the last {}{off}", clock(x.seconds)), &x.hotkey)
         });
+        let pictures = || vec![
+            row(SHOT, "Screenshot of the whole screen", &s.hotkey_shot),
+            row(SHOT_AREA, "Screenshot of a part", &s.hotkey_shot_area),
+            row(LAST_SHOT, "Open the last picture", &s.hotkey_last_shot),
+            row(DRAW_SHOT, "Draw on the last picture", &s.hotkey_draw_shot),
+        ];
+        ui.set_picture_keys(model(pictures()));
         ui.set_shortcuts(model([
             group("Instant Replay", saves.chain([row(REPLAY_SWITCH, "Replay on / off", &s.hotkey_replay_toggle)]).collect()),
             group("Recording", vec![
@@ -165,10 +219,12 @@ impl App {
                 row(MARK, "Mark this moment with a ★", &s.hotkey_marker),
                 row(FOLLOW, "Follow the mouse on / off", &s.hotkey_follow_mouse),
             ]),
+            group("Pictures", pictures()),
             group("SMC and your clips", vec![
                 row(OPEN, "Open / close SMC", &s.hotkey_overlay),
                 row(LAST_CLIP, "Open the last clip", &s.hotkey_last_clip),
                 row(COPY_CLIP, "Copy the last clip", &s.hotkey_copy_clip),
+                row(TO_PHONE, "Send the newest clip or picture to my phone", &s.hotkey_to_phone),
             ]),
             group("Microphone", vec![
                 row(MIC_MUTE, "Mute / unmute", &s.hotkey_mic_mute),
@@ -205,9 +261,17 @@ impl App {
             sub: if Path::new(f).is_dir() { "" } else { "Not there right now" }.into(),
             picked: false,
         })));
+        ui.set_drives(model(self.prefs.drives.borrow().iter().map(|d| DriveRow {
+            name: d.root.to_string_lossy().trim_end_matches('\\').into(),
+            free: format!("{:.0} GB free of {:.0}", d.free_gb, d.total_gb).into(),
+            full: (1.0 - d.free_gb / d.total_gb.max(0.1)) as f32,
+            used: Path::new(&s.clips_dir).starts_with(&d.root),
+        })));
         ui.set_noise(s.mic_noise_suppression);
         ui.set_sort(s.auto_sort_by_game);
         ui.set_notify(s.toast_notifications);
+        ui.set_hello(s.game_hello);
+        ui.set_windows_shots(s.windows_shots);
         ui.set_sound(s.ui_sounds);
         ui.set_preview(s.hover_preview);
         ui.set_track(s.track_pc_time);
@@ -244,6 +308,7 @@ impl App {
         }
         drop(s);
         self.show_mics();
+        self.show_shot_keys();
     }
 
     /// Open "More options" with the quality that is in use.
@@ -262,7 +327,7 @@ impl App {
 
     /// In the order of the page.
     fn encoders(&self) -> &'static [Encoder] {
-        if self.pc.nvidia { &[Encoder::Nvenc, Encoder::Hevc, Encoder::Av1, Encoder::X264] } else { &[Encoder::X264] }
+        if self.pc.card != Card::Other { &[Encoder::Nvenc, Encoder::Hevc, Encoder::Av1, Encoder::X264] } else { &[Encoder::X264] }
     }
 
     /// The choices under "More options". None: the bitrate is not a number.
@@ -290,7 +355,7 @@ impl App {
                     Encoder::Nvenc => "Best choice: plays everywhere",
                     Encoder::Hevc => "Sharper. Discord may not play it",
                     Encoder::Av1 => "Sharpest. RTX 40 card or newer",
-                    Encoder::X264 => "For PCs without an NVIDIA card",
+                    Encoder::X264 => "For PCs whose graphics card can not do it",
                 }.into());
                 format!("about {mb:.0} MB per minute, {:.0} MB for a 3 minute clip{note}", mb * 3.0)
             }
@@ -400,8 +465,10 @@ impl App {
         let opened = smc_win::folder::pick(&start, |picked| {
             on_ui(move |a| {
                 a.dialog_open(false);
-                if let Some(dir) = picked {
-                    done(a, dir);
+                match picked {
+                    Ok(Some(dir)) => done(a, dir),
+                    Ok(None) => {}
+                    Err(e) => a.toast(Kind::Problem, "This folder can not be used", &e.message()),
                 }
             })
         });
@@ -411,7 +478,41 @@ impl App {
         }
     }
 
+    /// Which drives there are can change while SMC runs. An unplugged or sleeping one is slow to answer.
+    fn find_drives(&self) {
+        std::thread::spawn(|| {
+            let all = drives();
+            on_ui(move |a| {
+                if a.prefs.drives.replace(all.clone()) != all {
+                    a.show_prefs();
+                }
+            });
+        });
+    }
+
+    /// New clips go to another drive.
+    fn pick_drive(&self, i: usize) {
+        let Some(root) = self.prefs.drives.borrow().get(i).map(|d| d.root.clone()) else { return };
+        let usual = default_clips_dir();
+        if !Path::new(&self.settings.borrow().clips_dir).starts_with(&root) {
+            self.save_clips_in(if usual.starts_with(&root) { usual } else { root });
+        }
+    }
+
+    /// Tell how many clips a folder brought: none at all looks like a fault.
+    fn count_clips(&self, dirs: Vec<PathBuf>) {
+        std::thread::spawn(move || {
+            let count: usize = dirs.iter().filter_map(|d| library::count(d).ok()).sum();
+            on_ui(move |a| match count {
+                0 => a.toast(Kind::Info, "No videos in it", "SMC looked inside and found none"),
+                1 => a.toast(Kind::Done, "Added to the Gallery", "1 clip"),
+                n => a.toast(Kind::Done, "Added to the Gallery", &format!("{n} clips")),
+            });
+        });
+    }
+
     fn save_clips_in(&self, dir: PathBuf) {
+        let dir = not_the_drive(dir);
         let old = PathBuf::from(&self.settings.borrow().clips_dir);
         if dir == old || !self.may_restart() {
             return;
@@ -440,29 +541,57 @@ impl App {
             std::iter::once(&s.clips_dir).chain(&s.library_folders).map(PathBuf::from).collect()
         };
         let known = all.len();
-        let mut dirs = dirs.to_vec();
-        dirs.sort_by_key(|d| d.components().count());
-        for d in dirs {
+        if let Some((d, e)) = dirs.iter().find_map(|d| Some((d, std::fs::read_dir(d).err()?))) {
+            let why = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "Windows does not let SMC look into it".to_string(),
+                _ => e.to_string(),
+            };
+            return self.toast(Kind::Problem, &format!("{} can not be opened", d.display()), &why);
+        }
+        let mut sorted = dirs.to_vec();
+        sorted.sort_by_key(|d| d.components().count());
+        for d in sorted {
             if !all.iter().any(|a| d.starts_with(a)) {
                 all.push(d);
             }
         }
         let new = all.split_off(known);
         if new.is_empty() {
-            return self.toast(Kind::Info, "Already in the Gallery", "");
+            let inside = dirs.first().and_then(|d| all.iter().find(|a| d.starts_with(a)));
+            let inside = inside.map(|a| format!("Everything in {} is", a.display())).unwrap_or_default();
+            self.find_clips();
+            return self.toast(Kind::Info, "Already in the Gallery", &inside);
         }
         self.prefs.found.borrow_mut().retain(|f| !new.iter().any(|n| f.0.path.starts_with(n)));
         self.show_found();
         if self.prefs.found.borrow().is_empty() {
             self.ui.global::<Prefs>().set_search_text("".into());
         }
-        let text = match &new[..] {
-            [one] => one.to_string_lossy().into_owned(),
-            more => format!("{} folders", more.len()),
-        };
         self.change(|s| s.library_folders.extend(new.iter().map(|d| d.to_string_lossy().into_owned())));
-        self.toast(Kind::Done, "Added to the Gallery", &text);
         self.find_clips();
+        self.count_clips(new);
+    }
+
+    /// Once: before 3.1 the search also offered the folders of games, with their menus and trailers.
+    pub(crate) fn sort_out_games(&self) {
+        if self.settings.borrow().games_sorted_out {
+            return;
+        }
+        let folders = self.settings.borrow().library_folders.clone();
+        std::thread::spawn(move || {
+            let bad: Vec<String> = folders.into_iter().filter(|f| belongs_to_program(Path::new(f))).collect();
+            on_ui(move |a| {
+                a.change(|s| {
+                    s.games_sorted_out = true;
+                    s.library_folders.retain(|f| !bad.contains(f));
+                });
+                if !bad.is_empty() {
+                    let what = if bad.len() == 1 { "1 folder".into() } else { format!("{} folders", bad.len()) };
+                    a.toast(Kind::Info, "The Gallery is tidied up", &format!("{what} of games held no clips of yours"));
+                    a.find_clips();
+                }
+            });
+        });
     }
 
     /// The folders with a tick.
@@ -481,13 +610,19 @@ impl App {
         self.show_found();
         let s = self.settings.borrow();
         let known: Vec<PathBuf> = std::iter::once(&s.clips_dir).chain(&s.library_folders).map(PathBuf::from).collect();
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
         std::thread::spawn(move || {
-            let found = find(&home, &known);
+            let drives: Vec<PathBuf> = drives().into_iter().map(|d| d.root).collect();
+            let names: Vec<String> = drives.iter().map(|d| d.to_string_lossy().trim_end_matches('\\').to_string()).collect();
+            let found = find(&smc_win::folder::usual(), &drives, &known);
             on_ui(move |a| {
                 let ui = a.ui.global::<Prefs>();
                 ui.set_searching(false);
-                let text = if found.is_empty() { "No other folders with clips were found." } else { "Folders with videos. Tick the ones you want in the Gallery, then press Add." };
+                let where_ = names.join(", ");
+                let text = if found.is_empty() {
+                    format!("Looked through {where_}: no other folders with clips.")
+                } else {
+                    format!("Folders with videos on {where_}. Tick the ones you want in the Gallery, then press Add.")
+                };
                 ui.set_search_text(text.into());
                 a.prefs.found.replace(found.into_iter().map(|f| (f, false)).collect());
                 a.show_found();
@@ -503,6 +638,16 @@ impl App {
             picked: *picked,
         })));
         ui.set_found_picked(found.iter().filter(|f| f.1).count() as i32);
+    }
+
+    /// What the card in this PC means for recording.
+    pub(crate) fn engine_advice(&self) -> &'static str {
+        match self.pc.card {
+            Card::Nvidia => "You have an NVIDIA card: SMC's engine uses its encoder directly, so your game hardly notices. Recommended.",
+            Card::Amd => "You have an AMD card: SMC's engine uses its encoder, so your game hardly notices. Recommended.",
+            Card::Intel => "You have Intel graphics: SMC's engine uses its encoder (Quick Sync). Recommended.",
+            Card::Other => "Your graphics card brings no encoder, so your processor does the work. Choose the quality \"Light\".",
+        }
     }
 
     pub(crate) fn open_page(&self, page: i32) {
@@ -544,6 +689,7 @@ impl App {
                 a.stop_recording();
                 let ui = a.ui.global::<Prefs>();
                 ui.set_problem("".into());
+                a.find_drives();
                 ui.set_tab(i);
                 a.open_page(SETTINGS_PAGE);
             })
@@ -563,7 +709,7 @@ impl App {
                 }
             })
         });
-        let encoders: &[&str] = if self.pc.nvidia { &["NVIDIA H.264", "NVIDIA HEVC", "NVIDIA AV1", "Processor"] } else { &["Processor"] };
+        let encoders: &[&str] = if self.pc.card != Card::Other { &["H.264", "HEVC", "AV1", "Processor"] } else { &["Processor"] };
         p.set_own_encoders(model(encoders.iter().map(|e| SharedString::from(*e))));
         p.on_open_own(|| with_app(App::open_own));
         p.on_own_changed(|| with_app(App::show_own_size));
@@ -592,7 +738,23 @@ impl App {
                 })
             })
         });
-        p.on_add_button(|| with_app(|a| a.change_slots(|v| v.push(Slot::new(120, "")))));
+        p.on_add_button(|| {
+            with_app(|a| {
+                let (have, all) = (a.slots(), usual_for(&a.settings.borrow()));
+                // One of the usual five that is not there yet.
+                let new = all.iter().find(|u| !have.iter().any(|h| h.seconds == u.seconds)).or(all.first());
+                let key = all.iter().map(|u| &u.hotkey).find(|k| !have.iter().any(|h| h.hotkey == **k)).cloned();
+                let new = Slot::new(new.map_or(120, |u| u.seconds), &key.unwrap_or_default());
+                a.change_slots(|v| v.push(new));
+            })
+        });
+        p.on_usual_buttons(|| {
+            with_app(|a| {
+                a.stop_recording();
+                let new = usual_for(&a.settings.borrow());
+                a.change_slots(|v| *v = new);
+            })
+        });
         p.on_listen(|id| with_app(|a| a.listen(id)));
         p.on_clear(|id| {
             with_app(|a| {
@@ -611,6 +773,7 @@ impl App {
         });
         p.on_refresh_mics(|| with_app(App::find_mics));
         p.on_pick_talk(|i| with_app(|a| a.pick_talk(i == 1)));
+        p.on_pick_drive(|i| with_app(|a| a.pick_drive(i as usize)));
         p.on_browse(|| with_app(|a| a.pick_folder(App::save_clips_in)));
         p.on_add_folder(|| with_app(|a| a.pick_folder(|a, dir| a.add_folders(&[dir]))));
         p.on_remove_folder(|i| {
@@ -648,7 +811,7 @@ impl App {
         });
         p.on_switch(|which| {
             with_app(|a| {
-                if which == 0 && !a.may_restart() {
+                if matches!(which, 0 | 9) && !a.may_restart() {
                     return;
                 }
                 // Windows keeps these two; the settings only remember the wish.
@@ -665,6 +828,10 @@ impl App {
                         3 => &mut s.ui_sounds,
                         7 => &mut s.hover_preview,
                         8 => &mut s.follow_mouse_monitor,
+                        9 => &mut s.own_engine,
+                        10 => &mut s.game_hello,
+                        11 => &mut s.copy_shots,
+                        12 => &mut s.windows_shots,
                         5 => return s.run_on_startup = starts_with_windows(),
                         6 => return s.open_files_with_smc = in_explorer_menu(),
                         _ => &mut s.track_pc_time,
@@ -695,7 +862,7 @@ impl App {
         p.on_pick_theme(|i| {
             with_app(|a| {
                 a.show_theme(i as usize);
-                a.settings.borrow_mut().theme_id = themes()[i as usize].id.into();
+                a.settings.borrow_mut().theme_id = a.look_at(i as usize).id;
                 a.save();
             })
         });
@@ -709,11 +876,11 @@ mod tests {
     #[test]
     fn shortcuts_never_share_keys() {
         let mut s = Settings::default();
-        assert_eq!(set_shortcut(&mut s, RECORD, "alt+s").unwrap_err(), "ALT + S is already used for the 1:00 replay");
+        assert_eq!(set_shortcut(&mut s, RECORD, "alt+1").unwrap_err(), "ALT + 1 is already used for the 30 sec replay");
         assert_eq!(set_shortcut(&mut s, SLOT, "alt+z").unwrap_err(), "ALT + Z is already used for opening SMC");
         set_shortcut(&mut s, SLOT, "mouse4").unwrap();
-        set_shortcut(&mut s, RECORD, "alt+s").unwrap();
-        assert_eq!((s.replay_slots[0].hotkey.as_str(), s.hotkey_record.as_str()), ("mouse4", "alt+s"));
+        set_shortcut(&mut s, RECORD, "alt+1").unwrap();
+        assert_eq!((s.replay_slots[0].hotkey.as_str(), s.hotkey_record.as_str()), ("mouse4", "alt+1"));
         assert_eq!(set_shortcut(&mut s, LAST_CLIP, "alt+m").unwrap_err(), "ALT + M is already used for marking a moment");
         set_shortcut(&mut s, OPEN, "f9").unwrap();
         set_shortcut(&mut s, OPEN, "").unwrap();

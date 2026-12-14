@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, TimerMode};
-use smc_win::screen::{in_front, stay_on_top, whole, work_area, Area, ClickOutside};
+use smc_win::screen::{cloak, fade_to, in_front, likes_motion, stay_on_top, whole, work_area, Area, ClickOutside};
 
-use crate::{with_app, App, Ask, Kind, Library, Player, Setup};
+use crate::{with_app, App, Arrive, Ask, Kind, Library, Player, Setup};
 
 const SIDEBAR: f32 = 365.0;
 /// Sidebar and page.
@@ -18,11 +18,19 @@ const OPEN_MIN: f32 = SIDEBAR + 780.0;
 /// The small player: its width, the room for its buttons and from the corner of the screen.
 const SMALL: (f32, f32, f32) = (480.0, 44.0, 16.0);
 const SLIDE: Duration = Duration::from_millis(200);
+/// The window appears where it stands, and what is in it comes to rest: how long each takes. Nothing travels over the
+/// screen, and nothing ever stands left of the edge, because another monitor may be there.
+const COME: (f32, f32) = (0.22, 0.46);
+const LEAVE: f32 = 0.14;
+/// A slow picture must not make the window jump: one step counts no more than this.
+const STEP: f32 = 0.022;
 
 #[derive(Default)]
 pub(crate) struct Dock {
     slide: slint::Timer,
     watch: slint::Timer,
+    motion: slint::Timer,
+    leaving: Cell<bool>,
     outside: RefCell<ClickOutside>,
     /// A Windows dialog of ours is open; clicks into it are not clicks elsewhere.
     dialog: Cell<bool>,
@@ -91,17 +99,20 @@ impl App {
             l.set_columns(columns);
             self.show_clips();
         }
+        self.shots_width(page);
         let wide = self.ui.get_page() >= 0 || self.ui.global::<Setup>().get_open();
         self.set_width(if wide { open } else { SIDEBAR });
     }
 
     /// Show a page; the one that is open, or -1, closes.
     pub(crate) fn go(&self, page: i32) {
+        self.settle();
         let now = self.ui.get_page();
         let to = if page == now { -1 } else { page };
         self.end_preview();
         if now >= 0 && to >= 0 {
-            return self.ui.set_page(to);
+            self.ui.set_page(to);
+            return self.show_usage();
         }
         self.fit();
         let (a, scale) = self.screen();
@@ -109,6 +120,7 @@ impl App {
         let (from, until) = if to >= 0 { (SIDEBAR, open) } else { (open, SIDEBAR) };
         if to >= 0 {
             self.ui.set_page(to);
+            self.show_usage();
         }
         let start = Instant::now();
         self.dock.slide.start(TimerMode::Repeated, Duration::from_millis(8), move || {
@@ -129,16 +141,100 @@ impl App {
         self.dock.dialog.set(open);
     }
 
-    pub(crate) fn show_window(&self) {
+    /// The window where it belongs, whole and at rest.
+    fn settle(&self) {
+        self.dock.leaving.set(false);
+        if self.dock.motion.running() {
+            self.dock.motion.stop();
+            self.seen(1.0);
+        }
+        self.ui.global::<Arrive>().set_t(1.0);
+    }
+
+    fn seen(&self, part: f32) {
+        if let Some(w) = self.window_id() {
+            fade_to(w, part);
+        }
+    }
+
+    /// It fades in, and its lines settle softly.
+    fn come(&self) {
+        self.seen(0.0);
+        self.ui.global::<Arrive>().set_t(0.0);
+        let (last, gone) = (Cell::new(None::<Instant>), Cell::new(0.0f32));
+        self.dock.motion.start(TimerMode::Repeated, Duration::from_millis(8), move || {
+            let step = last.replace(Some(Instant::now())).map_or(0.0, |l| l.elapsed().as_secs_f32().min(STEP));
+            let before = gone.get();
+            gone.set(before + step);
+            with_app(|a| {
+                if before < COME.0 {
+                    let t = (gone.get() / COME.0).min(1.0);
+                    a.seen(t * t * (3.0 - 2.0 * t));
+                }
+                a.ui.global::<Arrive>().set_t((gone.get() / COME.1).min(1.0));
+                if gone.get() >= COME.1 {
+                    a.dock.motion.stop();
+                }
+            })
+        });
+    }
+
+    /// The user closes the window: it fades away.
+    fn glide_away(&self) {
+        let calm = self.ui.global::<Player>().get_mode() != 0 || self.ui.global::<Setup>().get_open();
+        if calm || !self.ui.window().is_visible() || !likes_motion() {
+            return self.hide_window();
+        }
+        self.dock.slide.stop();
         self.fit();
-        if self.ui.show().is_err() {
+        self.settle();
+        self.dock.watch.stop();
+        self.dock.leaving.set(true);
+        let start = Instant::now();
+        self.dock.motion.start(TimerMode::Repeated, Duration::from_millis(8), move || {
+            with_app(|a| {
+                let t = start.elapsed().as_secs_f32() / LEAVE;
+                if t >= 1.0 {
+                    return a.hide_window();
+                }
+                a.seen((1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t));
+            })
+        });
+    }
+
+    pub(crate) fn show_window(&self) {
+        let new = !self.ui.window().is_visible() || self.dock.leaving.get();
+        self.settle();
+        let calm = self.ui.global::<Player>().get_mode() != 0 || self.ui.global::<Setup>().get_open();
+        let glide = new && !calm && likes_motion();
+        let known = self.window_id().filter(|_| glide);
+        if let Some(w) = known {
+            cloak(w, true);
+        }
+        self.fit();
+        let shown = self.ui.show().is_ok();
+        if shown {
+            self.fit(); // the scaling of the screen is known for sure only now
+            if glide {
+                self.come();
+            } else if let Some(w) = self.window_id() {
+                fade_to(w, 1.0);
+            }
+        }
+        if let Some(w) = known {
+            cloak(w, false);
+        }
+        if !shown {
             return;
         }
-        self.fit(); // the scaling of the screen is known for sure only now
         self.ui.window().with_winit_window(|w| w.focus_window());
+        if self.ui.global::<Setup>().get_open() {
+            self.blur_soon();
+        }
         self.refresh_status();
         self.show_usage();
         self.find_clips();
+        self.find_shots();
         self.wake_player();
         // Without the icon there would be no way back.
         if self.tray.borrow().is_some() {
@@ -177,12 +273,15 @@ impl App {
         let (p, s) = (self.ui.window().position(), self.ui.window().size());
         let here = Area { x: p.x, y: p.y, width: s.width as i32, height: s.height as i32 };
         if self.dock.outside.borrow_mut().check(here) && !busy {
-            self.hide_window();
+            self.glide_away();
         }
     }
 
+    /// At once, for everything that needs the screen free.
     pub(crate) fn hide_window(&self) {
         self.dock.watch.stop();
+        self.dock.motion.stop();
+        self.dock.leaving.set(false);
         self.give_way(false);
         self.stop_recording();
         self.ui.set_menu_for(-1);
@@ -193,7 +292,7 @@ impl App {
 
     /// The shortcut that opens SMC also closes it.
     pub(crate) fn switch_window(&self) {
-        if self.ui.window().is_visible() {
+        if self.ui.window().is_visible() && !self.dock.leaving.get() {
             self.close_window();
         } else {
             self.show_window();
@@ -206,7 +305,7 @@ impl App {
             let _ = slint::quit_event_loop();
             return;
         }
-        self.hide_window();
+        self.glide_away();
         if !self.dock.said_goodbye.replace(true) {
             self.tell(Kind::Info, "SMC is still running", "Find it next to the clock");
         }

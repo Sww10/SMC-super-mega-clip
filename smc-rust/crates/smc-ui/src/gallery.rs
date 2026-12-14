@@ -30,7 +30,7 @@ pub(crate) const COPIES: &str = "copies";
 /// The program the last ones were pasted into may still be reading them.
 const KEEP_COPIES: usize = 4;
 const ALL_GAMES: &str = "All Games";
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
     "December",
 ];
@@ -65,7 +65,7 @@ pub(crate) fn mixed_copy(
 }
 
 pub(crate) struct Gallery {
-    clips: RefCell<Vec<Clip>>,
+    pub(crate) clips: RefCell<Vec<Clip>>,
     filter: RefCell<Filter>,
     page: Cell<usize>,
     /// The clips on the page, in the order of their cards.
@@ -77,7 +77,9 @@ pub(crate) struct Gallery {
     selecting: Cell<bool>,
     /// The clip that was watched last.
     last: RefCell<PathBuf>,
-    selected: RefCell<HashSet<PathBuf>>,
+    pub(crate) selected: RefCell<HashSet<PathBuf>>,
+    /// The list that is open; empty: none.
+    pub(crate) list: RefCell<String>,
     question: RefCell<Option<Question>>,
     /// The user knows that ffmpeg is missing.
     no_tools: Cell<bool>,
@@ -91,8 +93,13 @@ pub(crate) enum Question {
     /// Remove SMC from this PC.
     Leave,
     Delete(Vec<PathBuf>),
+    /// The name of a list: what it is called now (empty: a new one), and what goes into it.
+    List(String, Vec<PathBuf>),
+    DropList(String),
     Rename(PathBuf),
     TakeBack(Sent),
+    /// A theme of the user, by the name the server gave it.
+    Unpublish(String),
 }
 
 impl Gallery {
@@ -108,6 +115,7 @@ impl Gallery {
             selecting: Cell::default(),
             last: RefCell::default(),
             selected: RefCell::default(),
+            list: RefCell::default(),
             question: RefCell::default(),
             no_tools: Cell::default(),
             search: Arc::default(),
@@ -234,6 +242,7 @@ impl App {
         let total = size_text(clips.iter().map(|c| c.bytes).sum());
         let plural = if clips.len() == 1 { "" } else { "s" };
         let all = format!("{} clip{plural} · {total}", clips.len());
+        ui.set_all(clips.len() as i32);
         ui.set_summary(if clips.is_empty() { "No clips yet".into() } else { all.as_str().into() });
         self.show_latest(&clips);
 
@@ -246,11 +255,15 @@ impl App {
         if self.gallery.month.get().is_some_and(|m| !dates.contains_key(&m)) {
             self.gallery.month.set(None);
         }
-        let date_text = |m: &(u16, u16)| format!("{} ({})", month_name(*m), dates[m]);
-        ui.set_dates(model(
-            std::iter::once(ALL_DATES.to_string()).chain(dates.keys().rev().map(date_text)).map(SharedString::from),
-        ));
-        ui.set_date(self.gallery.month.get().map_or(ALL_DATES.into(), |m| date_text(&m).into()));
+        let names = dates.keys().rev().map(|m| month_name(*m));
+        ui.set_dates(model(std::iter::once(ALL_DATES.to_string()).chain(names).map(SharedString::from)));
+        let count = |n: usize| SharedString::from(n.to_string());
+        ui.set_date_counts(model(std::iter::once(clips.len()).chain(dates.values().rev().copied()).map(count)));
+        ui.set_date(self.gallery.month.get().map_or(ALL_DATES.into(), |m| month_name(m).into()));
+        self.show_lists(&clips);
+        if let Some(inside) = self.open_list() {
+            found.retain(|c| inside.contains(&c.path));
+        }
         if let Some(m) = self.gallery.month.get() {
             found.retain(|c| month_of(c) == m);
         }
@@ -258,14 +271,13 @@ impl App {
         let empty = match (found.is_empty(), clips.is_empty()) {
             (false, _) => "",
             (_, true) => "Your clips will appear here.",
+            _ if !ui.get_list().is_empty() => "Nothing in this list yet. Right-click a clip, then “Add to a list”.",
             _ => "No clips found.",
         };
         ui.set_empty_text(empty.into());
-        ui.set_games(model(
-            std::iter::once(format!("{ALL_GAMES} ({})", clips.len()))
-                .chain(games(&clips).into_iter().map(|(g, n)| format!("{g} ({n})")))
-                .map(SharedString::from),
-        ));
+        let per_game = games(&clips);
+        ui.set_game_counts(model(std::iter::once(clips.len()).chain(per_game.iter().map(|g| g.1)).map(count)));
+        ui.set_games(model(std::iter::once(ALL_GAMES.to_string()).chain(per_game.into_iter().map(|g| g.0)).map(SharedString::from)));
         ui.set_game(if filter.game.is_empty() { ALL_GAMES.into() } else { filter.game.as_str().into() });
         ui.set_group(filter.group as i32);
         ui.set_sort(filter.sort as i32);
@@ -420,7 +432,7 @@ impl App {
         self.gallery.shown.borrow().get(id as usize).cloned()
     }
 
-    fn change_filter(&self, f: impl FnOnce(&mut Filter)) {
+    pub(crate) fn change_filter(&self, f: impl FnOnce(&mut Filter)) {
         f(&mut self.gallery.filter.borrow_mut());
         self.gallery.page.set(0);
         self.show_clips();
@@ -429,6 +441,7 @@ impl App {
     /// Open the Gallery with the clips of one game.
     pub(crate) fn show_game(&self, game: &str) {
         self.gallery.month.set(None);
+        self.gallery.list.borrow_mut().clear();
         self.change_filter(|f| *f = Filter { game: game.into(), sort: f.sort, ..Filter::default() });
         self.ui.global::<Library>().set_search("".into());
         self.go(0);
@@ -490,7 +503,32 @@ impl App {
         self.show_clips();
     }
 
-    fn set_selecting(&self, on: bool) {
+    /// A star from the phone, for a clip or a screenshot.
+    pub(crate) fn star_from_phone(&self, file: &Path) {
+        {
+            let list = &mut self.settings.borrow_mut().favorites;
+            let had = list.len();
+            list.retain(|f| Path::new(f) != file);
+            if list.len() == had {
+                list.push(file.to_string_lossy().into_owned());
+            }
+        }
+        self.save();
+        self.show_clips();
+        self.show_shots();
+    }
+
+    /// Only into the bin: whoever holds the phone can not destroy anything.
+    pub(crate) fn bin_from_phone(&self, file: &Path) {
+        if self.delete_files(&[file.to_path_buf()], false).is_empty() {
+            return self.tell(Kind::Problem, "Not deleted", "The file is in use or protected");
+        }
+        self.tell(Kind::Info, "Your phone put it in the bin", &file_name(file));
+        self.find_clips();
+        self.find_shots();
+    }
+
+    pub(crate) fn set_selecting(&self, on: bool) {
         self.gallery.selecting.set(on);
         self.gallery.selected.borrow_mut().clear();
         self.show_clips();
@@ -500,21 +538,65 @@ impl App {
     pub(crate) fn ask(&self, what: Question, danger: bool) {
         let ask = self.ui.global::<Ask>();
         ask.set_danger(danger);
-        ask.set_wants_text(matches!(what, Question::Rename(_)));
+        ask.set_wants_text(matches!(what, Question::Rename(_) | Question::List(..)));
+        if !matches!(what, Question::Delete(_)) {
+            ask.set_other("".into());
+            ask.set_tick("".into());
+        }
         ask.set_problem("".into());
         self.gallery.question.replace(Some(what));
         ask.set_open(true);
     }
 
     pub(crate) fn ask_delete(&self, paths: Vec<PathBuf>) {
-        let clips = self.gallery.clips.borrow();
-        let bytes = clips.iter().filter(|c| paths.contains(&c.path)).map(|c| c.bytes).sum();
+        let forever = self.settings.borrow().delete_forever;
+        self.ui.global::<Ask>().set_ticked(forever);
+        self.word_delete(&paths, forever);
+        self.ask(Question::Delete(paths), forever);
+    }
+
+    /// The bin, or for good: the words and the buttons follow the tick.
+    fn word_delete(&self, paths: &[PathBuf], forever: bool) {
+        let size = size_text(paths.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum());
+        let what = if paths.iter().all(|p| smc_media::shots::is_picture(p)) { "picture" } else { "clip" };
         let ask = self.ui.global::<Ask>();
-        ask.set_title(if paths.len() == 1 { "Delete this clip?".into() } else { format!("Delete {} clips?", paths.len()).into() });
-        ask.set_text(if let [one] = paths.as_slice() { file_name(one).into() } else { "".into() });
-        ask.set_detail(format!("{} goes to the deleted clips, so you can still restore it.", size_text(bytes)).into());
-        ask.set_action("Delete".into());
-        self.ask(Question::Delete(paths), true);
+        let end = if forever { " forever?" } else { "?" };
+        ask.set_title(if paths.len() == 1 { format!("Delete this {what}{end}") } else { format!("Delete {} {what}s{end}", paths.len()) }.into());
+        ask.set_text(if let [one] = paths { file_name(one).into() } else { "".into() });
+        ask.set_detail(match forever {
+            true => format!("This frees {size} and can not be undone."),
+            false => format!("In the bin you can still bring it back, but its {size} stay in use. Forever frees them now."),
+        }.into());
+        ask.set_action(if forever { "Delete forever" } else { "Move to the bin" }.into());
+        ask.set_other(if forever { "" } else { "Delete forever" }.into());
+        ask.set_tick("Always delete forever, without the bin".into());
+        ask.set_danger(forever);
+    }
+
+    fn switch_tick(&self) {
+        let ask = self.ui.global::<Ask>();
+        let on = !ask.get_ticked();
+        ask.set_ticked(on);
+        if let Some(Question::Delete(paths)) = &*self.gallery.question.borrow() {
+            self.word_delete(paths, on);
+        }
+    }
+
+    /// Returns those that are really gone.
+    fn delete_files(&self, paths: &[PathBuf], forever: bool) -> Vec<PathBuf> {
+        let gone: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| if forever { std::fs::remove_file(p).is_ok() } else { files::recycle(&[p]).is_ok() } || !p.exists())
+            .cloned()
+            .collect();
+        if forever {
+            gone.iter().for_each(|p| self.move_in_lists(p, None));
+            let s = &mut *self.settings.borrow_mut();
+            for list in [&mut s.favorites, &mut s.imported_clips] {
+                list.retain(|f| !gone.iter().any(|g| Path::new(f) == g));
+            }
+        }
+        gone
     }
 
     pub(crate) fn ask_take_back(&self, sent: Sent) {
@@ -530,6 +612,15 @@ impl App {
         self.ask(Question::TakeBack(sent), true);
     }
 
+    pub(crate) fn ask_unpublish(&self, id: String, name: String) {
+        let ask = self.ui.global::<Ask>();
+        ask.set_title("Remove it from Community?".into());
+        ask.set_text(name.as_str().into());
+        ask.set_detail("Nobody finds it there any more, and its ratings are gone. Your own copy here stays, and so do those of people who use it already.".into());
+        ask.set_action("Remove".into());
+        self.ask(Question::Unpublish(id), true);
+    }
+
     fn ask_rename(&self, id: i32) {
         let Some(c) = self.clip(id) else { return };
         let ask = self.ui.global::<Ask>();
@@ -541,25 +632,52 @@ impl App {
         self.ask(Question::Rename(c.path), false);
     }
 
-    /// The button of the question was pressed.
-    fn answer(&self) {
+    /// The button of the question was pressed. `harsh`: the second one, which takes it all the way.
+    fn answer(&self, harsh: bool) {
         let ask = self.ui.global::<Ask>();
         match &*self.gallery.question.borrow() {
             Some(Question::Delete(paths)) => {
-                let gone: Vec<PathBuf> = paths.iter().filter(|p| files::recycle(&[p]).is_ok()).cloned().collect();
+                let always = ask.get_ticked();
+                let forever = harsh || always;
+                self.settings.borrow_mut().delete_forever = always;
+                self.ui.global::<crate::Deleted>().set_forever(always);
+                // The one that is open can not be deleted while it plays.
+                if self.watched_clip().is_some_and(|c| paths.contains(&c)) {
+                    self.stop_watching();
+                }
+                let gone = self.delete_files(paths, forever);
                 if gone.len() == paths.len() {
-                    let title = if let [one] = &gone[..] { file_name(one) } else { format!("{} clips", gone.len()) };
-                    self.toast_with(Kind::Done, "Deleted", &title, Some(Press::Undo(gone)));
+                    let title = if let [one] = &gone[..] { file_name(one) } else { format!("{} files", gone.len()) };
+                    let (head, press) = if forever { ("Deleted forever", None) } else { ("In the bin", Some(Press::Undo(gone))) };
+                    self.toast_with(Kind::Done, head, &title, press);
                 } else {
                     let gone = gone.len();
-                    self.toast(Kind::Problem, &format!("{} not deleted", paths.len() - gone), "A clip is in use or protected");
+                    let left = paths.len() - gone;
+                    let what = if paths.iter().all(|p| smc_media::shots::is_picture(p)) { "picture" } else { "clip" };
+                    let head = if left == 1 { format!("The {what} was not deleted") } else { format!("{left} {what}s were not deleted") };
+                    self.toast(Kind::Problem, &head, "Another program uses it, or Windows protects it");
                 }
+                self.shots_gone(&paths.iter().filter(|p| !p.exists()).cloned().collect::<Vec<_>>());
                 self.gallery.clips.borrow_mut().retain(|c| c.path.exists());
                 self.set_selecting(false);
+                self.find_shots();
+                self.refresh_status();
+            }
+            Some(Question::List(old, with)) => {
+                let (old, with) = (old.clone(), with.clone());
+                if let Err(e) = self.list_named(&old, &with, &ask.get_input()) {
+                    return ask.set_problem(e.into());
+                }
+                return ask.set_open(false);
+            }
+            Some(Question::DropList(name)) => {
+                self.drop_list(name);
+                return ask.set_open(false);
             }
             Some(Question::Rename(from)) => match rename(from, &ask.get_input()) {
                 Ok(to) => {
                     self.move_marks(from, &to);
+                    self.move_in_lists(from, Some(&to));
                     if *self.gallery.last.borrow() == *from {
                         self.gallery.last.replace(to.clone());
                     }
@@ -576,6 +694,10 @@ impl App {
                 self.take_back(sent);
                 return ask.set_open(false);
             }
+            Some(Question::Unpublish(id)) => {
+                self.unpublish(id.clone());
+                return ask.set_open(false);
+            }
             Some(Question::Erase(list)) => {
                 self.erase(list.clone());
                 return ask.set_open(false);
@@ -589,28 +711,6 @@ impl App {
         self.save();
         ask.set_open(false);
         self.find_clips();
-    }
-
-    fn import(&self) {
-        let start = PathBuf::from(&self.settings.borrow().clips_dir);
-        self.dialog_open(true);
-        let opened = smc_win::folder::pick_videos(&start, |picked| {
-            on_ui(move |a| {
-                a.dialog_open(false);
-                let mut new: Vec<String> = picked.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                new.retain(|p| !a.settings.borrow().imported_clips.contains(p));
-                if !new.is_empty() {
-                    a.toast(Kind::Done, "Added to the gallery", &format!("{} clip(s); the files stay where they are", new.len()));
-                    a.settings.borrow_mut().imported_clips.append(&mut new);
-                    a.save();
-                    a.find_clips();
-                }
-            })
-        });
-        if let Err(e) = opened {
-            self.dialog_open(false);
-            self.toast(Kind::Problem, "Can not open the file window", &e.to_string());
-        }
     }
 
     pub(crate) fn connect_gallery(&self) {
@@ -700,6 +800,12 @@ impl App {
                 }
             })
         });
+        l.on_to_phone(|id| {
+            with_app(|a| {
+                let list = a.meant_clips(id);
+                a.clips_to_phone(&list);
+            })
+        });
         l.on_to_cloud(|id| {
             with_app(|a| {
                 if let Some(c) = a.clip(id) {
@@ -727,14 +833,15 @@ impl App {
             with_app(|a| {
                 let question = a.clip(id).map(|c| App::game_question(&c)).unwrap_or_default();
                 a.ui.global::<Library>().set_game_question(question.into());
+                a.show_in_lists(id);
                 a.ui.invoke_open_menu(id, x, y);
             })
         });
         l.on_name_game(|id| with_app(|a| a.name_game(id)));
-        l.on_refresh(|| with_app(|a| a.find_clips()));
-        l.on_import(|| with_app(|a| a.import()));
-        l.on_open_folder(|| with_app(|a| a.open_clips_folder()));
-        self.ui.global::<Ask>().on_yes(|| with_app(|a| a.answer()));
+        let ask = self.ui.global::<Ask>();
+        ask.on_yes(|| with_app(|a| a.answer(false)));
+        ask.on_no_less(|| with_app(|a| a.answer(true)));
+        ask.on_switch_tick(|| with_app(App::switch_tick));
     }
 }
 

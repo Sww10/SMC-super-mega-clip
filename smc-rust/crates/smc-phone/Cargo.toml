@@ -1,0 +1,11 @@
+[package]
+name = "smc-phone"
+description = "Clips go to the phone over the own Wi-Fi: a tiny web server, its page, and the code the camera reads."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smc-json = { path = "../smc-json" }
+qrcodegen = "1.8"

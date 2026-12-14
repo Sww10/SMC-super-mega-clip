@@ -1,0 +1,137 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Button, ToolButton, BackButton, Glider, ScrollBar, SwitchLine, Entry, PillBar } from "widgets.slint";
+
+// Clips to the phone: it reads a code, and its browser gets them straight from this PC.
+
+// state: 0 getting ready, 1 waits for the phone, 2 on its way, 3 arrived, 4 failed, 5 waits for the app
+export struct PhoneRow { id: int, name: string, sub: string, state: int, part: float }
+
+export global Phone {
+    in property <bool> open; in property <image> qr; in property <string> address;
+    in property <bool> asks; in property <bool> asking; // Windows has to let the phone in, once
+    in property <bool> here; // the phone opened the page
+    in property <string> problem; in property <bool> more; // this PC has another address
+    in property <bool> stays; in property <[PhoneRow]> rows;
+    callback allow(); callback close(); callback keep(); callback other(); callback copy(); callback remove(int);
+    callback show(); // without a clip
+    // 0: straight into an app on the phone, 1: the phone reads a code
+    in property <int> way: 1; callback pick-way(int);
+    in property <bool> searching; in property <string> app-name; in property <string> app-address;
+    callback find-app(); callback app-typed(string);
+}
+
+component Step inherits HorizontalLayout {
+    in property <string> number; in property <string> text;
+    spacing: 10px;
+    VerticalLayout { alignment: start; Rectangle { width: 24px; height: 24px; border-radius: 12px; background: Theme.accent; Text { text: number; font-size: 12px; font-weight: 700; color: Theme.accent-text; } } }
+    Text { text: root.text; font-size: 13px; color: Theme.text-primary; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; min-height: 24px; }
+}
+
+export component PhoneView inherits TouchArea {
+    scroll-event(e) => { return accept; }
+    Rectangle { background: #00000099; }
+    Rectangle {
+        width: min(660px, root.width - 24px); height: box.preferred-height;
+        property <bool> there; init => { there = true; }
+        y: (parent.height - self.height) / 2 + (there ? 0px : 20px); opacity: there ? 1 : 0; animate y, opacity { duration: 240ms; easing: ease-out; }
+        border-radius: 18px; border-width: 1px; border-color: Theme.border; background: Theme.bg-surface;
+        drop-shadow-blur: 36px; drop-shadow-offset-y: 12px; drop-shadow-color: Theme.shadow;
+        TouchArea { }
+        box := VerticalLayout {
+            padding: 20px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 12px; height: 34px;
+                Icon { text: "\u{E8EA}"; font-size: 20px; color: Theme.accent-ink; }
+                Label { text: "To your phone"; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                if Phone.here && Phone.way == 1 : VerticalLayout { alignment: center; Rectangle { height: 24px; width: on.preferred-width + 24px; border-radius: 12px; background: Theme.accent-soft; on := Text { text: "●  Your phone is here"; font-size: 11px; font-weight: 700; color: Theme.soft-ink; } } }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 30px; height: 30px; border-radius: 8px; background: x.has-hover ? Theme.bg-hover : transparent; Icon { text: "\u{E8BB}"; font-size: 11px; } x := TouchArea { mouse-cursor: pointer; clicked => { Phone.close(); } } }
+                }
+            }
+            PillBar { height: 36px; options: ["★  SMC on your phone", "Into another app"]; value: 1 - Phone.way; picked(i) => { Phone.pick-way(1 - i); } }
+            if Phone.way == 0 : HorizontalLayout {
+                spacing: 18px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 118px; height: 118px; border-radius: 59px; background: Theme.soft-panel;
+                        property <float> beat: Phone.searching ? mod(animation-tick() / 1600ms, 1) : 0;
+                        Rectangle { width: 70px + beat * 48px; height: self.width; border-radius: self.width / 2; border-width: 2px; border-color: Theme.accent; opacity: Phone.searching ? 1 - beat : 0; }
+                        Icon { text: Phone.searching ? "\u{E701}" : "\u{E8EA}"; font-size: 38px; color: Theme.panel-ink; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 10px; horizontal-stretch: 1; alignment: center;
+                    Label { text: Phone.searching ? "Waiting for your phone…" : "Connected to " + Phone.app-name; font-size: 16px; font-weight: 700; }
+                    if Phone.searching : Step { number: "1"; text: "On your phone, open ES File Explorer (free in the App Store), then WiFi Transfer."; }
+                    if Phone.searching : Step { number: "2"; text: "Leave that page open. SMC finds it by itself and the clip lands on your phone at once."; }
+                    if !Phone.searching : Hint { text: "From now on a click on “Send to my phone” is all: while WiFi Transfer is open on your phone, clips go straight into it."; font-size: 12px; wrap: word-wrap; }
+                    if Phone.problem != "" : Text { text: Phone.problem; font-size: 12px; color: Theme.danger; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        at := Entry { height: 30px; horizontal-stretch: 1; placeholder: "Not found? Type its address: 192.168.1.5:5050"; accepted => { Phone.app-typed(self.text); } }
+                        ToolButton { height: 30px; text: "Connect"; enabled: at.text != ""; clicked => { Phone.app-typed(at.text); } }
+                    }
+                }
+            }
+            if Phone.asks && Phone.way == 1 : VerticalLayout {
+                spacing: 12px; padding-top: 4px; padding-bottom: 6px;
+                Label { text: "One click, only this first time"; font-size: 15px; font-weight: 700; }
+                Text { text: "Windows keeps every device out until you say otherwise. Press the button and then Yes, and only devices in your own network may fetch what you send. Nothing goes over the internet."; font-size: 13px; color: Theme.text-primary; wrap: word-wrap; }
+                if Phone.problem != "" : Text { text: Phone.problem; font-size: 12px; color: Theme.danger; wrap: word-wrap; }
+                HorizontalLayout { alignment: start; Button { primary: true; text: Phone.asking ? "Waiting for Windows…" : "Let my phone in"; clicked => { if (!Phone.asking) { Phone.allow(); } } } }
+            }
+            if !Phone.asks && Phone.way == 1 : HorizontalLayout {
+                spacing: 20px;
+                VerticalLayout {
+                    alignment: start; spacing: 8px;
+                    Rectangle {
+                        width: 236px; height: 236px; border-radius: 16px; background: white;
+                        Image { width: 212px; height: 212px; source: Phone.qr; image-fit: contain; image-rendering: pixelated; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 12px; horizontal-stretch: 1; alignment: center;
+                    Step { number: "1"; text: "Point the camera of your phone at the code, and tap the link."; }
+                    Step { number: "2"; text: "All your clips are there: watch, and save what you like. In full quality, as fast as your Wi-Fi."; }
+                    Step { number: "3"; text: "Add the page to your home screen. From then on you open SMC there like an app, and never need the code again."; }
+                    Hint { text: "Texts, links and files go both ways, see the page Phone link. iPhone and Android, in the same Wi-Fi, nothing to install."; wrap: word-wrap; }
+                    if Phone.problem != "" : Text { text: Phone.problem; font-size: 12px; color: Theme.danger; wrap: word-wrap; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 6px;
+                        ToolButton { text: "Copy the address"; clicked => { Phone.copy(); } }
+                        if Phone.more : ToolButton { text: "It does not open"; clicked => { Phone.other(); } }
+                    }
+                    Hint { text: Phone.address; }
+                }
+            }
+            if (!Phone.asks || Phone.way == 0) && Phone.rows.length > 0 : Rectangle {
+                height: min(4, Phone.rows.length) * 52px; border-radius: 12px; clip: true; background: Theme.bg-sidebar;
+                flick := Glider {
+                    x: 0; y: 0; width: parent.width; height: parent.height; content-width: self.width; content-height: Phone.rows.length * 52px;
+                    for r[i] in Phone.rows : Rectangle {
+                        y: i * 52px; width: flick.width; height: 52px;
+                        Rectangle { x: 0; width: parent.width * (r.state == 0 || r.state == 2 ? r.part : 0); background: Theme.soft-panel; }
+                        Label { x: 14px; y: 9px; width: parent.width - 200px; text: r.name; font-size: 12px; }
+                        Hint { x: 14px; y: 28px; width: parent.width - 200px; text: r.sub; }
+                        Text {
+                            x: parent.width - 186px; width: 140px; horizontal-alignment: right; font-size: 11px; font-weight: 700; color: r.state == 4 ? Theme.danger : r.state == 3 ? Theme.good : Theme.accent-ink;
+                            text: r.state == 0 ? "Getting ready " + round(r.part * 100) + "%" : r.state == 1 ? "Ready" : r.state == 2 ? "Sending " + round(r.part * 100) + "%" : r.state == 3 ? "✓ On your phone" : r.state == 5 ? "Waits for your phone" : "Could not be prepared";
+                        }
+                        Rectangle {
+                            x: parent.width - 36px; width: 26px; height: 26px; border-radius: 7px; background: off.has-hover ? Theme.bg-hover : transparent;
+                            Icon { text: "\u{E711}"; font-size: 9px; }
+                            off := TouchArea { mouse-cursor: pointer; clicked => { Phone.remove(r.id); } }
+                        }
+                    }
+                }
+                ScrollBar { x: parent.width - 8px; height: parent.height; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+            }
+            if !Phone.asks && Phone.way == 1 : SwitchLine {
+                title: "Always ready for my phone"; checked: Phone.stays; clicked => { Phone.keep(); }
+                sub: "The address stays the same, so the icon on your home screen always works. Only who has read the code gets in.";
+            }
+        }
+    }
+}

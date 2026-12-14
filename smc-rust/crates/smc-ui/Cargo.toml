@@ -23,6 +23,8 @@ smc-recorder = { path = "../smc-recorder" }
 smc-json = { path = "../smc-json" }
 smc-player = { path = "../smc-player" }
 smc-share = { path = "../smc-share" }
+smc-draw = { path = "../smc-draw" }
+smc-phone = { path = "../smc-phone" }
 slint = { version = "1.19", default-features = false, features = [
     "std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "unstable-winit-030",
 ] }

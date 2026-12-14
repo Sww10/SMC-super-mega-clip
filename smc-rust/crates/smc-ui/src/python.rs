@@ -97,7 +97,7 @@ pub fn replace_python(data: &Path) {
     // The user chooses these anew in Welcome Setup.
     if !Settings::load(&data.join("settings.json")).settings.setup_completed {
         let _ = start.disable();
-        let _ = menu.unregister(&exe.to_string_lossy());
+        let _ = menu.unregister();
     }
     let _ = old_start.disable();
     forget_default_app();

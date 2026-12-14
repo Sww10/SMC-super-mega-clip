@@ -19,7 +19,7 @@ export global Player {
     callback back(); callback neighbour(int); callback switch-play(); callback skip(float); callback next-speed(); callback reset-zoom();
     callback set-volume(float); callback switch-mute(); callback switch-full(); callback switch-small();
     callback key(string) -> bool; callback tap(); callback outside();
-    callback copy(); callback photo(); callback share(int); callback to-cloud(); callback shrink(int);
+    callback copy(); callback photo(); callback share(int); callback to-cloud(); callback to-phone(); callback delete-clip(); callback shrink(int);
     in-out property <bool> discord; in-out property <bool> sharing; // the row of this button is shown
     // over the picture; numbers are parts of its size
     callback placed(length, length, length, length); callback wheel(bool, float, float); callback pan(float, float);
@@ -46,7 +46,7 @@ component Act inherits Rectangle {
     in property <length> font: 11px;
     callback clicked <=> t.clicked;
     height: 30px; border-radius: 8px; horizontal-stretch: 0; opacity: enabled ? 1 : 0.45;
-    background: t.has-hover ? hot : fill; animate background { duration: 120ms; }
+    background: !t.has-hover ? fill : fill == Theme.accent-soft && hot == Theme.bg-hover ? fill.with-alpha(0.82) : hot; animate background { duration: 120ms; }
     HorizontalLayout {
         alignment: center; spacing: 6px; padding-left: 11px; padding-right: 11px;
         if icon != "" : Icon { text: icon; font-size: font + 1px; color: ink; }
@@ -109,7 +109,7 @@ component Transport inherits Rectangle {
     height: 44px; background: Theme.bg-sidebar; border-radius: Player.mode == 0 ? 6px : 0px;
     Rectangle { x: 8px; y: 6px; width: parent.width - 16px; height: 4px; background: Theme.bg-elevated; }
     Rectangle { x: 8px; y: 6px; width: (parent.width - 16px) * part; height: 4px; background: Theme.accent; }
-    Rectangle { x: 4px + (parent.width - 16px) * part; y: 4px; width: 8px; height: 8px; border-radius: 4px; background: white; }
+    Rectangle { x: 4px + (parent.width - 16px) * part; y: 4px; width: 8px; height: 8px; border-radius: 4px; background: Theme.light ? Theme.accent : white; }
     bar := TouchArea {
         x: 8px; y: 0; width: parent.width - 16px; height: 14px; mouse-cursor: pointer;
         function at() -> float { return clamp(self.mouse-x / self.width, 0, 1) * Player.duration; }
@@ -131,8 +131,8 @@ component Transport inherits Rectangle {
         }
         if Player.mode != 2 : Hint { width: 46px; text: "  " + round(Player.volume * 100) + "%"; font-size: 10px; vertical-alignment: center; }
         Rectangle { horizontal-stretch: 1; }
-        if Player.mode != 2 : Act { height: 24px; icon: "\u{E71E}"; text: "Zoom " + Player.zoom; font: 10px; ink: Player.zoomed ? Theme.accent : Theme.text-secondary; clicked => { Player.reset-zoom(); } }
-        if Player.mode != 2 : Act { height: 24px; icon: "\u{E945}"; text: "Speed " + Player.speed; font: 10px; ink: Theme.accent; clicked => { Player.next-speed(); } }
+        if Player.mode != 2 : Act { height: 24px; icon: "\u{E71E}"; text: "Zoom " + Player.zoom; font: 10px; ink: Player.zoomed ? Theme.accent-ink : Theme.text-secondary; clicked => { Player.reset-zoom(); } }
+        if Player.mode != 2 : Act { height: 24px; icon: "\u{E945}"; text: "Speed " + Player.speed; font: 10px; ink: Theme.accent-ink; clicked => { Player.next-speed(); } }
         if Player.mode != 1 : Act { height: 24px; icon: "\u{E8A7}"; text: Player.mode == 2 ? "Back" : "PiP"; font: 10px; clicked => { Player.switch-small(); } }
         if Player.mode != 2 : Act { height: 24px; icon: Player.mode == 1 ? "\u{E73F}" : "\u{E740}"; text: Player.mode == 1 ? "Exit" : "Full"; font: 10px; clicked => { Player.switch-full(); } }
     }
@@ -158,11 +158,11 @@ component Timeline inherits Rectangle {
             opacity: picture.width > 0 ? 1 : 0; animate opacity { duration: 180ms; }
         }
         if Player.show-wave && Player.wave.length > 0 : Rectangle {
-            y: parent.height - 22px; height: 22px; background: #0b0c1080;
+            y: parent.height - 22px; height: 22px; background: Theme.light ? #ffffffb0 : #0b0c1080;
             Wave {
                 x: 4px; y: 1px; width: parent.width - 8px; height: parent.height - 3px; bars: Player.wave;
                 part: clamp(Player.position / max(0.1, Player.duration), 0, 1);
-                done: Theme.accent.mix(white, 80%); ahead: Theme.accent.mix(Theme.bg-base, 45%);
+                done: Theme.light ? Theme.wave-played : Theme.accent.mix(white, 80%); ahead: Theme.light ? Theme.wave-unplayed : Theme.accent.mix(Theme.bg-base, 45%);
             }
         }
     }
@@ -178,15 +178,15 @@ component Timeline inherits Rectangle {
         }
     }
     if Player.cutting : Rectangle {
-        x: x-of(Player.cut-from); y: strip.y - 2px; width: 3px; height: strip.height + 4px; background: #2dd4bf;
-        Text { x: 7px; y: 4px; text: "Start"; font-size: 10px; font-weight: 700; color: #99f6e4; }
+        x: x-of(Player.cut-from); y: strip.y - 2px; width: 3px; height: strip.height + 4px; background: #14b8a6;
+        Text { x: 7px; y: 4px; text: "Start"; font-size: 10px; font-weight: 700; color: Theme.light ? #0f766e : #99f6e4; }
     }
     for m in Player.marks : Rectangle {
         x: x-of(m) - 1px; y: 14px; width: 2px; height: strip.height + 4px; background: #fbbf2490;
-        Text { x: -6px; y: -15px; width: 14px; text: "◆"; font-size: 13px; color: #fbbf24; horizontal-alignment: center; }
+        Text { x: -6px; y: -15px; width: 14px; text: "◆"; font-size: 13px; color: Theme.warn; horizontal-alignment: center; }
     }
-    Rectangle { x: x-of(Player.position) - 1px; y: 14px; width: 2px; height: 78px; background: white; }
-    Path { x: x-of(Player.position) - 5px; y: 12px; width: 10px; height: 7px; viewbox-width: 10; viewbox-height: 7; fill: white;
+    Rectangle { x: x-of(Player.position) - 1px; y: 14px; width: 2px; height: 78px; background: Theme.text-primary; }
+    Path { x: x-of(Player.position) - 5px; y: 12px; width: 10px; height: 7px; viewbox-width: 10; viewbox-height: 7; fill: Theme.text-primary;
            MoveTo { x: 0; y: 0; } LineTo { x: 10; y: 0; } LineTo { x: 5; y: 7; } Close {} }
     t := TouchArea {
         mouse-cursor: pointer;
@@ -227,7 +227,7 @@ component TrackRow inherits Rectangle {
         x: 0; width: side; padding-left: 12px; padding-right: 10px; spacing: 6px;
         Label { text: data.name; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; color: off ? Theme.text-secondary : Theme.text-primary; }
         VerticalLayout { alignment: center; Act { width: 30px; height: 26px; fill: data.alone ? Theme.accent : Theme.accent-soft; hot: data.alone ? Theme.accent-hover : Theme.bg-hover;
-            ink: data.alone ? Theme.accent-text : Theme.accent; icon: "\u{E768}"; clicked => { Player.track-only(index); } } }
+            ink: data.alone ? Theme.accent-text : Theme.soft-ink; icon: "\u{E768}"; clicked => { Player.track-only(index); } } }
         VerticalLayout { alignment: center; Act { width: 30px; height: 26px; fill: Theme.bg-elevated; icon: off ? "\u{E74F}" : "\u{E767}"; ink: off ? Theme.danger : Theme.text-primary; clicked => { Player.track-mute(index); } } }
         VerticalLayout { alignment: center; Slider { width: 68px; value: data.volume; most: 2; dim: off; moved(v) => { Player.track-volume(index, v); } } }
         Hint { width: 32px; text: round(data.volume * 100) + "%"; font-size: 10px; vertical-alignment: center; horizontal-alignment: right; }
@@ -303,8 +303,10 @@ export component PlayerPage inherits Rectangle {
             Label { text: "  " + Player.title; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
             Act { icon: "\u{E8C8}"; text: "Copy"; clicked => { Player.copy(); } }
             Act { icon: "\u{E8BD}"; text: "Discord"; fill: #313358; hot: #4752c4; ink: #e0e4ff; clicked => { Player.discord = !Player.discord; Player.sharing = false; } }
-            Act { icon: "\u{E72D}"; text: "Share"; fill: Theme.accent-soft; ink: Theme.accent; clicked => { Player.sharing = !Player.sharing; Player.discord = false; } }
+            Act { icon: "\u{E72D}"; text: "Share"; fill: Theme.accent-soft; ink: Theme.soft-ink; clicked => { Player.sharing = !Player.sharing; Player.discord = false; } }
+            Act { icon: "\u{E8EA}"; text: "Phone"; fill: Theme.accent-soft; ink: Theme.soft-ink; clicked => { Player.to-phone(); } }
             Act { icon: "\u{E722}"; text: "Photo"; clicked => { Player.photo(); } }
+            Act { width: 36px; icon: "\u{E74D}"; ink: Theme.danger; hot: Theme.danger.transparentize(0.65); clicked => { Player.delete-clip(); } }
         }
     }
     if Player.mode == 0 && Player.discord : Rectangle {
@@ -323,7 +325,7 @@ export component PlayerPage inherits Rectangle {
             padding: 6px; padding-left: 14px; spacing: 8px;
             Label { text: "Get a link others can watch"; font-size: 11px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
             for s[i] in Sharing.services : Act {
-                height: 28px; text: s.name; fill: i == Sharing.service ? Theme.accent-soft : Theme.bg-elevated; ink: i == Sharing.service ? Theme.accent : Theme.text-primary;
+                height: 28px; text: s.name; fill: i == Sharing.service ? Theme.accent-soft : Theme.bg-elevated; ink: i == Sharing.service ? Theme.soft-ink : Theme.text-primary;
                 clicked => { Player.share(i); }
             }
             if Sharing.cloud-state == 2 : Act { height: 28px; icon: "\u{E753}"; text: "Copy to " + Sharing.cloud-name; clicked => { Player.to-cloud(); } }
@@ -349,14 +351,14 @@ export component PlayerPage inherits Rectangle {
         HorizontalLayout {
             padding: 8px; spacing: 5px;
             Act { width: 112px; icon: "\u{E8C6}"; text: Player.cutting ? "End cut" : "Start cut"; fill: Player.cutting ? Theme.accent : Theme.accent-soft;
-                  hot: Player.cutting ? Theme.accent-hover : Theme.bg-hover; ink: Player.cutting ? Theme.accent-text : Theme.accent; clicked => { Player.switch-cut(); } }
+                  hot: Player.cutting ? Theme.accent-hover : Theme.bg-hover; ink: Player.cutting ? Theme.accent-text : Theme.soft-ink; clicked => { Player.switch-cut(); } }
             Act { text: "Delete"; fill: transparent; ink: Theme.text-secondary; clicked => { Player.delete-cut(); } }
             Act { text: "Clear"; fill: transparent; ink: Theme.text-secondary; clicked => { Player.clear-cuts(); } }
             VerticalLayout { alignment: center; padding-left: 6px; padding-right: 6px; Rectangle { width: 1px; height: 22px; background: Theme.border; } }
-            Act { width: 76px; text: "★ Mark"; fill: #3a2f0d; hot: #5a4712; ink: #fbbf24; clicked => { Player.mark(); } }
+            Act { width: 76px; text: "★ Mark"; fill: Theme.warn.with-alpha(0.18); hot: Theme.warn.with-alpha(0.32); ink: Theme.warn; clicked => { Player.mark(); } }
             Text {
                 text: "  " + Player.status; font-size: 11px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
-                color: Player.status-kind == 1 ? #a3e635 : Player.status-kind == 2 ? Theme.danger : Player.status-kind == 3 ? #fbbf24 : Theme.accent;
+                color: Player.status-kind == 1 ? Theme.good : Player.status-kind == 2 ? Theme.danger : Player.status-kind == 3 ? Theme.warn : Theme.accent-ink;
             }
             replace-touch := TouchArea {
                 width: 92px; mouse-cursor: pointer; clicked => { Player.replace = !Player.replace; }
@@ -368,7 +370,7 @@ export component PlayerPage inherits Rectangle {
             }
             Act { icon: "\u{E9D9}"; text: Player.show-wave ? "Wave" : "Off"; fill: transparent; ink: Player.show-wave ? Theme.text-secondary : #ef4444; clicked => { Player.show-wave = !Player.show-wave; } }
             Act { icon: "\u{E767}"; text: "Audio (" + Player.tracks.length + ")"; fill: Player.show-tracks ? Theme.accent-soft : Theme.bg-elevated;
-                  ink: Player.show-tracks ? Theme.accent : Theme.text-primary; clicked => { Player.show-tracks = !Player.show-tracks; Player.taste-changed(); } }
+                  ink: Player.show-tracks ? Theme.soft-ink : Theme.text-primary; clicked => { Player.show-tracks = !Player.show-tracks; Player.taste-changed(); } }
             Act { min-width: 96px; text: Player.save-text; fill: Theme.accent; hot: Theme.accent-hover; ink: Theme.accent-text; enabled: !Player.busy; clicked => { Player.save(); } }
         }
     }
@@ -382,7 +384,7 @@ export component PlayerPage inherits Rectangle {
                 spacing: 8px; padding-right: 12px;
                 Label { text: "Video"; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                 // hear the clip while moving through it
-                Act { width: 30px; height: 26px; icon: "\u{E7F6}"; fill: Player.taste ? Theme.accent-soft : Theme.bg-elevated; ink: Player.taste ? Theme.accent : Theme.text-secondary;
+                Act { width: 30px; height: 26px; icon: "\u{E7F6}"; fill: Player.taste ? Theme.accent-soft : Theme.bg-elevated; ink: Player.taste ? Theme.soft-ink : Theme.text-secondary;
                       clicked => { Player.taste = !Player.taste; Player.taste-changed(); } }
             }
             Hint { text: Player.show-wave ? "With the wave of all tracks" : "Click to jump, drag to look"; font-size: 10px; }
@@ -391,11 +393,11 @@ export component PlayerPage inherits Rectangle {
             x: 6px; y: 100px; width: parent.width - 12px; height: lanes;
             if Player.tracks.length == 0 : Hint { text: "This clip has no sound."; horizontal-alignment: center; vertical-alignment: center; }
             for t[i] in Player.tracks : TrackRow { data: t; index: i; side: gutter; rest: 12px; x: 0; y: i * 44px; width: parent.width; }
-            if Player.tracks.length > 0 : Rectangle { x: line.x-of(Player.position) - 1px; y: -2px; width: 2px; height: parent.height - 2px; background: white; }
+            if Player.tracks.length > 0 : Rectangle { x: line.x-of(Player.position) - 1px; y: -2px; width: 2px; height: parent.height - 2px; background: Theme.text-primary; }
         }
         if pills : HorizontalLayout {
             x: 10px; y: 102px + lanes; width: parent.width - 20px; height: 24px; spacing: 6px;
-            if Player.cutting : Text { text: "Cut starts " + Player.cut-from-text + " → click End cut"; font-size: 10px; font-weight: 700; color: Theme.accent; vertical-alignment: center; }
+            if Player.cutting : Text { text: "Cut starts " + Player.cut-from-text + " → click End cut"; font-size: 10px; font-weight: 700; color: Theme.accent-ink; vertical-alignment: center; }
             for c[i] in Player.cuts : Pill { text: c.text; selected: c.selected; picked => { Player.pick-cut(i); } removed => { Player.remove-cut(i); } }
             for m[i] in Player.mark-names : Pill { star: true; text: "★ " + m; picked => { Player.pick-mark(i); } removed => { Player.remove-mark(i); } }
             Rectangle { horizontal-stretch: 1; }

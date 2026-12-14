@@ -1,0 +1,75 @@
+import { Theme } from "theme.slint";
+import { Entry } from "widgets.slint";
+
+// What Slint can not do by itself with colours; every window that has a wheel is given these.
+export global Colors {
+    in property <image> disc; // all colours in a circle
+    pure callback hex(color) -> string;
+    pure callback is-color(string) -> bool;
+    pure callback read(string) -> color;
+}
+
+// A wheel with every colour, how light it is, and the number of it.
+export component ColorWheel inherits Rectangle {
+    in property <color> value; callback picked(color); callback let-go();
+    in property <length> side: 190px;
+    property <float> h; property <float> s; property <float> v: 1;
+    property <color> now: hsv(h, s, v);
+    property <bool> mine; // the change came from here
+    function take() {
+        if (!mine) {
+            // Grey and black know no hue, so the old one stays.
+            if (value.to-hsv().saturation > 0.004 && value.to-hsv().value > 0.004) { h = value.to-hsv().hue; }
+            if (value.to-hsv().value > 0.004) { s = value.to-hsv().saturation; }
+            v = value.to-hsv().value;
+        }
+        mine = false;
+    }
+    init => { take(); }
+    changed value => { take(); }
+    function give() { if (now != value) { mine = true; root.picked(now); } }
+    width: side + 34px; height: side + 42px;
+    Rectangle {
+        x: 0; y: 0; width: side; height: side; border-radius: side / 2;
+        Image { width: 100%; height: 100%; source: Colors.disc; }
+        Rectangle { border-radius: side / 2; background: #000000.with-alpha(1 - v); }
+        Rectangle { border-radius: side / 2; border-width: 1px; border-color: Theme.border; }
+        Rectangle {
+            property <length> far: s * (side / 2);
+            x: side / 2 + far * cos(h * 1deg) - 9px; y: side / 2 + far * sin(h * 1deg) - 9px; width: 18px; height: 18px; border-radius: 9px;
+            background: now; border-width: 3px; border-color: white; drop-shadow-blur: 5px; drop-shadow-color: #00000090;
+        }
+        t := TouchArea {
+            mouse-cursor: crosshair;
+            property <float> dx: (self.mouse-x - side / 2) / 1px; property <float> dy: (self.mouse-y - side / 2) / 1px;
+            function go() {
+                s = min(1, sqrt(dx * dx + dy * dy) / (side / 2px));
+                h = mod(atan2(dy, dx) / 1deg + 360, 360);
+                if (v < 0.04) { v = 1; }
+                give();
+            }
+            pointer-event(e) => { if (e.kind == PointerEventKind.down) { go(); } else if (e.kind == PointerEventKind.up) { root.let-go(); } }
+            moved => { go(); }
+        }
+    }
+    Rectangle {
+        x: side + 14px; y: 0; width: 18px; height: side; border-radius: 9px; clip: true; border-width: 1px; border-color: Theme.border;
+        background: @linear-gradient(180deg, hsv(h, s, 1) 0%, black 100%);
+        Rectangle { x: 0; y: (1 - v) * (side - 10px); width: 18px; height: 10px; border-radius: 5px; border-width: 2px; border-color: white; background: now; }
+        TouchArea {
+            mouse-cursor: ns-resize;
+            function go() { v = 1 - clamp((self.mouse-y - 5px) / (side - 10px), 0, 1); give(); }
+            pointer-event(e) => { if (e.kind == PointerEventKind.down) { go(); } else if (e.kind == PointerEventKind.up) { root.let-go(); } }
+            moved => { go(); }
+        }
+    }
+    Rectangle { x: 0; y: side + 12px; width: 30px; height: 30px; border-radius: 8px; background: value; border-width: 1px; border-color: Theme.border; }
+    word := Entry {
+        x: 38px; y: side + 12px; width: side - 4px;
+        function read() { if (Colors.is-color(self.text)) { root.picked(Colors.read(self.text)); root.let-go(); } self.text = Colors.hex(value); }
+        init => { self.text = Colors.hex(value); }
+        accepted => { self.read(); } gone => { self.read(); }
+    }
+    property <color> shown: value;
+    changed shown => { word.text = Colors.hex(value); }
+}

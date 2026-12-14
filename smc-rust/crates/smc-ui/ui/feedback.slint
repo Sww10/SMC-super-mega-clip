@@ -1,6 +1,9 @@
 import { Theme } from "theme.slint";
 import { Icon, Label, Hint, ToolButton, PillBar, Entry, Card, PageHead, Scroll, SwitchLine } from "widgets.slint";
 
+// A report that was sent, and what the developer answered.
+export struct Letter { id: string, text: string, when: string, answer: string, fresh: bool }
+
 // What users tell the developer: how they like SMC, and what does not work.
 export global Feedback {
     // the small card in the sidebar. 0: none, 1: the question, 2: they like it, 3: it is OK
@@ -12,6 +15,9 @@ export global Feedback {
     in property <bool> direct; // sent to the developer; otherwise GitHub opens
     in property <bool> busy; in property <string> problem; in property <string> thanks;
     callback send(); callback copy(); callback close(); callback again();
+    in property <[Letter]> letters; in property <int> unread;
+    in-out property <string> after; // this one goes on from that report
+    callback go-on(string); callback forget(string);
 }
 
 component Choice inherits Rectangle {
@@ -54,7 +60,7 @@ export component QuietLink inherits Rectangle {
     height: 28px; width: row.preferred-width; border-radius: 8px; background: t.has-hover ? Theme.bg-elevated : transparent;
     row := HorizontalLayout {
         padding-left: 10px; padding-right: 10px; spacing: 7px;
-        Icon { text: root.icon; font-size: 12px; color: t.has-hover ? Theme.accent : Theme.text-secondary; }
+        Icon { text: root.icon; font-size: 12px; color: t.has-hover ? Theme.accent-ink : Theme.text-secondary; }
         Text { text: root.text; font-size: 11px; vertical-alignment: center; color: t.has-hover ? Theme.text-primary : Theme.text-secondary; }
     }
     t := TouchArea { mouse-cursor: pointer; }
@@ -80,22 +86,56 @@ component Writing inherits Rectangle {
     }
 }
 
+component LetterView inherits Rectangle {
+    in property <Letter> data;
+    border-radius: 10px; border-width: data.fresh ? 2px : 0px; border-color: Theme.accent; background: Theme.bg-elevated;
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Hint { text: "You · " + data.when; vertical-alignment: center; horizontal-stretch: 1; }
+            if data.answer == "" : Hint { text: "No answer yet"; vertical-alignment: center; }
+            ToolButton { height: 24px; icon: "\u{E711}"; clicked => { Feedback.forget(data.id); } }
+        }
+        Text { text: data.text; font-size: 12px; color: Theme.text-primary; wrap: word-wrap; }
+        if data.answer != "" : Rectangle {
+            border-radius: 8px; background: Theme.soft-panel;
+            VerticalLayout {
+                padding: 12px; spacing: 6px;
+                Text { text: "The developer"; font-size: 11px; font-weight: 700; color: Theme.accent-ink; }
+                Text { text: data.answer; font-size: 13px; color: Theme.text-primary; wrap: word-wrap; }
+                HorizontalLayout { alignment: start; ToolButton { text: "Write back"; clicked => { Feedback.go-on(data.id); } } }
+            }
+        }
+    }
+}
+
 export component ReportPage inherits Rectangle {
     PageHead { x: 0; width: parent.width; title: "Tell the developer"; close => { Feedback.close(); } }
     if Feedback.thanks != "" : VerticalLayout {
         alignment: center; spacing: 12px;
-        Icon { text: "\u{E73E}"; font-size: 34px; color: Theme.accent; }
+        Icon { text: "\u{E73E}"; font-size: 34px; color: Theme.accent-ink; }
         Label { text: "Sent. Thank you!"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
         Hint { text: Feedback.thanks; font-size: 12px; horizontal-alignment: center; }
         HorizontalLayout { alignment: center; ToolButton { height: 32px; text: "Write another one"; clicked => { Feedback.again(); } } }
     }
     if Feedback.thanks == "" : Scroll {
         y: 62px; height: parent.height - self.y;
+        if Feedback.letters.length > 0 && Feedback.after == "" : Card {
+            title: "Your messages";
+            for l in Feedback.letters : LetterView { data: l; }
+        }
+        if Feedback.after != "" : HorizontalLayout {
+            spacing: 10px;
+            Label { text: "↩  Your answer to the developer"; font-size: 13px; vertical-alignment: center; }
+            ToolButton { text: "Not an answer"; clicked => { Feedback.after = ""; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
         Card {
             title: "What is it about?";
             HorizontalLayout { alignment: start; PillBar { options: ["Something is broken", "An idea", "Something else"]; value: Feedback.kind; picked(i) => { Feedback.kind = i; } } }
             Writing { text <=> Feedback.text; placeholder: Feedback.kind == 0 ? "What did you do, and what happened? Any language is fine." : "Write it here. Any language is fine."; }
-            Hint { text: "If you want an answer: your name on Discord or an email. You can leave it empty."; }
+            Hint { text: "The answer comes back here, inside SMC. If you also want it somewhere else: your name on Discord or an email."; }
             HorizontalLayout { alignment: start; Entry { width: 340px; placeholder: "Optional"; text <=> Feedback.contact; } }
         }
         Card {

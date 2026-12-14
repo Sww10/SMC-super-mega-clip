@@ -14,13 +14,13 @@ use smc_json::{parse, to_string_pretty, Value};
 use smc_media::edit::free_name;
 use smc_media::library::{size_text, Clip};
 use smc_media::timeline::{self, Timeline};
-use smc_media::{MediaError, Tools};
+use smc_media::{shots, MediaError, Tools};
 use smc_player::{Player as Engine, View};
 use smc_win::{files, screen};
 
 use crate::bar::{id_of, HEIGHT, LIFT};
 use crate::gallery::{mixed_copy, COPIES};
-use crate::{model, on_ui, tools, with_app, App, Ask, CutMark, Kind, Press, Player, MuteMark, Setup, SoundTrack, Stretch};
+use crate::{model, on_ui, tools, with_app, App, CutMark, Kind, Press, Player, MuteMark, SoundTrack, Stretch};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 /// What the recorder puts on the tracks, for files that do not say it.
@@ -221,6 +221,9 @@ impl App {
 
     /// Go to a clip that was just made, wherever the user is now.
     pub(crate) fn open_made(&self, path: &Path) {
+        if shots::is_picture(path) {
+            return self.open_shot(path);
+        }
         if !path.is_file() {
             return self.toast(Kind::Problem, "The clip is gone", &name(path));
         }
@@ -233,6 +236,15 @@ impl App {
             return;
         };
         self.watch(clip);
+    }
+
+    /// The game of the clip that is open.
+    pub(crate) fn watched_game(&self) -> Option<String> {
+        self.viewer.clip.borrow().as_ref().filter(|_| self.p().get_open()).map(|c| c.game.clone())
+    }
+
+    pub(crate) fn watched_clip(&self) -> Option<PathBuf> {
+        self.viewer.clip.borrow().as_ref().filter(|_| self.p().get_open()).map(|c| c.path.clone())
     }
 
     /// Show a clip in the player page and start it.
@@ -406,8 +418,7 @@ impl App {
                 p.set_shape(w as f32 / h as f32);
             }
             let problem = e.problem();
-            // The picture is a window of its own and would cover questions.
-            let covered = self.ui.global::<Ask>().get_open() || self.ui.global::<Setup>().get_open();
+            let covered = self.covered();
             let settled = self.viewer.resized.get().is_none_or(|t| t.elapsed() > SETTLE);
             e.show(problem.is_none() && w > 0 && settled && !covered && self.ui.get_page() == 0);
             p.set_problem(problem.unwrap_or_default().into());
@@ -768,27 +779,21 @@ impl App {
         );
     }
 
-    fn photo(&self) {
+    pub(crate) fn photo(&self) {
         let at = self.viewer.engine.borrow().as_ref().map_or(0.0, Engine::shown);
-        let dir = PathBuf::from(&self.settings.borrow().clips_dir).join("Photos");
+        let dir = PathBuf::from(&self.settings.borrow().clips_dir);
         self.work(
             "Saving the picture…",
             move |t, c| {
-                std::fs::create_dir_all(&dir)?;
-                let to = free_name(&dir.join(&c.name), &clock(at).replace(':', "-"), "png");
+                let to = shots::place(&dir, &c.game, &format!("{} at {}", c.name, clock(at).replace(':', "-")));
+                std::fs::create_dir_all(to.parent().unwrap_or(&dir))?;
                 t.photo(&c.path, &to, at)?;
                 let bmp = to.with_extension("bmp");
                 let pixels = t.photo(&c.path, &bmp, at).and_then(|()| Ok(std::fs::read(&bmp)?));
                 let _ = std::fs::remove_file(&bmp);
                 Ok((to, pixels?))
             },
-            |a, _, (to, pixels)| {
-                let text = match files::copy_picture(&pixels) {
-                    Ok(()) => "Saved in Photos and copied: press Ctrl+V to send it".to_string(),
-                    Err(_) => format!("Saved as {}", name(&to)),
-                };
-                a.toast(Kind::Done, "Picture saved", &text);
-            },
+            |a, c, (to, pixels)| a.shot_saved(&to, &c.game, files::copy_picture(&pixels).is_ok()),
         );
     }
 
@@ -991,6 +996,20 @@ impl App {
                 let Some(clip) = a.viewer.clip.borrow().clone() else { return };
                 a.p().set_sharing(false);
                 a.share_clip(&clip, service, a.heard());
+            })
+        });
+        p.on_to_phone(|| {
+            with_app(|a| {
+                let Some(clip) = a.viewer.clip.borrow().clone() else { return };
+                a.with_engine(|e| e.play(false));
+                a.clips_to_phone(&[clip]);
+            })
+        });
+        p.on_delete_clip(|| {
+            with_app(|a| {
+                let Some(clip) = a.viewer.clip.borrow().clone() else { return };
+                a.with_engine(|e| e.play(false));
+                a.ask_delete(vec![clip.path]);
             })
         });
         p.on_to_cloud(|| {

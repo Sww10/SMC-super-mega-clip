@@ -24,6 +24,11 @@ pub const KEY_COPY_CLIP: u32 = 7;
 pub const KEY_MIC_MUTE: u32 = 8;
 pub const KEY_FOLLOW: u32 = 9;
 pub const KEY_SLOT: u32 = 10;
+pub const KEY_SHOT: u32 = 20;
+pub const KEY_SHOT_AREA: u32 = 21;
+pub const KEY_LAST_SHOT: u32 = 22;
+pub const KEY_DRAW_SHOT: u32 = 23;
+pub const KEY_TO_PHONE: u32 = 24;
 
 /// OBS's names of the four sound tracks, in the order of `Settings::audio_levels`.
 pub const INPUTS: [&str; 4] = ["Game Audio", "Discord Audio", smc_obs::setup::MIC_INPUT, "Other Apps Audio"];
@@ -40,6 +45,8 @@ pub struct Fixed {
     pub quality: QualityPreset,
     pub capture: CaptureMode,
     pub mic_noise_filter: bool,
+    /// The user wishes for SMC's own engine in the place of OBS.
+    pub own_engine: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,9 +63,19 @@ pub struct Options {
     pub exclude_exes: Vec<String>,
     pub levels: [Level; 4],
     pub keys: Vec<(u32, Hotkey)>,
+    /// Print Screen and Win + Shift + S are ours.
+    pub windows_shots: bool,
 }
 
 impl Options {
+    /// What Print Screen and Win + Shift + S do. Those the user gave to something else stay there.
+    pub fn snip(&self) -> [Option<u32>; 2] {
+        [("printscreen", KEY_SHOT), ("win+shift+s", KEY_SHOT_AREA)].map(|(k, id)| {
+            let free = !self.keys.iter().any(|(_, used)| Some(*used) == Hotkey::parse(k));
+            (self.windows_shots && free).then_some(id)
+        })
+    }
+
     /// `data`: SMC's own folder.
     pub fn new(s: &Settings, engine: &Path, data: &Path) -> Options {
         let c = s.core_config();
@@ -72,6 +89,11 @@ impl Options {
             (KEY_COPY_CLIP, &s.hotkey_copy_clip),
             (KEY_MIC_MUTE, &s.hotkey_mic_mute),
             (KEY_FOLLOW, &s.hotkey_follow_mouse),
+            (KEY_SHOT, &s.hotkey_shot),
+            (KEY_SHOT_AREA, &s.hotkey_shot_area),
+            (KEY_LAST_SHOT, &s.hotkey_last_shot),
+            (KEY_DRAW_SHOT, &s.hotkey_draw_shot),
+            (KEY_TO_PHONE, &s.hotkey_to_phone),
         ];
         let quality = c.picture();
         let slots = c.slots.iter().enumerate().filter(|(_, x)| x.enabled);
@@ -79,6 +101,7 @@ impl Options {
         Options {
             keys: keys.filter_map(|(id, k)| Some((id, Hotkey::parse(k)?))).collect(),
             push_to_talk: Hotkey::parse(&c.hotkey_mic_ptt).filter(|_| c.mic_mode == MicMode::PushToTalk),
+            windows_shots: s.windows_shots,
             sort_by_game: c.auto_sort_by_game,
             follow_mouse: s.follow_mouse_monitor && c.capture != CaptureMode::Game,
             mic: c.mic_device,
@@ -93,6 +116,7 @@ impl Options {
                 quality,
                 capture: c.capture,
                 mic_noise_filter: s.mic_noise_suppression,
+                own_engine: s.own_engine,
             },
         }
     }
@@ -178,9 +202,16 @@ mod tests {
         let s = Settings { replay_slots: vec![main, off, Slot::new(300, "mouse4")], ..Settings::default() };
         let o = options(&s);
         let ids: Vec<u32> = o.keys.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, [KEY_RECORD, KEY_OPEN, KEY_MARK, 10, 12]);
-        assert_eq!((o.slot_secs(12), o.slot_secs(KEY_RECORD), o.slot_secs(99)), (Some(300), None, None));
+        assert_eq!(ids, [KEY_RECORD, KEY_OPEN, KEY_MARK, KEY_SHOT, KEY_SHOT_AREA, 10, 12]);
+        assert_eq!((o.slot_secs(12), o.slot_secs(KEY_RECORD), o.slot_secs(KEY_SHOT)), (Some(300), None, None));
         assert_eq!((o.buffer_secs(), o.main_secs()), (601, 600));
+    }
+
+    #[test]
+    fn the_keys_of_windows_are_taken_unless_they_are_used() {
+        assert_eq!(options(&Settings::default()).snip(), [Some(KEY_SHOT), Some(KEY_SHOT_AREA)]);
+        assert_eq!(options(&Settings { hotkey_record: "printscreen".into(), ..Settings::default() }).snip(), [None, Some(KEY_SHOT_AREA)]);
+        assert_eq!(options(&Settings { windows_shots: false, ..Settings::default() }).snip(), [None, None]);
     }
 
     #[test]

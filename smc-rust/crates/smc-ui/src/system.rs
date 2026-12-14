@@ -24,6 +24,9 @@ fn uninstaller() -> Option<PathBuf> {
     Some(Path::new(&this_exe()).with_file_name("unins000.exe")).filter(|u| u.is_file())
 }
 
+/// A build that is only tried out leaves Windows alone: otherwise it takes the place of the SMC that is in use.
+const FOR_TRYING: bool = cfg!(debug_assertions);
+
 fn this_exe() -> String {
     std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -44,7 +47,10 @@ pub fn remove_from_windows() {
         let _ = Autostart::default().disable();
     }
     if in_explorer_menu() {
-        let _ = ExplorerMenu::default().unregister(&this_exe());
+        let _ = ExplorerMenu::default().unregister();
+    }
+    if ExplorerMenu::default().is_offered_for(&this_exe()) {
+        let _ = ExplorerMenu::default().withdraw(&this_exe());
     }
 }
 
@@ -121,14 +127,47 @@ impl App {
         if !self.settings.borrow().setup_completed {
             return;
         }
-        if !self.watch_file(Path::new(&name)) {
+        let file = Path::new(&name);
+        if smc_media::shots::is_picture(file) {
+            return self.view_file(file);
+        }
+        if !self.watch_file(file) {
             self.toast(Kind::Problem, "This video can not be opened", &name);
+        }
+    }
+
+    /// SMC is always in the list of "Open with", whatever the user chose for the menu. Only an
+    /// installed copy puts itself there: Windows keeps the place of the program.
+    pub(crate) fn offer_for_videos(&self) {
+        std::thread::spawn(|| {
+            let (m, exe) = (ExplorerMenu::default(), this_exe());
+            if uninstaller().is_some() && !m.is_offered_for(&exe) {
+                let _ = m.offer(&exe); // at worst SMC is missing in that list
+            }
+            if uninstaller().is_some() && !m.offers_pictures_for(&exe) {
+                let _ = m.offer_pictures(&exe).and_then(|()| m.announce());
+            }
+        });
+    }
+
+    /// Windows lets only the user choose; this opens the place, where one click is enough.
+    pub(crate) fn be_the_viewer(&self) {
+        if FOR_TRYING {
+            return self.toast(Kind::Info, "Not in a trial", "");
+        }
+        let (m, exe) = (ExplorerMenu::default(), this_exe());
+        if let Err(e) = m.offer_pictures(&exe).and_then(|()| m.announce()) {
+            return self.toast(Kind::Problem, "Windows did not accept it", &e.message());
+        }
+        if smc_win::files::open(Path::new("ms-settings:defaultapps?registeredAppUser=SMC")) {
+            self.hide_window(); // it would cover the settings
+            self.tell(Kind::Info, "One more click", "Press “Set default” beside SMC, or choose SMC for .png and .jpg");
         }
     }
 
     pub(crate) fn start_with_windows(&self, on: bool) {
         let a = Autostart::default();
-        if on == starts_with_windows() {
+        if FOR_TRYING || on == starts_with_windows() {
             return;
         }
         if let Err(e) = if on { a.enable(&this_exe()) } else { a.disable() } {
@@ -138,10 +177,10 @@ impl App {
 
     pub(crate) fn show_in_explorer_menu(&self, on: bool) {
         let m = ExplorerMenu::default();
-        if on == in_explorer_menu() {
+        if FOR_TRYING || on == in_explorer_menu() {
             return;
         }
-        if let Err(e) = if on { m.register(&this_exe()) } else { m.unregister(&this_exe()) } {
+        if let Err(e) = if on { m.register(&this_exe()) } else { m.unregister() } {
             self.toast(Kind::Problem, "Windows did not accept it", &e.message());
         }
     }

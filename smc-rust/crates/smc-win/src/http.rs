@@ -71,6 +71,13 @@ impl Drop for Handle {
     }
 }
 
+/// "http://127.0.0.1:8799/x" -> 8799, "/x": a server somebody tries on this very PC, where nobody can listen.
+fn on_this_pc(url: &str) -> Option<(u16, &str)> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let (port, path) = rest.split_at(rest.find('/')?);
+    path.bytes().all(|b| b.is_ascii_graphic()).then_some((port.parse().ok()?, path))
+}
+
 /// "https://host/path" -> host, path
 fn split(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://")?;
@@ -121,7 +128,10 @@ fn exchange(
     method: &str, url: &str, headers: &[(&str, &str)], body: Body<'_>, mut progress: impl FnMut(u64, u64) -> bool,
     mut got: impl FnMut(u32, u64, &[u8]) -> Result<bool, HttpError>,
 ) -> Result<u32, HttpError> {
-    let (host, path) = split(url).ok_or(HttpError::BadAddress)?;
+    let (host, port, path, secure) = match on_this_pc(url) {
+        Some((port, path)) => ("127.0.0.1", port, path, Default::default()),
+        None => split(url).map(|(h, p)| (h, HTTPS, p, WINHTTP_FLAG_SECURE)).ok_or(HttpError::BadAddress)?,
+    };
     let mut file = body.file.map(std::fs::File::open).transpose()?;
     let of_file = file.as_ref().map(|f| f.metadata()).transpose()?.map_or(0, |m| m.len());
     let total = body.before.len() as u64 + of_file + body.after.len() as u64;
@@ -139,7 +149,7 @@ fn exchange(
         ))?;
         // The last one is long: some services first store a big file, then answer.
         WinHttpSetTimeouts(session.0, 15_000, 15_000, 60_000, 180_000)?;
-        let connection = Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), HTTPS, 0))?;
+        let connection = Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             PCWSTR(method.as_ptr()),
@@ -147,7 +157,7 @@ fn exchange(
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            secure,
         ))?;
         // As a header, because the number in WinHttpSendRequest ends at 4 GB.
         let mut lines = format!("Content-Length: {total}\r\n");
@@ -243,6 +253,8 @@ mod tests {
     fn only_clean_https_addresses() {
         assert_eq!(split("https://a.b-c.io/x?y=1"), Some(("a.b-c.io", "/x?y=1")));
         assert_eq!(split("https://a.io"), Some(("a.io", "/")));
+        assert_eq!(on_this_pc("http://127.0.0.1:80/x"), Some((80, "/x")));
+        assert!(on_this_pc("http://127.0.0.1:80@a.io/x").is_none() && on_this_pc("http://127.0.0.1.a.io:80/").is_none());
         for bad in ["http://a.io/", "https://", "https://a b/", "https://u:p@a.io/", "https://a.io/a b", "https://a.io/\r\nX"] {
             assert_eq!(split(bad), None, "{bad}");
         }

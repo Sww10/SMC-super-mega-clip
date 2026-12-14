@@ -1,0 +1,153 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Button, ToolButton, PillBar, Scroll } from "widgets.slint";
+import { ThemeTile, LookTile } from "wizard.slint";
+
+// Themes people made for everybody: look, take with one click, give a score.
+
+export struct LookCard { id: int, look: ThemeTile, score: string, votes: int, mine: int, used: bool, can-rate: bool, yours: bool }
+// One of the user's own. state: 0 only here, 1 everybody has it, 2 changed since then, 3 somebody put the same one there
+export struct OwnLook { at: int, look: ThemeTile, state: int, score: string }
+
+export global Community {
+    in property <[LookCard]> cards;
+    in property <bool> loading; in property <bool> offline;
+    in property <bool> rated; // there are scores
+    in property <bool> ready; // this SMC can publish and rate
+    in property <[OwnLook]> own; in property <int> busy: -1; callback publish(int); callback take-back(int); callback take-back-card(int); in property <string> out; callback edit(int); callback pick-own(int);
+    in-out property <int> sort; // 0: the best, 1: the newest
+    callback show(); callback close(); callback again(); callback sorted();
+    callback use(int); callback rate(int, int);
+}
+
+// SMC itself, small, in the colours of the theme.
+component Mini inherits Rectangle {
+    in property <ThemeTile> t;
+    clip: true; border-radius: 12px; background: Theme.run(t.base, t.angle);
+    property <length> side: self.width * 0.27;
+    Rectangle { x: 0; y: 0; width: side; height: parent.height; background: Theme.run(t.side, t.side-angle); }
+    Rectangle { x: 12px; y: 14px; width: side * 0.45; height: 6px; border-radius: 3px; background: t.ink; }
+    Rectangle { x: 8px; y: 32px; width: side - 16px; height: 18px; border-radius: 5px; background: t.surface; }
+    for i in 3 : Rectangle { x: 12px; y: 41px - 2px + i * 20px; width: side * (i == 0 ? 0.5 : i == 1 ? 0.62 : 0.4); height: 4px; border-radius: 2px; background: t.ink.with-alpha(i == 0 ? 0.9 : 0.4); }
+    Rectangle { x: side + 14px; y: 14px; width: 76px; height: 20px; border-radius: 6px; background: t.accent; }
+    Rectangle { x: side + 96px; y: 14px; width: 48px; height: 20px; border-radius: 6px; background: t.secondary; }
+    for i in 3 : Rectangle {
+        property <length> wide: (root.width - side - 28px - 16px) / 3;
+        x: side + 14px + i * (wide + 8px); y: 44px; width: wide; height: root.height - 58px; border-radius: 7px; background: t.card;
+        Rectangle { x: 7px; y: parent.height - 18px; width: parent.width * 0.6; height: 4px; border-radius: 2px; background: t.ink; }
+        Rectangle { x: 7px; y: parent.height - 10px; width: parent.width * 0.4; height: 3px; border-radius: 2px; background: t.ink.with-alpha(0.45); }
+    }
+}
+
+component Stars inherits Rectangle {
+    in property <int> value; in property <bool> locked; callback rate(int);
+    property <int> over: t.has-hover && !locked ? clamp(floor(t.mouse-x / (root.width / 10)) + 1, 1, 10) : 0;
+    property <int> shown: over > 0 ? over : value;
+    height: 26px;
+    for i in 10 : Text {
+        x: i * root.width / 10; y: 0; width: root.width / 10; height: root.height;
+        text: i < shown ? "★" : "☆"; font-size: 17px; horizontal-alignment: center; vertical-alignment: center;
+        color: i < shown ? Theme.accent-ink : Theme.text-secondary;
+    }
+    opacity: locked ? 0.45 : 1;
+    t := TouchArea { enabled: !locked; mouse-cursor: locked ? default : pointer; clicked => { root.rate(root.over); } }
+}
+
+// One of the user's own themes, with the button that gives it to everybody.
+component OwnView inherits Rectangle {
+    in property <OwnLook> o; property <bool> busy: Community.busy == o.at;
+    border-radius: 14px; background: Theme.card; border-width: 1px; border-color: Theme.border;
+    LookTile { x: 8px; y: 8px; width: parent.width - 16px; height: 104px; t: o.look; clicked => { Community.pick-own(o.at); } edit => { Community.edit(o.at); } }
+    go := Rectangle {
+        x: 8px; y: 120px; width: parent.width - 16px - (o.state == 1 || o.state == 2 ? 36px : 0px); height: 32px; border-radius: 9px;
+        property <bool> can: (o.state == 0 || o.state == 2) && !busy;
+        background: can ? (gt.has-hover ? Theme.accent-hover : Theme.accent) : Theme.bg-elevated; animate background { duration: 120ms; }
+        Text {
+            width: parent.width - 12px; overflow: elide; horizontal-alignment: center; font-size: 12px; font-weight: 700; color: go.can ? Theme.accent-text : Theme.good;
+            text: busy ? "Publishing…" : o.state == 2 ? "Publish the changes" : o.state > 0 ? (o.score == "" ? "✓ Everybody has it" : "✓ Out there · ★ " + o.score) : "Publish";
+        }
+        gt := TouchArea { enabled: go.can; mouse-cursor: go.can ? pointer : default; clicked => { Community.publish(o.at); } }
+    }
+    if o.state == 1 || o.state == 2 : ToolButton { x: parent.width - 40px; y: 120px; width: 32px; height: 32px; icon: "\u{E74D}"; ink: Theme.danger; clicked => { Community.take-back(o.at); } }
+}
+
+component CardView inherits Rectangle {
+    in property <LookCard> c;
+    border-radius: 16px; background: Theme.card; border-width: c.used ? 2px : 1px; border-color: c.used ? Theme.accent : Theme.border;
+    Mini { x: 8px; y: 8px; width: parent.width - 16px; height: 132px; t: c.look; }
+    Label { x: 14px; y: 150px; width: parent.width - 28px - 96px; text: c.look.name; font-size: 15px; font-weight: 700; }
+    Hint { x: 14px; y: 171px; width: parent.width - 28px - 96px; text: c.look.by == "" ? "by somebody" : "by " + c.look.by; font-size: 12px; }
+    take := Rectangle {
+        x: parent.width - 100px; y: 152px; width: 88px; height: 32px; border-radius: 10px;
+        background: c.used ? transparent : go.has-hover ? Theme.accent-hover : Theme.accent;
+        Text { text: c.used ? "✓ In use" : "Use"; font-size: 12px; font-weight: 700; color: c.used ? Theme.accent-ink : Theme.accent-text; }
+        go := TouchArea { enabled: !c.used; mouse-cursor: c.used ? default : pointer; clicked => { Community.use(c.id); } }
+    }
+    if c.can-rate : Rectangle { x: 14px; y: 197px; width: parent.width - 28px; height: 1px; background: Theme.border; }
+    if c.can-rate : HorizontalLayout {
+        x: 14px; y: 204px; width: parent.width - 28px; height: 28px; spacing: 6px;
+        Text { text: c.votes == 0 ? "New" : c.score; font-size: 18px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+        Hint { text: c.votes == 0 ? "no ratings yet" : "/ 10"; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+        if c.votes > 0 : Hint { text: c.votes + (c.votes == 1 ? " rating" : " ratings"); font-size: 12px; vertical-alignment: center; }
+    }
+    if c.yours : Rectangle {
+        x: 14px; y: 238px; width: parent.width - 28px; height: 34px; border-radius: 10px; background: back.has-hover ? Theme.danger.with-alpha(0.22) : Theme.bg-elevated; animate background { duration: 120ms; }
+        HorizontalLayout {
+            alignment: center; spacing: 8px;
+            Icon { text: "\u{E74D}"; font-size: 12px; color: Theme.danger; }
+            Text { text: "Remove it from Community"; font-size: 12px; font-weight: 700; color: Theme.danger; vertical-alignment: center; }
+        }
+        back := TouchArea { mouse-cursor: pointer; clicked => { Community.take-back-card(c.id); } }
+    }
+    if c.can-rate && !c.yours : Stars { x: 10px; y: 234px; width: parent.width - 20px; value: c.mine; rate(n) => { Community.rate(c.id, n); } }
+    if c.can-rate && !c.yours : Hint { x: 14px; y: 261px; width: parent.width - 28px; text: c.mine > 0 ? "You gave it " + c.mine + " of 10" : "Click a star: how do you like it?"; horizontal-alignment: center; font-size: 10px; }
+}
+
+export component CommunityPage inherits Rectangle {
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 64px; background: Theme.bg-surface;
+        HorizontalLayout {
+            padding-left: 16px; padding-right: 14px; spacing: 12px;
+            VerticalLayout { alignment: center; Rectangle { width: 38px; height: 38px; border-radius: 11px; background: Theme.accent; Icon { text: "\u{E790}"; font-size: 18px; color: Theme.accent-text; } } }
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Label { text: "Community themes"; font-size: 16px; font-weight: 700; }
+                Hint { text: !Community.ready ? "Publishing and ratings are not switched on in this build yet" : Community.offline ? "No connection right now; these are the ones from the last time" : Community.loading ? "Looking for new ones…" : "Made by people who use SMC. One click and it is yours"; }
+            }
+            if Community.rated : VerticalLayout { alignment: center; PillBar { height: 34px; width: self.preferred-width; options: ["Best", "Newest"]; value: Community.sort; picked(i) => { Community.sort = i; Community.sorted(); } } }
+            VerticalLayout { alignment: center; Button { text: "Make a theme"; primary: true; clicked => { Community.edit(-1); } } }
+            VerticalLayout { alignment: center; ToolButton { height: 34px; icon: "\u{E711}"; clicked => { Community.close(); } } }
+        }
+    }
+    Scroll {
+        y: 64px; height: parent.height - self.y;
+        Rectangle { height: 4px; }
+        HorizontalLayout {
+            spacing: 10px; alignment: start;
+            Label { text: "Yours"; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+            if Community.out != "" : Hint { text: Community.out; font-size: 12px; vertical-alignment: center; }
+        }
+        if Community.own.length == 0 : Rectangle {
+            height: 74px; border-radius: 14px; background: Theme.bg-surface;
+            Label { x: 18px; y: 17px; width: parent.width - 190px; text: "You have not made a theme yet"; }
+            Hint { x: 18px; y: 38px; width: parent.width - 190px; text: "Make one with your colors. Then one click gives it to everybody."; font-size: 12px; }
+            Button { x: parent.width - self.width - 16px; width: self.preferred-width; text: "Make a theme"; clicked => { Community.edit(-1); } }
+        }
+        if Community.own.length > 0 : mine := Rectangle {
+            property <int> across: max(3, floor((root.width - 40px) / 210px));
+            property <length> wide: (self.width - (across - 1) * 12px) / across;
+            height: ceil(Community.own.length / across) * 172px - 12px;
+            for o[i] in Community.own : OwnView { x: mod(i, mine.across) * (mine.wide + 12px); y: floor(i / mine.across) * 172px; width: mine.wide; height: 160px; o: o; }
+        }
+        Label { height: 30px; text: "From everybody"; font-size: 15px; font-weight: 700; vertical-alignment: bottom; }
+        grid := Rectangle {
+            property <int> across: max(2, floor((root.width - 40px) / 270px)); property <length> gap: 14px;
+            property <length> wide: (self.width - (across - 1) * gap) / across;
+            property <length> tall: Community.rated ? 284px : 200px;
+            height: max(1, ceil(Community.cards.length / across)) * (tall + gap) - gap;
+            for c[i] in Community.cards : CardView {
+                x: mod(i, grid.across) * (grid.wide + grid.gap); y: floor(i / grid.across) * (grid.tall + grid.gap); width: grid.wide; height: grid.tall; c: c;
+            }
+            if Community.cards.length == 0 : Hint { text: "Nothing here yet. Be the first one!"; font-size: 13px; horizontal-alignment: center; }
+        }
+    }
+}

@@ -90,7 +90,7 @@ impl App {
             let (height, lift) = ((HEIGHT * scale).round() as u32, (LIFT * scale).round() as i32);
             w.window().set_size(PhysicalSize::new(s.width, height));
             w.window().set_position(PhysicalPosition::new(p.x, p.y + s.height as i32 - height as i32 - lift));
-            paint(&w.global(), self.saved_theme());
+            paint(&w.global(), &self.look());
         }
         if now != was {
             bar.solid.set(now);

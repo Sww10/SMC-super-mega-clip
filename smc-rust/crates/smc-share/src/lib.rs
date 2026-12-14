@@ -133,7 +133,8 @@ pub fn upload(
 
 /// Post a ready message (JSON) in a Discord channel.
 pub fn post(webhook: &str, message: &str) -> Result<(), ShareError> {
-    if !is_webhook(webhook) {
+    // What stands behind "?" only says how the message is shown.
+    if !is_webhook(webhook.split('?').next().unwrap_or_default()) {
         return Err(ShareError::NoWebhook);
     }
     let body = Body { before: message.as_bytes(), ..Body::default() };

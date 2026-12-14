@@ -4,30 +4,30 @@ use std::path::{Path, PathBuf};
 
 use smc_core::config::{CaptureMode, MicDevice, MicMode, CUSTOM, PRESETS};
 use smc_core::hotkey::{find_clash, Hotkey};
-use smc_core::replay::label;
-use smc_core::theme::themes;
+use smc_core::replay::{label, Slot};
 use smc_store::Settings;
 
 pub const CAPTURES: [CaptureMode; 3] = [CaptureMode::Auto, CaptureMode::Screen, CaptureMode::Game];
-const LENGTHS: [u32; 5] = [30, 60, 120, 300, 600];
 
-/// The three shortcuts Welcome Setup offers, in display order.
+/// The shortcuts Welcome Setup offers, in display order.
 pub const RECORD: usize = 0;
 pub const REPLAY: usize = 1;
-pub const TALK: usize = 2;
-const NAMES: [&str; 3] = ["recording", "instant replay", "push-to-talk"];
+pub const AREA: usize = 2;
+pub const SHOT: usize = 3;
+pub const TALK: usize = 4;
+const NAMES: [&str; 5] = ["recording", "instant replay", "screenshots of a part", "screenshots", "push-to-talk"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
-    pub theme: usize,
+    pub theme: String,
     pub quality: usize,
     /// The user's own quality is in use; it stays unless another one than this is picked.
     custom: Option<usize>,
     pub capture: usize,
     pub follow: bool,
-    pub lengths: Vec<u32>,
-    pub length: usize,
-    pub shortcuts: [String; 3],
+    /// The replay buttons. The keys of the main one are in `shortcuts`.
+    pub slots: Vec<Slot>,
+    pub shortcuts: [String; 5],
     /// Shortcuts of actions that are not on this page: (what they do, keys).
     others: Vec<(String, String)>,
     pub push_to_talk: bool,
@@ -45,11 +45,6 @@ impl Draft {
         let c = s.core_config();
         let quality = if s.setup_completed { c.quality.as_str() } else { recommended };
         let main = c.slots.iter().position(|x| x.primary).unwrap_or(0);
-        let mut lengths = LENGTHS.to_vec();
-        if !lengths.contains(&c.slots[main].seconds) {
-            lengths.push(c.slots[main].seconds);
-            lengths.sort_unstable();
-        }
         let mut others: Vec<(String, String)> = [
             ("opening SMC", &s.hotkey_overlay),
             ("the mic switch", &s.hotkey_mic_mode),
@@ -68,22 +63,36 @@ impl Draft {
         let picked = PRESETS.iter().position(|p| p.key == quality);
         Draft {
             custom: (quality == CUSTOM).then_some(1),
-            theme: themes().iter().position(|t| t.id == c.theme_id).unwrap_or(0),
+            theme: c.theme_id.clone(),
             quality: picked.unwrap_or(1),
             capture: CAPTURES.iter().position(|m| *m == c.capture).unwrap_or(0),
             follow: s.follow_mouse_monitor,
-            length: lengths.iter().position(|l| *l == c.slots[main].seconds).unwrap_or(0),
-            lengths,
-            shortcuts: [c.hotkey_record.clone(), c.slots[main].hotkey.clone(), c.hotkey_mic_ptt.clone()],
+            slots: c.slots.clone(),
+            shortcuts: [
+                c.hotkey_record.clone(), c.slots[main].hotkey.clone(), s.hotkey_shot_area.clone(), s.hotkey_shot.clone(),
+                c.hotkey_mic_ptt.clone(),
+            ],
             others,
             push_to_talk: c.mic_mode == MicMode::PushToTalk,
             mic: c.mic_device,
             folder: if s.clips_dir.is_empty() { default_clips_dir() } else { s.clips_dir.clone().into() },
             sort: c.auto_sort_by_game,
             sound: c.ui_sounds,
-            explorer: s.open_files_with_smc,
-            startup: c.run_on_startup,
+            // On at first: who does not think of SMC has no clip afterwards.
+            explorer: s.open_files_with_smc || !s.setup_completed,
+            startup: c.run_on_startup || !s.setup_completed,
         }
+    }
+
+    pub fn main(&self) -> usize {
+        self.slots.iter().position(|x| x.primary).unwrap_or(0)
+    }
+
+    /// `false`: it is the last one that is on.
+    pub fn switch_slot(&mut self, i: usize) -> bool {
+        let last = self.slots[i].enabled && self.slots.iter().filter(|x| x.enabled).count() == 1;
+        self.slots[i].enabled ^= !last;
+        !last
     }
 
     /// Change one shortcut. An error says what already uses the keys; nothing changes then.
@@ -107,14 +116,13 @@ impl Draft {
     /// Write the choices into the settings. Everything this screen does not show stays as it was.
     pub fn apply(&self, s: &mut Settings) {
         let mut c = s.core_config();
-        c.theme_id = themes()[self.theme].id.into();
+        c.theme_id = self.theme.clone();
         if self.custom != Some(self.quality) {
             c.quality = PRESETS[self.quality].key.into();
         }
         c.capture = CAPTURES[self.capture];
-        let main = c.slots.iter().position(|x| x.primary).unwrap_or(0);
-        c.slots[main].seconds = self.lengths[self.length];
-        c.slots[main].hotkey = self.shortcuts[REPLAY].clone();
+        c.slots = self.slots.clone();
+        c.slots[self.main()].hotkey = self.shortcuts[REPLAY].clone();
         c.hotkey_record = self.shortcuts[RECORD].clone();
         c.hotkey_mic_ptt = self.shortcuts[TALK].clone();
         c.mic_mode = if self.push_to_talk { MicMode::PushToTalk } else { MicMode::Always };
@@ -124,6 +132,8 @@ impl Draft {
         c.run_on_startup = self.startup;
         c.setup_completed = true;
         s.apply_core_config(&c.sanitize());
+        s.hotkey_shot_area = self.shortcuts[AREA].clone();
+        s.hotkey_shot = self.shortcuts[SHOT].clone();
         s.open_files_with_smc = self.explorer;
         s.follow_mouse_monitor = self.follow;
         s.clips_dir = self.folder.to_string_lossy().into_owned();
@@ -143,8 +153,15 @@ pub fn length_name(seconds: u32) -> String {
     }
 }
 
+/// In the user's videos, wherever they have put them.
 pub fn default_clips_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Videos").join("SMC")
+    let home = || std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Videos");
+    smc_win::folder::videos().unwrap_or_else(home).join("SMC")
+}
+
+/// Windows often forbids files right on a drive, and they would lie between everything else there.
+pub fn not_the_drive(dir: PathBuf) -> PathBuf {
+    if dir.parent().is_none() { dir.join("SMC Clips") } else { dir }
 }
 
 /// Create the folder if needed and prove that a file can be written there (Windows' ransomware
@@ -168,6 +185,12 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_drive_is_no_clips_folder() {
+        assert_eq!(not_the_drive(r"D:\".into()), PathBuf::from(r"D:\SMC Clips"));
+        assert_eq!(not_the_drive(r"D:\Clips".into()), PathBuf::from(r"D:\Clips"));
+    }
+
+    #[test]
     fn recommendation_only_the_first_time() {
         let mut s = settings();
         assert_eq!(PRESETS[Draft::new(&s, "high").quality].key, "high");
@@ -183,7 +206,6 @@ mod tests {
         s.quality_preset = "custom".into();
         s.clips_dir = "D:\\Clips".into();
         let d = Draft::new(&s, "low");
-        assert_eq!(d.lengths, [30, 45, 60, 120, 300, 600]);
         let mut after = s.clone();
         d.apply(&mut after);
         after.replay_seconds = s.replay_seconds; // recomputed from the slots
@@ -191,10 +213,13 @@ mod tests {
     }
 
     #[test]
-    fn changes_reach_the_main_replay_only() {
+    fn changes_reach_the_settings() {
         let mut s = settings();
         let mut d = Draft::new(&s, "balanced");
-        d.length = d.lengths.iter().position(|l| *l == 600).unwrap();
+        assert!(d.explorer && d.startup, "both are on the first time");
+        assert!(d.switch_slot(0) && !d.switch_slot(1), "one must stay on");
+        d.switch_slot(0);
+        d.slots[1].seconds = 600;
         d.set_shortcut(REPLAY, "mouse4").unwrap();
         d.set_shortcut(TALK, "mouse5").unwrap();
         d.push_to_talk = true;

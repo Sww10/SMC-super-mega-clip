@@ -1,0 +1,272 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Entry, ToolButton, Glider, ScrollBar, Slider, BackButton } from "widgets.slint";
+import { ColorWheel } from "color.slint";
+
+// The user's own theme. Whatever changes here is seen at once: in the sample, and in all of SMC around it.
+
+export struct RoleRow { id: int, name: string, tint: color }
+
+export global Studio {
+    in property <bool> open; in property <bool> has-old; // it was saved before
+    in-out property <string> name; in-out property <string> by;
+    in property <[RoleRow]> roles; in property <int> role; in property <string> role-name; in property <color> value;
+    in-out property <int> near: -1; // the mouse is on this one in the list
+    callback pick-role(int); callback set-color(color); callback settled();
+    // the page: one colour, or up to five that run into each other
+    in property <[color]> stops; in property <int> stop; in property <float> angle;
+    callback pick-stop(int); callback add-stop(); callback remove-stop(); callback turn(float);
+    // stirring colours
+    in property <[color]> wells; in property <int> filled; in property <color> mixed;
+    callback pour(int); callback empty-wells(); callback use-mixed();
+    in property <string> problem; callback mend();
+    in property <bool> can-undo; callback undo();
+    callback surprise(); callback match-rest();
+    callback copy-code(); callback paste-code(); callback suggest(); in property <bool> sending; in property <bool> can-publish;
+    callback save(); callback cancel(); callback remove();
+    // where the sample is, for its picture
+    in-out property <length> px; in-out property <length> py; in-out property <length> pw; in-out property <length> ph;
+}
+
+// A part of the sample: a click on it chooses its colour.
+component Spot inherits TouchArea {
+    in property <int> role; in property <length> round: 6px;
+    mouse-cursor: pointer; clicked => { Studio.pick-role(role); }
+    Rectangle {
+        border-radius: round; border-width: Studio.role == role || Studio.near == role ? 2px : root.has-hover ? 1px : 0px;
+        border-color: Theme.light ? #111111 : white;
+    }
+}
+
+component Sample inherits Rectangle {
+    border-radius: 14px; clip: true;
+    property <length> ax: self.absolute-position.x; property <length> ay: self.absolute-position.y;
+    function tell() { Studio.px = self.absolute-position.x; Studio.py = self.absolute-position.y; Studio.pw = self.width; Studio.ph = self.height; }
+    init => { tell(); } changed ax => { tell(); } changed ay => { tell(); }
+    Rectangle { border-radius: 14px; background: Theme.backdrop; }
+    Spot { role: 0; round: 14px; }
+    // the sidebar
+    Rectangle {
+        x: 0; y: 0; width: 128px; height: parent.height; background: Theme.sidebar;
+        Spot { role: 1; }
+        Rectangle {
+            x: 12px; y: 10px; width: 44px; height: 26px;
+            Text { text: "SMC"; font-size: 15px; font-weight: 700; color: Theme.text-primary; }
+            Spot { role: 13; }
+        }
+        Rectangle {
+            x: 8px; y: 46px; width: 112px; height: 34px; border-radius: 8px; background: Theme.bg-hover;
+            Rectangle { x: 0; width: 3px; height: 18px; border-radius: 2px; background: Theme.accent; }
+            Label { x: 12px; text: "Gallery"; font-size: 12px; }
+            Spot { role: 5; }
+        }
+        Label { x: 20px; y: 92px; text: "Record"; font-size: 12px; }
+        Rectangle {
+            x: 14px; y: 108px; width: 80px; height: 18px;
+            Hint { x: 6px; text: "Start / stop"; font-size: 10px; }
+            Spot { role: 14; round: 3px; }
+        }
+        Rectangle { x: 14px; y: 134px; width: 100px; height: 9px; Rectangle { height: 1px; background: Theme.border; } Spot { role: 6; round: 2px; } }
+        Rectangle {
+            x: 14px; y: 152px; width: 100px; height: 24px; border-radius: 12px; background: Theme.accent-secondary;
+            Text { text: "Second"; font-size: 10px; font-weight: 700; color: Theme.second-ink; }
+            Spot { role: 12; round: 12px; }
+        }
+        for s[i] in [{ t: "●  Recording", r: 15 }, { t: "●  Starting", r: 16 }, { t: "●  Ready", r: 17 }] : Rectangle {
+            x: 10px; y: 190px + i * 24px; width: 108px; height: 22px;
+            Text { x: 6px; text: s.t; font-size: 11px; font-weight: 700; color: i == 0 ? Theme.danger : i == 1 ? Theme.warn : Theme.good; }
+            Spot { role: s.r; }
+        }
+    }
+    // a clip
+    Rectangle {
+        x: 144px; y: 16px; width: 186px; height: 186px; border-radius: 10px; background: Theme.card; border-width: 1px; border-color: Theme.border;
+        Spot { role: 3; round: 10px; }
+        Rectangle {
+            x: 6px; y: 6px; width: 174px; height: 94px; border-radius: 7px; background: @linear-gradient(135deg, #24303f 0%, #5b6f86 60%, #c98f5a 100%);
+            Icon { text: "\u{E768}"; font-size: 22px; color: white; }
+        }
+        Label { x: 10px; y: 108px; text: "Your best clip"; font-size: 12px; font-weight: 700; }
+        Hint { x: 10px; y: 126px; text: "Today · 00:40"; }
+        HorizontalLayout {
+            x: 10px; y: 148px; width: 166px; height: 28px; spacing: 5px;
+            Rectangle { horizontal-stretch: 1; border-radius: 7px; background: Theme.accent-soft; Text { text: "Open"; font-size: 11px; font-weight: 700; color: Theme.soft-ink; } Spot { role: 11; round: 7px; } Rectangle { width: 40px; height: 18px; Spot { role: 21; round: 4px; } } }
+            Rectangle { width: 48px; border-radius: 7px; background: Theme.button; Text { text: "Copy"; font-size: 11px; font-weight: 600; color: Theme.text-primary; } Spot { role: 7; round: 7px; } }
+            Rectangle { width: 50px; border-radius: 7px; background: Theme.button; Text { text: "Delete"; font-size: 11px; font-weight: 600; color: Theme.danger; } Spot { role: 15; round: 7px; } }
+        }
+    }
+    // a panel
+    Rectangle {
+        x: 346px; y: 16px; width: parent.width - 362px; height: 186px; border-radius: 10px; background: Theme.bg-surface;
+        Spot { role: 2; round: 10px; }
+        Label { x: 12px; y: 12px; text: "Settings"; font-weight: 700; }
+        Hint { x: 12px; y: 32px; width: parent.width - 24px; text: "All of it together"; }
+        Rectangle {
+            x: 12px; y: 54px; width: parent.width - 24px; height: 32px; border-radius: 8px; background: Theme.bg-elevated; border-width: 1px; border-color: Theme.border;
+            Label { x: 12px; text: "Newest"; font-size: 12px; } Icon { x: parent.width - 24px; text: "\u{E70D}"; font-size: 10px; }
+            Spot { role: 4; round: 8px; }
+        }
+        Rectangle {
+            x: 12px; y: 98px; width: parent.width - 24px; height: 34px; border-radius: 9px; background: Theme.accent;
+            Spot { role: 8; round: 9px; }
+            Rectangle { width: 46px; height: 22px; Text { text: "Save"; font-size: 12px; font-weight: 700; color: Theme.accent-text; } Spot { role: 10; round: 4px; } }
+        }
+        Rectangle {
+            x: 12px; y: 140px; width: parent.width - 24px; height: 34px; border-radius: 9px; background: Theme.accent-hover;
+            Text { text: "Mouse on it"; font-size: 12px; font-weight: 700; color: Theme.accent-text; }
+            Spot { role: 9; round: 9px; }
+        }
+    }
+    // the player
+    wave := Rectangle {
+        x: 144px; y: 214px; width: parent.width - 160px; height: parent.height - 230px; border-radius: 10px; clip: true; background: Theme.timeline-bg;
+        property <int> bars: floor((self.width - 24px) / 6px);
+        Spot { role: 18; round: 10px; }
+        for i in wave.bars : Rectangle {
+            x: 12px + i * 6px; width: 4px; height: (0.25 + 0.65 * abs(sin(i * 23deg) * cos(i * 9deg))) * (wave.height - 12px); border-radius: 2px;
+            background: i < wave.bars * 0.45 ? Theme.wave-played : Theme.wave-unplayed;
+        }
+        Spot { role: 19; x: 8px; y: 8px; width: parent.width * 0.44; height: parent.height - 16px; }
+        Spot { role: 20; x: parent.width * 0.47; y: 8px; width: parent.width * 0.5; height: parent.height - 16px; }
+    }
+}
+
+component Panel inherits Rectangle {
+    in property <string> title; in property <string> note;
+    border-radius: 14px; background: Theme.bg-surface;
+    VerticalLayout {
+        padding: 14px; spacing: 10px;
+        HorizontalLayout { spacing: 8px; Label { text: title; font-weight: 700; overflow: clip; } Hint { text: note; vertical-alignment: center; horizontal-stretch: 1; } }
+        @children
+    }
+}
+
+export component StudioView inherits Rectangle {
+    // nothing below it may be clicked
+    TouchArea { scroll-event(e) => { return accept; } }
+    Rectangle { background: Theme.bg-base; }
+    Rectangle { background: Theme.backdrop; }
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 60px; background: Theme.bg-surface;
+        BackButton { x: 12px; clicked => { Studio.cancel(); } }
+        Label { x: 50px; text: "Your own theme"; font-size: 17px; font-weight: 700; }
+        HorizontalLayout {
+            x: parent.width - self.width - 14px; width: self.preferred-width; height: 34px; spacing: 6px;
+            ToolButton { height: 34px; icon: "\u{E7A7}"; enabled: Studio.can-undo; clicked => { Studio.undo(); } }
+            ToolButton { height: 34px; text: "Surprise me"; clicked => { Studio.surprise(); } }
+            if Studio.has-old : ToolButton { height: 34px; text: "Delete"; ink: Theme.danger; clicked => { Studio.remove(); } }
+            Rectangle {
+                width: 92px; border-radius: 10px; background: keep.has-hover ? Theme.accent-hover : Theme.accent;
+                Text { text: "Save"; font-size: 13px; font-weight: 700; color: Theme.accent-text; }
+                keep := TouchArea { mouse-cursor: pointer; clicked => { Studio.save(); } }
+            }
+        }
+    }
+    property <length> right: 318px;
+    Rectangle {
+        x: 0; y: 60px; width: parent.width; height: parent.height - 60px; clip: true;
+        flick := Glider {
+            x: 0; y: 0; width: parent.width; height: parent.height; content-width: self.width; content-height: max(a.preferred-height, b.preferred-height) + 30px;
+            a := VerticalLayout {
+                x: 18px; y: 16px; width: flick.width - right - 50px; height: self.preferred-height; spacing: 12px; alignment: start;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Entry { height: 36px; horizontal-stretch: 2; placeholder: "Name of your theme"; text <=> Studio.name; }
+                    Entry { height: 36px; horizontal-stretch: 1; placeholder: "Your name (optional)"; text <=> Studio.by; }
+                }
+                Sample { height: 290px; }
+                if Studio.problem != "" : Rectangle {
+                    height: 40px; border-radius: 10px; background: Theme.bg-elevated; border-width: 1px; border-color: Theme.warn;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 6px; spacing: 8px;
+                        Label { text: Studio.problem; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                        VerticalLayout { alignment: center; ToolButton { text: "Fix it for me"; on: true; clicked => { Studio.mend(); } } }
+                    }
+                }
+                Panel {
+                    title: "Every color"; note: "Click one here, or a part of the picture above";
+                    list := Rectangle {
+                        property <length> wide: (self.width - 16px) / 3;
+                        height: ceil(Studio.roles.length / 3) * 40px - 4px;
+                        for r[i] in Studio.roles : Rectangle {
+                            property <bool> on: Studio.role == r.id;
+                            x: mod(i, 3) * (list.wide + 8px); y: floor(i / 3) * 40px; width: list.wide; height: 36px; border-radius: 9px;
+                            background: on ? Theme.soft-panel : t.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                            border-width: on ? 2px : 0px; border-color: Theme.accent;
+                            Rectangle { x: 8px; width: 20px; height: 20px; border-radius: 10px; background: r.tint; border-width: 1px; border-color: Theme.text-secondary.with-alpha(0.5); }
+                            Label { x: 36px; width: parent.width - 42px; text: r.name; font-size: 11px; }
+                            property <bool> over: t.has-hover;
+                            changed over => { if (over) { Studio.near = r.id; } else if (Studio.near == r.id) { Studio.near = -1; } }
+                            t := TouchArea { mouse-cursor: pointer; clicked => { Studio.pick-role(r.id); } }
+                        }
+                    }
+                }
+                Panel {
+                    title: "Give it to everybody";
+                    Hint { text: Studio.can-publish ? "One click, and it stands in Community themes with your name below it, where people use it and rate it. The colors, the names you typed and a picture of the sample above are sent, nothing else." : "The developer puts it into Community themes, where everybody can use it. The colors, the names you typed and a picture of the sample above are sent, nothing else."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: start;
+                        ToolButton { height: 32px; text: Studio.sending ? "Publishing…" : Studio.can-publish ? "Publish to Community" : "Send it for Community"; on: true; enabled: !Studio.sending; clicked => { Studio.suggest(); } }
+                        ToolButton { height: 32px; text: "Copy its code"; clicked => { Studio.copy-code(); } }
+                        ToolButton { height: 32px; text: "Paste a code"; clicked => { Studio.paste-code(); } }
+                    }
+                }
+            }
+            b := VerticalLayout {
+                x: flick.width - right - 20px; y: 16px; width: right; height: self.preferred-height; spacing: 12px; alignment: start;
+                Panel {
+                    title: Studio.role-name;
+                    HorizontalLayout {
+                        alignment: center;
+                        ColorWheel { side: 216px; value: Studio.value; picked(c) => { Studio.set-color(c); } let-go => { Studio.settled(); } }
+                    }
+                    ToolButton { height: 32px; text: "Match all to the page and main color"; clicked => { Studio.match-rest(); } }
+                }
+                if Studio.role <= 1 : Panel {
+                    title: Studio.role == 0 ? "Colors of the page" : "Colors of the sidebar"; note: Studio.stops.length < 2 ? "" : Studio.stops.length + " of 5";
+                    Rectangle {
+                        height: 46px; border-radius: 10px; background: Theme.run(Studio.stops, 90); border-width: 1px; border-color: Theme.border;
+                        for c[i] in Studio.stops : Rectangle {
+                            x: 14px + i * (parent.width - 28px - 26px) / max(1, Studio.stops.length - 1); width: 26px; height: 26px; border-radius: 8px; background: c;
+                            border-width: Studio.stop == i ? 4px : 2px; border-color: Studio.stop == i ? Theme.accent : Theme.text-secondary;
+                            TouchArea { mouse-cursor: pointer; clicked => { Studio.pick-stop(i); } }
+                        }
+                    }
+                    if Studio.stops.length < 2 : Hint { text: "Add a second color, and they run into each other."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ToolButton { height: 32px; horizontal-stretch: 1; text: "+  Add a color"; enabled: Studio.stops.length < 5; clicked => { Studio.add-stop(); } }
+                        if Studio.stops.length > 1 : ToolButton { height: 32px; text: "Remove"; ink: Theme.danger; clicked => { Studio.remove-stop(); } }
+                    }
+                    if Studio.stops.length > 1 : HorizontalLayout {
+                        spacing: 10px;
+                        Hint { text: "Direction"; vertical-alignment: center; overflow: clip; }
+                        Slider { horizontal-stretch: 1; value: Studio.angle; most: 359; moved(v) => { Studio.turn(v); } done => { Studio.settled(); } }
+                        Hint { width: 34px; text: round(Studio.angle) + "°"; vertical-alignment: center; horizontal-alignment: TextHorizontalAlignment.right; }
+                    }
+                }
+                Panel {
+                    title: "Mix colors"; note: "up to 5 into a new one";
+                    HorizontalLayout {
+                        spacing: 7px; height: 38px;
+                        for c[i] in Studio.wells : Rectangle {
+                            property <bool> full: i < Studio.filled;
+                            horizontal-stretch: 1; preferred-width: 30px; border-radius: 10px; background: full ? c : w.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                            border-width: 1px; border-color: Theme.border;
+                            if !full : Icon { text: "\u{E710}"; font-size: 11px; }
+                            w := TouchArea { mouse-cursor: pointer; clicked => { Studio.pour(i); } }
+                        }
+                        Text { text: "="; font-size: 16px; font-weight: 700; color: Theme.text-secondary; vertical-alignment: center; }
+                        Rectangle { width: 46px; border-radius: 10px; background: Studio.filled > 0 ? Studio.mixed : Theme.bg-elevated; border-width: 2px; border-color: Studio.filled > 1 ? Theme.accent : Theme.border; }
+                    }
+                    Hint { text: "Choose a color on the wheel, then click a + to pour it in."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ToolButton { height: 32px; horizontal-stretch: 1; text: "Use the new color"; on: Studio.filled > 1; enabled: Studio.filled > 1; clicked => { Studio.use-mixed(); } }
+                        ToolButton { height: 32px; text: "Empty"; enabled: Studio.filled > 0; clicked => { Studio.empty-wells(); } }
+                    }
+                }
+            }
+        }
+        ScrollBar { visible: flick.content-height > flick.height + 1px; x: parent.width - 12px; y: 4px; height: parent.height - 8px; content-y: flick.content-y; jump(y) => { flick.jump(y); } content-height: flick.content-height; }
+    }
+}

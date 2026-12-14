@@ -1,8 +1,9 @@
-//! The recorder: one worker thread that owns OBS and the shortcuts, and one that finishes clips.
+//! The recorder: one worker thread that owns OBS (or our own engine, see `own`) and the shortcuts, and one that finishes clips.
 //! The app sends commands and receives `Event`s; it never waits for OBS.
 
 pub mod clip;
 pub mod options;
+mod own;
 pub mod playing;
 mod screens;
 
@@ -22,13 +23,14 @@ use smc_obs::supervisor::{Change, Supervisor};
 use smc_obs::{Event as ObsEvent, ObsClient, ObsError};
 use smc_win::keys::PushToTalk;
 use smc_win::pc::PcInfo;
+use smc_win::snip::Snip;
 use smc_win::HotkeyManager;
 
 use clip::Job;
 pub use options::Options;
 use options::{
     INPUTS, KEY_COPY_CLIP, KEY_FOLLOW, KEY_LAST_CLIP, KEY_MARK, KEY_MIC_MODE, KEY_MIC_MUTE, KEY_OPEN, KEY_RECORD,
-    KEY_REPLAY_SWITCH, MIC_TRACK,
+    KEY_DRAW_SHOT, KEY_LAST_SHOT, KEY_REPLAY_SWITCH, KEY_SHOT, KEY_SHOT_AREA, KEY_TO_PHONE, MIC_TRACK,
 };
 use playing::Playing;
 use screens::Screens;
@@ -39,6 +41,8 @@ const TICK: Duration = Duration::from_millis(50);
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 const OBS_LOADS_WITHIN: Duration = Duration::from_secs(40);
 const SAVE_WITHIN: Duration = Duration::from_secs(15);
+/// In SMC's own folder: where our engine keeps the replay.
+const REPLAY_DIR: &str = "replay";
 /// So many marked moments are kept for the next clips.
 const MOMENTS: usize = 500;
 
@@ -61,6 +65,19 @@ pub struct State {
     pub game: Option<String>,
     /// The push-to-talk key is held.
     pub talking: bool,
+    /// SMC's own engine records, not OBS.
+    pub own: bool,
+    /// Why not, although the user wishes for it.
+    pub why_not_own: Option<String>,
+    /// What our engine makes: "H.264 · NVIDIA NVENC · 1920×1080 · 60 fps · 18 Mbit/s".
+    pub how: String,
+}
+
+/// What the finisher gets.
+struct Work {
+    /// With our engine the file must be written first.
+    make: Option<own::Make>,
+    job: Job,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +100,12 @@ pub enum Event {
     CopyLast,
     MuteMic,
     SwitchFollow,
+    OpenLastShot,
+    DrawOnLastShot,
+    /// The newest clip or picture.
+    LastToPhone,
+    /// A shortcut for a screenshot: a part of the screen, or all of it. `game`: what is being played.
+    Shoot { area: bool, game: String },
 }
 
 enum Cmd {
@@ -159,12 +182,18 @@ impl Drop for Recorder {
     }
 }
 
-fn start_finisher(emit: Emit) -> std::io::Result<(Sender<Job>, JoinHandle<()>)> {
-    let (tx, rx) = channel::<Job>();
+fn start_finisher(emit: Emit) -> std::io::Result<(Sender<Work>, JoinHandle<()>)> {
+    let (tx, rx) = channel::<Work>();
     let thread = std::thread::Builder::new().name("smc-clips".into()).spawn(move || {
-        let here = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
-        for job in rx {
-            let tools = Tools::locate(&here);
+        for Work { make, job } in rx {
+            let tools = find_tools();
+            if let Some(Err(e)) = make.map(|m| m.write(tools.as_ref(), &job.raw)) {
+                emit(Event::Problem(sentence(&e.to_string())));
+                if std::fs::metadata(&job.raw).map_or(0, |f| f.len()) == 0 {
+                    let _ = std::fs::remove_file(&job.raw);
+                    continue;
+                }
+            }
             let done = clip::finish(tools.as_ref(), &job);
             if !done.clips.is_empty() {
                 let replay_secs = job.lengths.first().copied();
@@ -179,6 +208,11 @@ fn start_finisher(emit: Emit) -> std::io::Result<(Sender<Job>, JoinHandle<()>)> 
     Ok((tx, thread))
 }
 
+fn find_tools() -> Option<Tools> {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
+    Tools::locate(&here)
+}
+
 /// Where the marked moments are in each clip.
 fn marked(t: &Tools, clips: &[PathBuf], before_end: &[f64]) -> Vec<(PathBuf, Vec<f64>)> {
     let length = |c: &PathBuf| t.probe(c).map_or(0.0, |i| i.duration);
@@ -189,7 +223,12 @@ fn marked(t: &Tools, clips: &[PathBuf], before_end: &[f64]) -> Vec<(PathBuf, Vec
 struct Worker {
     options: Options,
     emit: Emit,
-    jobs: Sender<Job>,
+    jobs: Sender<Work>,
+    /// Our own engine, if it is the one that records. `None` too while nothing is to be recorded.
+    own: Option<own::Own>,
+    /// What went wrong with it on this PC.
+    own_failed: Option<String>,
+    tools: Option<Tools>,
     /// `None` after giving up because OBS can not even be prepared.
     obs: Option<Supervisor>,
     client: Option<ObsClient>,
@@ -213,6 +252,9 @@ struct Worker {
     audio: ControlChannel,
     keys: Option<HotkeyManager>,
     key_rx: Receiver<u32>,
+    key_tx: Sender<u32>,
+    /// Takes Print Screen and Win + Shift + S from Windows.
+    snip: Option<Snip>,
     talk: Option<PushToTalk>,
     talk_tx: Sender<bool>,
     talk_rx: Receiver<bool>,
@@ -221,14 +263,19 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(options: Options, emit: Emit, jobs: Sender<Job>) -> Worker {
+    fn new(options: Options, emit: Emit, jobs: Sender<Work>) -> Worker {
         let (key_tx, key_rx) = channel();
         let (talk_tx, talk_rx) = channel();
-        let keys = HotkeyManager::start(key_tx);
+        let keys = HotkeyManager::start(key_tx.clone());
         if let Err(e) = &keys {
             emit(Event::Problem(format!("shortcuts do not work: {e}")));
         }
+        let nvidia = PcInfo::detect().nvidia;
+        smc_engine::ring::clear(&options.fixed.audio_dir.with_file_name(REPLAY_DIR));
         let mut w = Worker {
+            own: None,
+            own_failed: None,
+            tools: find_tools(),
             audio: ControlChannel::new(&options.fixed.audio_dir),
             options,
             emit,
@@ -239,8 +286,10 @@ impl Worker {
             replays: ReplayService::new(),
             saving: None,
             replay_wanted: true,
-            failed: if PcInfo::detect().nvidia { vec![] } else { vec![Encoder::Nvenc, Encoder::Hevc, Encoder::Av1] },
-            state: State { phase: Phase::Starting, recording: None, replay: false, game: None, talking: false },
+            failed: if nvidia { vec![] } else { vec![Encoder::Nvenc, Encoder::Hevc, Encoder::Av1] },
+            state: State {
+                phase: Phase::Starting, recording: None, replay: false, game: None, talking: false, own: false, why_not_own: None, how: String::new(),
+            },
             playing: Playing::default(),
             screens: Screens::default(),
             moments: vec![],
@@ -248,6 +297,8 @@ impl Worker {
             looked: None,
             keys: keys.ok(),
             key_rx,
+            key_tx,
+            snip: None,
             talk: None,
             talk_tx,
             talk_rx,
@@ -271,10 +322,11 @@ impl Worker {
                         if let Some(k) = &self.keys {
                             if p { k.pause() } else { drop(k.resume()) }
                         }
+                        if p { self.snip = None } else { self.take_windows_keys() }
                     }
                     Cmd::Retry => self.retry(),
                     Cmd::Quit => {
-                        self.close_obs();
+                        self.close();
                         return;
                     }
                 }
@@ -290,6 +342,13 @@ impl Worker {
                     KEY_COPY_CLIP => (self.emit)(Event::CopyLast),
                     KEY_MIC_MUTE => (self.emit)(Event::MuteMic),
                     KEY_FOLLOW => (self.emit)(Event::SwitchFollow),
+                    KEY_LAST_SHOT => (self.emit)(Event::OpenLastShot),
+                    KEY_DRAW_SHOT => (self.emit)(Event::DrawOnLastShot),
+                    KEY_TO_PHONE => (self.emit)(Event::LastToPhone),
+                    KEY_SHOT | KEY_SHOT_AREA => {
+                        self.playing.look();
+                        (self.emit)(Event::Shoot { area: id == KEY_SHOT_AREA, game: self.playing.clip_name() });
+                    }
                     _ => {
                         if let Some(secs) = self.options.slot_secs(id) {
                             self.save(secs);
@@ -298,6 +357,10 @@ impl Worker {
                 }
             }
             self.look();
+            if self.state.own {
+                self.serve_own();
+                continue;
+            }
             self.watch_obs();
             if let Some(e) = self.obs.as_ref().and_then(Supervisor::engine) {
                 e.give_back_keyboard();
@@ -327,8 +390,13 @@ impl Worker {
         (self.emit)(Event::Problem(text.into()));
     }
 
-    /// Write OBS's files; the supervisor starts it with the next tick.
+    /// Start our engine, or write OBS's files; the supervisor starts it with the next tick.
     fn begin(&mut self) {
+        let wish = self.options.fixed.own_engine.then(|| self.begin_own());
+        if matches!(wish, Some(Ok(()))) {
+            return;
+        }
+        let why_not_own = wish.and_then(Result::err);
         let config = EngineConfig { profile: PROFILE.into(), ..EngineConfig::new(&self.options.fixed.engine) };
         let written = self.prepare(&config);
         self.set_state(|s| {
@@ -336,7 +404,7 @@ impl Worker {
                 Ok(()) => Phase::Starting,
                 Err(e) => Phase::Failed(e.clone()),
             };
-            *s = State { phase, recording: None, replay: false, game: s.game.take(), talking: s.talking };
+            *s = State { phase, recording: None, replay: false, game: s.game.take(), talking: s.talking, own: false, why_not_own, how: String::new() };
         });
         self.obs = written.is_ok().then(|| Supervisor::new(config));
     }
@@ -401,7 +469,7 @@ impl Worker {
         self.screens = Screens::default(); // OBS begins with the main one again
         self.replays = ReplayService::new();
         self.set_state(|s| {
-            *s = State { phase: Phase::Starting, recording: None, replay: false, game: s.game.take(), talking: s.talking };
+            (s.phase, s.recording, s.replay) = (Phase::Starting, None, false);
         });
     }
 
@@ -443,7 +511,7 @@ impl Worker {
                     } else {
                         "The graphics card can not record in that format; using H.264 instead"
                     });
-                    self.close_obs();
+                    self.close();
                     self.begin();
                     return Ok(());
                 }
@@ -519,9 +587,13 @@ impl Worker {
     }
 
     fn finish(&self, raw: PathBuf, game: String, lengths: Vec<u32>, end: Instant) {
+        let _ = self.jobs.send(Work { make: None, job: self.job(raw, game, lengths, end) });
+    }
+
+    fn job(&self, raw: PathBuf, game: String, lengths: Vec<u32>, end: Instant) -> Job {
         let marks = self.moments.iter().filter_map(|m| Some(end.checked_duration_since(*m)?.as_secs_f64())).collect();
         let sort_into = self.options.sort_by_game.then(|| self.options.fixed.clips_dir.clone());
-        let _ = self.jobs.send(Job { raw, game, sort_into, lengths, marks });
+        Job { raw, game, sort_into, lengths, marks }
     }
 
     fn obs_error(&mut self, e: ObsError) {
@@ -543,8 +615,11 @@ impl Worker {
         }
     }
 
-    /// Finish a running recording (and the save in progress), then end OBS.
-    fn close_obs(&mut self) {
+    /// Finish a running recording (and the save in progress), then end OBS or our engine.
+    fn close(&mut self) {
+        if self.state.own {
+            return self.close_own();
+        }
         let end = Instant::now() + SAVE_WITHIN;
         if let Some(obs) = &mut self.client {
             if self.state.recording.is_some() {
@@ -574,7 +649,11 @@ impl Worker {
             self.problem("Nothing saved: instant replay is off");
         } else {
             self.playing.look();
-            self.replays.press(secs);
+            if self.state.own {
+                self.own_press(secs);
+            } else {
+                self.replays.press(secs);
+            }
             (self.emit)(Event::Saving { secs });
         }
     }
@@ -592,6 +671,10 @@ impl Worker {
     }
 
     fn toggle_record(&mut self) {
+        if self.state.own && self.state.phase == Phase::Ready {
+            self.playing.look();
+            return self.own_toggle_record();
+        }
         let recording = self.state.recording.is_some();
         let Some(obs) = self.client.as_mut().filter(|_| self.state.phase == Phase::Ready) else {
             return self.problem("The recorder is not ready yet");
@@ -604,6 +687,9 @@ impl Worker {
 
     fn switch_replay(&mut self) {
         self.replay_wanted = !self.replay_wanted;
+        if self.state.own {
+            return self.own_switch_replay();
+        }
         let (on, secs) = (self.replay_wanted, self.options.buffer_secs());
         let kbps = self.options.fixed.quality.bitrate_kbps;
         let Some(obs) = &mut self.client else { return };
@@ -616,20 +702,26 @@ impl Worker {
 
     fn retry(&mut self) {
         if matches!(self.state.phase, Phase::Failed(_)) {
-            self.close_obs();
+            self.close();
             self.begin();
         }
     }
 
     fn configure(&mut self, new: Options) {
         let old = std::mem::replace(&mut self.options, new);
-        if old.keys != self.options.keys || old.push_to_talk != self.options.push_to_talk {
+        if old.keys != self.options.keys || old.windows_shots != self.options.windows_shots || old.push_to_talk != self.options.push_to_talk {
             self.listen();
         }
-        if old.fixed != self.options.fixed || self.obs.is_none() {
-            self.close_obs();
+        if old.fixed != self.options.fixed {
+            self.own_failed = None;
+        }
+        if old.fixed != self.options.fixed || (self.obs.is_none() && !self.state.own) {
+            self.close();
             self.begin();
             return;
+        }
+        if self.state.own {
+            return self.own_configured();
         }
         self.write_audio();
         if self.client.is_some() {
@@ -640,7 +732,19 @@ impl Worker {
         }
     }
 
+    fn take_windows_keys(&mut self) {
+        self.snip = None; // the old one first
+        let ids = self.options.snip();
+        if ids != [None, None] {
+            match Snip::start(ids, self.key_tx.clone()) {
+                Ok(s) => self.snip = Some(s),
+                Err(e) => self.problem(format!("Print Screen stays with Windows: {e}")),
+            }
+        }
+    }
+
     fn listen(&mut self) {
+        self.take_windows_keys();
         if let Some(k) = &self.keys {
             k.set(self.options.keys.clone());
         }
@@ -662,7 +766,9 @@ impl Worker {
             self.playing.look();
             let game = self.playing.game().map(|g| g.name.clone());
             self.set_state(|s| s.game = game);
-            self.write_audio();
+            if !self.state.own {
+                self.write_audio();
+            }
         }
     }
 

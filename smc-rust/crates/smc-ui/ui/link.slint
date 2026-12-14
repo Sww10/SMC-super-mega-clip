@@ -1,0 +1,103 @@
+import { Theme } from "theme.slint";
+import { Icon, Label, Hint, Button, ToolButton, Entry, SwitchLine, Scroll } from "widgets.slint";
+import { Phone } from "phone.slint";
+
+// What the phone and this PC sent to each other.
+
+// kind: 0 clip, 1 picture, 2 file, 3 text. state: 0 nothing to say, 1 getting ready, 2 on its way, 3 arrived, 4 failed
+export struct LinkItem { id: int, kind: int, mine: bool, link: bool, title: string, sub: string, time: string, state: int, part: float, has-picture: bool, picture: image }
+
+export global Link {
+    in property <bool> ready; in property <bool> copies; in property <[LinkItem]> feed;
+    callback send(string); callback send-copied(); callback paste() -> bool; callback pick-files(); callback switch-copies();
+    callback copy(int); callback open(int); callback remove(int);
+}
+
+component Big inherits Rectangle {
+    in property <string> icon; in property <string> title; in property <string> sub;
+    callback clicked <=> t.clicked;
+    height: 76px; border-radius: 14px; horizontal-stretch: 1; border-width: 1px;
+    background: t.has-hover ? Theme.bg-hover : Theme.bg-surface; border-color: t.has-hover ? Theme.accent : Theme.border;
+    animate background, border-color { duration: 140ms; }
+    Rectangle { x: 14px; width: 44px; height: 44px; border-radius: 13px; background: Theme.soft-panel; Icon { text: root.icon; font-size: 19px; color: Theme.panel-ink; } }
+    Label { x: 72px; y: 19px; width: parent.width - 84px; text: title; font-weight: 700; }
+    Hint { x: 72px; y: 39px; width: parent.width - 84px; text: sub; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+component Row inherits Rectangle {
+    in property <LinkItem> d;
+    property <bool> words: d.kind == 3;
+    height: max(64px, text.y + text.height + 30px); border-radius: 14px; background: Theme.bg-surface; clip: true;
+    if d.state == 1 || d.state == 2 : Rectangle { x: 0; y: parent.height - 3px; width: parent.width * d.part; height: 3px; background: Theme.accent; }
+    Rectangle {
+        x: 12px; y: 12px; width: d.has-picture ? 71px : 40px; height: 40px; border-radius: 10px; clip: true; background: d.mine ? Theme.accent-soft : Theme.soft-panel;
+        if !d.has-picture : Icon { text: words ? (d.link ? "\u{E71B}" : "\u{E8D2}") : d.kind == 0 ? "\u{E714}" : d.kind == 1 ? "\u{E91B}" : "\u{E8A5}"; font-size: 16px; color: d.mine ? Theme.soft-ink : Theme.panel-ink; }
+        if d.has-picture : Image { width: parent.width; height: parent.height; source: d.picture; image-fit: cover; }
+    }
+    text := Text {
+        x: d.has-picture ? 97px : 66px; y: 13px; width: parent.width - self.x - tools.width - 24px;
+        text: d.title; font-size: 13px; font-weight: words ? 400 : 700; color: d.link ? Theme.accent-ink : Theme.text-primary;
+        wrap: words ? word-wrap : no-wrap; overflow: elide; height: words ? min(self.preferred-height, 110px) : 18px;
+    }
+    Hint {
+        x: text.x; y: text.y + text.height + 3px; width: text.width;
+        text: (d.mine ? "From your phone" : "To your phone") + "  ·  " + (d.sub == "" ? "" : d.sub + "  ·  ") + (d.state == 1 ? "Getting ready " + round(d.part * 100) + "%" : d.state == 2 ? "On its way " + round(d.part * 100) + "%" : d.state == 3 ? "✓ On your phone" : d.state == 4 ? "Could not be prepared" : d.time);
+    }
+    tools := HorizontalLayout {
+        x: parent.width - self.width - 12px; y: 17px; width: self.preferred-width; height: 30px; spacing: 6px;
+        if d.link : ToolButton { height: 30px; text: "Open"; on: true; clicked => { Link.open(d.id); } }
+        if !words : ToolButton { height: 30px; text: "Show"; clicked => { Link.open(d.id); } }
+        ToolButton { height: 30px; text: "Copy"; on: words && !d.link; clicked => { Link.copy(d.id); } }
+        ToolButton { height: 30px; icon: "\u{E711}"; clicked => { Link.remove(d.id); } }
+    }
+}
+
+export component LinkPage inherits Rectangle {
+    callback close();
+    Rectangle {
+        x: 0; y: 0; width: parent.width; height: 64px;
+        HorizontalLayout {
+            padding: 14px; padding-left: 20px; spacing: 12px;
+            VerticalLayout { alignment: center; Rectangle { width: 38px; height: 38px; border-radius: 11px; background: Theme.accent; Icon { text: "\u{E8EA}"; font-size: 18px; color: Theme.accent-text; } } }
+            VerticalLayout {
+                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                Label { text: "Phone link"; font-size: 16px; font-weight: 700; }
+                Hint { text: !Link.ready ? "Your phone and this PC as one, over your own Wi-Fi" : Phone.here ? "●  Your phone is here. What you send is there at once" : "Open SMC on your phone; what you send waits for it"; color: Phone.here ? Theme.accent-ink : Theme.text-secondary; }
+            }
+            if Link.ready : VerticalLayout { alignment: center; ToolButton { height: 34px; text: "Show the code"; clicked => { Phone.show(); } } }
+            VerticalLayout { alignment: center; ToolButton { height: 34px; icon: "\u{E711}"; clicked => { root.close(); } } }
+        }
+    }
+    if !Link.ready : VerticalLayout {
+        y: 64px; height: parent.height - 64px; alignment: center; spacing: 14px;
+        Icon { text: "\u{E8EA}"; font-size: 54px; color: Theme.accent-ink; }
+        Label { text: "All your clips on your phone, and a bridge between the two"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+        Hint { text: "Watch and keep clips. Send texts, links and files in both directions. No app, no account, no internet in between."; font-size: 13px; horizontal-alignment: center; }
+        HorizontalLayout { alignment: center; Button { text: "Connect my phone"; primary: true; clicked => { Phone.show(); } } }
+    }
+    if Link.ready : Scroll {
+        y: 64px; height: parent.height - self.y;
+        Rectangle { height: 2px; }
+        Rectangle {
+            height: 60px; border-radius: 14px; background: Theme.bg-surface;
+            HorizontalLayout {
+                padding: 12px; spacing: 8px;
+                words := Entry { height: 36px; horizontal-stretch: 1; placeholder: "Write a text or a link and press Enter. Pictures and files: just paste them"; accepted => { Link.send(self.text); self.text = ""; } }
+                Button { text: "Send"; primary: true; clicked => { Link.send(words.text); words.text = ""; } }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Big { icon: "\u{E77F}"; title: "Send what I copied"; sub: "A text, a picture or files. Ctrl+V does the same"; clicked => { Link.send-copied(); } }
+            Big { icon: "\u{E8A5}"; title: "Choose files"; sub: "Any kind, any size"; clicked => { Link.pick-files(); } }
+        }
+        Rectangle {
+            height: 62px; border-radius: 14px; background: Theme.bg-surface;
+            SwitchLine { x: 14px; y: 11px; width: parent.width - 28px; title: "What I copy here can be taken on my phone"; checked: Link.copies; clicked => { Link.switch-copies(); }
+                sub: "One tap there copies it. What password programs copy stays here. A text from your phone is always copied here by itself."; }
+        }
+        Label { text: Link.feed.length == 0 ? "Nothing was sent yet" : "Sent"; font-size: 15px; font-weight: 700; }
+        for d in Link.feed : Row { d: d; }
+    }
+}

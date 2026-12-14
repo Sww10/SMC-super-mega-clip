@@ -99,8 +99,9 @@ impl Custom {
 }
 
 /// Pick a preset from what the PC can do.
-pub fn recommend(has_nvenc: bool, vram_gb: f32, ram_gb: f32) -> &'static str {
-    if !has_nvenc || ram_gb < 8.0 {
+/// `encodes`: the graphics card brings an encoder.
+pub fn recommend(encodes: bool, vram_gb: f32, ram_gb: f32) -> &'static str {
+    if !encodes || ram_gb < 8.0 {
         "low"
     } else if vram_gb >= 10.0 && ram_gb >= 16.0 {
         "high"
@@ -193,7 +194,7 @@ impl Default for Config {
             mic_device: MicDevice::Default,
             hotkey_record: "alt+r".into(),
             hotkey_mic_ptt: String::new(),
-            slots: replay::normalize(vec![]),
+            slots: replay::usual(),
             auto_sort_by_game: true,
             ui_sounds: true,
             run_on_startup: false,
@@ -210,7 +211,9 @@ impl Config {
 
     /// Make any loaded/edited config safe to use. Idempotent.
     pub fn sanitize(mut self) -> Config {
-        if !crate::theme::themes().iter().any(|p| p.id == self.theme_id) {
+        // Which own themes there are is not known here.
+        let other = [crate::theme::MINE, crate::theme::SHARED].iter().any(|k| self.theme_id.starts_with(k));
+        if !other && !crate::theme::themes().iter().any(|p| p.id == self.theme_id) {
             self.theme_id = crate::theme::DEFAULT_THEME.into();
         }
         self.custom = self.custom.sanitize();

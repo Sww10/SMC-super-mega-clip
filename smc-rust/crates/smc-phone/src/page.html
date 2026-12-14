@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="SMC">
+<meta name="theme-color" content="#0b0d12">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<link rel="manifest" href="app.json">
+<title>SMC</title>
+<style>
+:root{--bg:#0b0d12;--card:#161a23;--up:#252c3b;--ink:#f4f6fb;--dim:#9aa3b5;--go:#3b9dff;--on:#fff;%COLORS%--top:env(safe-area-inset-top);--end:env(safe-area-inset-bottom)}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+html{-webkit-text-size-adjust:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"SF Arabic",system-ui,Roboto,sans-serif;min-height:100vh;padding:0 0 calc(var(--end) + 92px)}
+body.held{overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit;border:0;background:none;border-radius:0}
+button{cursor:pointer}
+button:active,.tile:active,.game:active,a:active{opacity:.7}
+a{cursor:pointer}
+svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
+.dim{color:var(--dim);font-size:13px}
+.ltr{direction:ltr;unicode-bidi:isolate}
+header{position:sticky;top:0;z-index:3;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);padding:calc(var(--top) + 10px) 16px 10px;display:flex;align-items:center;gap:11px}
+header img{width:38px;height:38px;border-radius:11px}
+header b{font-size:19px;line-height:1.15;display:block}
+header .grow{flex:1;min-width:0}
+#dot{display:inline-block;width:8px;height:8px;border-radius:4px;background:#4ade80;margin-inline-end:6px}
+#dot.off{background:#f87171}
+.round{width:42px;height:42px;border-radius:21px;background:var(--card);display:grid;place-items:center}
+.round.live{background:#dc2626;color:#fff;animation:beat 1.4s infinite}
+@keyframes beat{50%{opacity:.6}}
+main{max-width:980px;margin:auto}
+section{display:none;padding:4px 16px 0}section.on{display:block}
+.find{display:flex;align-items:center;gap:9px;background:var(--card);border-radius:14px;padding:0 13px;height:44px;margin-bottom:12px;color:var(--dim)}
+.find input{flex:1;min-width:0;outline:0;color:var(--ink);height:44px}
+.row{display:flex;gap:8px;overflow-x:auto;margin:0 -16px 14px;padding:0 16px;scrollbar-width:none;scroll-snap-type:x proximity;scroll-padding:16px}
+.row::-webkit-scrollbar{display:none}
+/* with a mouse: two arrows, and the row can be dragged */
+.strip{position:relative}
+.strip>button{display:none;position:absolute;top:calc(50% - 18px);width:36px;height:36px;border-radius:18px;background:var(--up);box-shadow:0 3px 14px #0009;place-items:center;z-index:1}
+.strip>button svg{width:17px;height:17px}
+.strip .l{left:-8px}.strip .r{right:-8px}
+@media (hover:hover) and (pointer:fine){
+.strip.l>.l,.strip.r>.r{display:grid}
+.row{scroll-snap-type:none;user-select:none;-webkit-user-select:none}.row img{-webkit-user-drag:none}
+.chip:hover,.round:hover,.strip>button:hover{filter:brightness(1.2)}.game:hover{border-color:var(--dim)}.game.on:hover{border-color:var(--go)}
+}
+.chip{flex:none;display:flex;align-items:center;gap:7px;height:38px;padding:0 14px;border-radius:19px;background:var(--card);font-weight:600;font-size:14px;white-space:nowrap}
+.chip svg{width:16px;height:16px}
+.chip i{font-style:normal;color:var(--dim);font-weight:500;font-size:12px}
+.chip.on{background:var(--go);color:var(--on)}.chip.on i{color:inherit;opacity:.8}
+.game{flex:none;width:132px;height:76px;border-radius:15px;overflow:hidden;position:relative;background:var(--up);padding:0;text-align:start;scroll-snap-align:start;border:2px solid transparent}
+.game.on{border-color:var(--go)}
+.game img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.game span{position:absolute;inset:auto 0 0;padding:20px 9px 6px;background:linear-gradient(transparent,#000d);color:#fff;font-weight:700;font-size:13px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.game em{position:absolute;top:6px;inset-inline-end:6px;background:#000a;color:#fff;font-style:normal;font-size:11px;font-weight:700;border-radius:9px;padding:1px 7px}
+h2{font-size:16px;display:flex;align-items:baseline;gap:8px;margin:6px 0 10px}
+h2 small{color:var(--dim);font-weight:500;font-size:13px}
+h2 select{margin-inline-start:auto;color:var(--dim);font-size:14px;font-weight:600;outline:0;-webkit-appearance:none;appearance:none;text-align:end}
+h2 select option{color:#000}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:12px 10px;margin-bottom:20px}
+.grid.small{grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:4px;margin-inline:-8px}
+.tile{padding:0;text-align:start;min-width:0}
+.pic{display:block;position:relative;aspect-ratio:16/9;border-radius:13px;overflow:hidden;background:var(--up)}
+.pic>svg{position:absolute;inset:0;margin:auto;width:30px;height:30px;color:var(--dim)}
+.pic img{position:relative;width:100%;height:100%;object-fit:cover;display:block;animation:seen .25s}
+@keyframes seen{from{opacity:0}}
+.small .pic{aspect-ratio:1;border-radius:7px}
+.pic u{position:absolute;bottom:6px;inset-inline-end:6px;background:#000b;color:#fff;text-decoration:none;font-size:11px;font-weight:700;border-radius:6px;padding:1px 6px}
+.pic s{position:absolute;top:6px;inset-inline-start:6px;text-decoration:none;color:#fbbf24;font-size:14px;line-height:1;text-shadow:0 0 5px #000}
+.tile b{display:block;font-size:14px;margin:7px 2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .dim{margin:0 2px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.empty{text-align:center;color:var(--dim);padding:64px 20px}
+.empty svg{width:44px;height:44px;margin:0 auto 12px}
+nav{position:fixed;inset:auto 0 0;z-index:3;display:flex;justify-content:center;gap:6px;padding:7px 10px calc(var(--end) + 7px);background:color-mix(in srgb,var(--card) 92%,transparent);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+nav button{flex:1;max-width:190px;border-radius:14px;padding:7px 4px 6px;color:var(--dim);font-weight:600;font-size:12px;position:relative}
+nav button svg{margin:0 auto 2px}
+nav button.on{color:var(--ink);background:var(--up)}
+nav em{position:absolute;top:4px;left:calc(50% + 9px);min-width:17px;height:17px;border-radius:9px;background:var(--go);color:var(--on);font:700 11px/17px system-ui;padding:0 4px}
+/* the one that is open */
+#view{position:fixed;inset:0;z-index:6;background:#050507;color:#fff;display:none;flex-direction:column}
+#view.on{display:flex;animation:up .24s cubic-bezier(.2,.8,.3,1)}
+@keyframes up{from{transform:translateY(34px);opacity:0}}
+#view .bar{display:flex;align-items:center;gap:10px;padding:calc(var(--top) + 8px) 14px 8px}
+#view .bar div{flex:1;min-width:0}
+#view .bar b,#view .bar small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#view .bar small{color:#ffffff9c}
+#view .round{background:#ffffff1f}
+.stage{flex:1;min-height:0;min-width:0;position:relative;display:grid;place-items:center;overflow:hidden}
+.stage video,.stage .full{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.stage .back{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:.45;filter:blur(3px)}
+.busy{position:relative;display:grid;place-items:center;gap:12px;font-weight:600;pointer-events:none;text-shadow:0 1px 6px #000}
+.busy i{width:46px;height:46px;border-radius:50%;border:4px solid #ffffff38;border-top-color:#fff;animation:turn .8s linear infinite}
+@keyframes turn{to{transform:rotate(1turn)}}
+.acts{display:flex;gap:8px;padding:12px 14px calc(var(--end) + 14px);max-width:640px;width:100%;margin:auto}
+.acts>*{flex:1;display:grid;place-items:center;gap:4px;border-radius:15px;background:#ffffff17;color:#fff;padding:10px 2px 8px;font-size:12px;font-weight:600;text-decoration:none;text-align:center}
+.acts .main{flex:1.9;background:var(--go);color:var(--on);position:relative;overflow:hidden}
+.acts .main i{position:absolute;inset:0;inset-inline-end:auto;width:0;background:#ffffff3d;transition:width .4s}
+.acts .main span,.acts .main svg{position:relative}
+.acts .star.on{color:#fbbf24}.star.on svg{fill:currentColor}
+.hold{text-align:center;color:#ffffffb0;font-size:14px;padding:8px 16px 0}
+/* the phone lies on its side: the film takes the whole height, the buttons stand beside it */
+@media (orientation:landscape) and (max-height:560px){
+#view.on{display:grid;grid-template-columns:minmax(0,1fr) 84px;grid-template-rows:auto minmax(0,1fr);padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right);height:100vh;height:100dvh}
+#view .stage{grid-area:1/1/3/2}
+#view .bar{grid-area:1/2;padding:10px 0 4px;justify-content:center}
+#view .bar div,#view .bar #count,#view .hold{display:none}
+#view .acts{grid-area:2/2;flex-direction:column;padding:4px 10px 10px;margin:0;gap:6px;min-height:0;justify-content:center}
+#view .acts>*{flex:0 1 62px;min-height:0;padding:4px 2px;font-size:11px;gap:2px;align-content:center}
+}
+/* from below */
+#sheet{position:fixed;inset:0;z-index:8;background:#0009;display:none;align-items:flex-end;justify-content:center}
+#sheet.on{display:flex}
+#sheet>div{background:var(--card);border-radius:24px 24px 0 0;width:100%;max-width:560px;max-height:82vh;overflow:auto;padding:20px 18px calc(var(--end) + 20px);animation:up .24s cubic-bezier(.2,.8,.3,1)}
+#sheet h3{font-size:18px;margin-bottom:12px}
+.line{display:flex;align-items:center;gap:13px;width:100%;text-align:start;padding:13px 14px;border-radius:14px;background:var(--up);margin-top:8px;font-weight:600}
+.line span{flex:1;min-width:0;overflow-wrap:anywhere}
+.line.red{color:#f87171}
+.step{display:flex;gap:12px;padding:8px 2px;align-items:flex-start}
+.step i{flex:none;width:26px;height:26px;border-radius:13px;background:var(--go);color:var(--on);display:grid;place-items:center;font:700 13px system-ui}
+/* both ways */
+.box{background:var(--card);border-radius:20px;padding:14px;margin-bottom:14px}
+.write{display:flex;align-items:flex-end;gap:8px}
+.words{flex:1;min-width:0;outline:0;background:var(--up);border-radius:15px;padding:12px 14px;min-height:48px;max-height:140px;overflow:auto;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+.words:empty::before{content:attr(data-hint);color:var(--dim);pointer-events:none}
+.words img{max-height:60px;max-width:100%}
+.find input::placeholder{color:var(--dim)}
+.send{width:48px;height:48px;border-radius:15px;background:var(--go);color:var(--on);display:grid;place-items:center;flex:none}
+.send.two{background:var(--up);color:var(--ink)}
+.pc{display:flex;align-items:center;gap:12px}
+.pc div{flex:1;min-width:0}
+.pc p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.btn{display:inline-grid;place-items:center;background:var(--go);color:var(--on);font-weight:700;font-size:14px;border-radius:12px;padding:9px 15px;text-decoration:none;flex:none}
+.btn.two{background:var(--up);color:var(--ink)}
+.msg{display:flex;margin-bottom:10px;animation:up .25s}
+.msg>div{max-width:86%;min-width:min(62%,250px);background:var(--card);border-radius:18px;border-end-start-radius:6px;padding:11px 13px}
+.msg.mine{justify-content:flex-end}
+.msg.mine>div{background:var(--up);border-radius:18px;border-end-end-radius:6px}
+.msg p{overflow-wrap:anywhere;white-space:pre-wrap;max-height:190px;overflow:hidden}
+.msg p.url{color:var(--go);text-decoration:underline;filter:brightness(1.35)}
+.msg .in{display:flex;gap:11px;align-items:center;width:100%;padding:0;text-align:start}
+.msg .in>span{min-width:0;flex:1}
+.msg .in>span.ic{flex:none}
+.msg .in b{unicode-bidi:plaintext;text-align:start;display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg .ic{flex:none;width:84px;height:48px;border-radius:10px;overflow:hidden;background:var(--up);display:grid;place-items:center;position:relative}
+.msg.mine .ic{background:var(--card)}
+.msg .ic.f{width:48px}
+.msg .ic img{width:100%;height:100%;object-fit:cover}
+.msg .ic svg{position:absolute;color:#fff;fill:#fff;width:20px;filter:drop-shadow(0 1px 3px #000)}
+.msg .ic.f svg{fill:none;color:var(--ink);filter:none}
+.msg footer{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+.msg footer small{color:var(--dim);font-size:11px;margin-inline-start:auto}
+.msg .btn{padding:7px 13px;font-size:13px}
+.msg .btn.two{background:color-mix(in srgb,var(--ink) 13%,transparent)}
+.prog{height:5px;border-radius:3px;background:color-mix(in srgb,var(--ink) 15%,transparent);overflow:hidden;margin-top:9px}
+.prog i{display:block;height:100%;background:var(--go);border-radius:3px;transition:width .35s}
+#toast{position:fixed;top:calc(var(--top) + 8px);left:12px;right:12px;z-index:9;max-width:520px;margin:auto;background:var(--up);border-radius:18px;padding:12px 14px;display:flex;align-items:center;gap:12px;box-shadow:0 10px 34px #000a;transform:translateY(-170%);transition:transform .35s cubic-bezier(.2,.9,.3,1.1);visibility:hidden}
+#toast.on{transform:none;visibility:visible}
+#toast div{flex:1;min-width:0}
+#toast p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tip{display:flex;gap:12px;align-items:center;background:var(--card);border-radius:16px;padding:12px 14px;margin-bottom:14px;font-size:14px}
+</style>
+</head>
+<body>
+<header><img src="icon.png" alt=""><div class="grow"><b>SMC</b><span class="dim"><i id="dot"></i><span id="where"></span></span></div><button class="round" id="remote"></button></header>
+<main>
+<section id="t0" class="on"></section><section id="t1"></section><section id="t2"></section>
+</main>
+<nav></nav>
+<div id="view"><div class="bar"><button class="round" id="shut"></button><div><b></b><small></small></div><span class="dim ltr" id="count"></span></div><div class="stage"></div><p class="hold"></p><div class="acts"></div></div>
+<div id="sheet"><div></div></div>
+<div id="toast"></div>
+<script>
+"use strict";
+const ar=(navigator.language||"").startsWith("ar"),ios=/iP(hone|ad|od)/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+const alone=navigator.standalone===true||matchMedia("(display-mode: standalone)").matches;
+const T=ar?{
+tabs:["مقاطعي","الصور","الوصل"],on:"متصل بجهازك",off:"ينتظر جهازك… افتح SMC عليه",find:"ابحث عن مقطع أو لعبة",all:"الكل",stars:"المفضلة",cuts:"المقصوصة",games:"الألعاب",everything:"كل الألعاب",clips:n=>n===1?"مقطع واحد":n===2?"مقطعين":n+(n%100>2&&n%100<11?" مقاطع":" مقطع"),sorts:["الأحدث","الأقدم","الأطول","الأكبر"],
+none:"ما فيه مقاطع هنا",noshots:"ما فيه صور على جهازك للحين",save:"احفظ",saving:"ينزل",saved:"صار عندك",star:"مفضلة",lists:"القوائم",more:"المزيد",del:"احذف",ready:"لحظة",bad:"تعذر تشغيل هذا المقطع",play:"اضغط للتشغيل",
+hold:"اضغط مطولًا على الصورة ثم «حفظ في الصور»",delq:"تحذفه من جهازك؟",delt:"ينتقل لسلة المحذوفات، وتقدر ترجعه من SMC على جهازك.",yes:"إلى السلة",no:"رجوع",nolists:"ما عندك قوائم. سوِّ وحدة من SMC على جهازك: كليك يمين على مقطع ثم Add to a list.",put:"حطه في قائمة",
+photos:"احفظه في الصور",one:"بضغطة وحدة دائمًا (تجهيز مرة وحدة)",once:"هذه المرة فقط، بالخطوات",copyname:"انسخ الاسم:",openshort:"افتح الاختصارات",add:"أضف الاختصار",made:"جهزته، فعّله",ready1:"من الحين «احفظ» يوديه للصور",shortoff:"أوقف الحفظ بالاختصار",why:"Apple تخلي المتصفح يحفظ في الملفات فقط. الاختصار يحفظ في الصور. تسويه مرة وحدة:",make:["افتح تطبيق «الاختصارات» واضغط +","أضف الإجراء Get Contents of URL (الحصول على محتويات URL)، واضغط خانة URL واختر Shortcut Input (مدخل الاختصار)","أضف الإجراء Save to Photo Album (حفظ في ألبوم الصور)","سمّه SMC Save بالضبط، ثم ارجع هنا"],steps:["اضغط «تنزيل» إذا سألك الجوال","اضغط سهم التنزيل جنب العنوان، ثم اسم المقطع","زر المشاركة، ثم «حفظ الفيديو»"],fine:"فهمت",
+remote:"تحكم بجهازك",replay:"احفظ آخر لقطات اللعب",rec:"ابدأ التسجيل",stop:"أوقف التسجيل",shot:"صوّر الشاشة",did:"وصل الأمر لجهازك",
+paste:"الصق نصًا أو صورة أو ملفًا",pcclip:"المنسوخ على جهازك",copy:"انسخ",copied:"انتسخ",nocopy:"اضغط مطولًا على النص وانسخه",open:"افتح",openpc:"افتحه على الجهاز",share:"ملف",now:"في جهازك الحين، جاهز للصق",sent:"وصل جهازك",fail:"ما وصل، جرب مرة ثانية",up:"يرتفع",wait:"يتجهز",
+nothing:"أرسل نص أو رابط أو ملف، ويوصل الطرف الثاني في لحظته. واللي ترسله من SMC يطلع هنا.",from:"من جهازك",watch:"شاهد",clipoff:"عشان يطلع هنا اللي تنسخه على الجهاز، شغّل الخيار من صفحة Phone link في SMC.",
+home:"خلّها تطبيق: ",homes:ios?"زر المشاركة ثم «إضافة إلى الشاشة الرئيسية»":"من قائمة المتصفح «إضافة إلى الشاشة الرئيسية»"}
+:{tabs:["Clips","Pictures","Link"],on:"Connected to your PC",off:"Waiting for your PC… open SMC there",find:"Find a clip or a game",all:"All",stars:"Favorites",cuts:"Edited",games:"Games",everything:"All games",clips:n=>n+(n===1?" clip":" clips"),sorts:["Newest","Oldest","Longest","Biggest"],
+none:"There are no clips here",noshots:"There are no pictures on your PC yet",save:"Save",saving:"Coming",saved:"Saved",star:"Favorite",lists:"Lists",more:"More",del:"Delete",ready:"One moment",bad:"This clip can not be played",play:"Tap to play",
+hold:"Hold the picture, then “Save to Photos”",delq:"Delete it from your PC?",delt:"It goes to the recycle bin. SMC on your PC can bring it back.",yes:"To the bin",no:"Back",nolists:"You have no lists yet. Make one in SMC on your PC: right-click a clip, then Add to a list.",put:"Put it in a list",
+photos:"Save to Photos",one:"Always with one tap (set up once)",once:"Only this time, by hand",copyname:"Copy the name:",openshort:"Open Shortcuts",add:"Add the shortcut",made:"I made it, switch it on",ready1:"Save now goes to Photos",shortoff:"Stop saving with the shortcut",why:"Apple lets a browser save only into Files. A shortcut saves into Photos. You make it once:",make:["Open the app Shortcuts and tap +","Add the action Get Contents of URL, tap its field URL and choose Shortcut Input","Add the action Save to Photo Album","Call it exactly SMC Save, then come back here"],steps:["Tap “Download” if your phone asks","Tap the download arrow next to the address, then the clip","Tap Share, then “Save Video”"],fine:"Got it",
+remote:"Your PC from here",replay:"Save the last moments",rec:"Start recording",stop:"Stop recording",shot:"Take a screenshot",did:"Your PC got it",
+paste:"Paste a text, picture or file",pcclip:"Copied on your PC",copy:"Copy",copied:"Copied",nocopy:"Hold the text to copy it",open:"Open",openpc:"Open it on the PC",share:"File",now:"On your PC, ready to paste",sent:"On your PC",fail:"It did not arrive. Try again",up:"Sending",wait:"Getting ready",
+nothing:"Send a text, a link or a file, and the other side has it at once. What you send from SMC appears here.",from:"From your PC",watch:"Watch",clipoff:"To see here what you copy on your PC, switch it on in SMC, page Phone link.",
+home:"Make it an app: ",homes:ios?"Share, then “Add to Home Screen”":"menu of your browser, then “Add to Home screen”"};
+const SHORTCUT="%SHORTCUT%",HOST="%HOST%";
+if(ar){document.documentElement.lang="ar";document.documentElement.dir="rtl"}
+const I={left:"M15 5l-7 7 7 7",right:"M9 5l7 7-7 7",film:"M4 5h16v14H4zM10 9l5 3-5 3z",img:"M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9h.01",link:"M7 4v16m0 0l-4-4m4 4l4-4M17 20V4m0 0l-4 4m4-4l4 4",x:"M6 6l12 12M18 6L6 18",down:"M12 4v11m0 0l-5-5m5 5l5-5M5 20h14",star:"M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.500 9.700l5.900-.8z",list:"M4 6h16M4 12h16M4 18h10",bin:"M4 7h16M9 7V4h6v3M6.500 7l1 13h9l1-13",find:"M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4",ctl:"M12 4a8 8 0 100 16 8 8 0 000-16zM12 9a3 3 0 100 6 3 3 0 000-6z",up:"M12 20V5m0 0l-6 6m6-6l6 6",clip:"M20 11l-8.500 8.500a5 5 0 01-7-7L13 4a3.500 3.500 0 015 5l-8.500 8.500a1.800 1.800 0 01-2.600-2.600L15 7",file:"M6 3h8l5 5v13H6zM14 3v5h5",text:"M5 6h14M12 6v13",play:"M8 5l11 7-11 7z",cut:"M6 6a2.500 2.500 0 100 .01M6 18a2.500 2.500 0 100 .01M8 7.500L20 17M8 16.500L20 7",ok:"M5 12.500l5 5L19 7",rec:"M12 5a7 7 0 100 14 7 7 0 000-14z",cam:"M4 8h4l1.500-2.500h5L16 8h4v11H4zM12 10.500a3 3 0 100 6 3 3 0 000-6z",replay:"M4 12a8 8 0 108-8H6m0 0l3-3M6 4l3 3"};
+const $=(s,e=document)=>e.querySelector(s);
+const el=(t,c,...kids)=>{const e=document.createElement(t);if(c)e.className=c;for(const k of kids)if(k!=null)e.append(k);return e};
+const ic=n=>{const b=document.createElement("div");b.innerHTML='<svg viewBox="0 0 24 24"><path d="'+I[n]+'"/></svg>';return b.firstChild};
+const put=(e,...kids)=>{e.textContent="";e.append(...kids.filter(k=>k!=null));return e};
+const keep={get:k=>{try{return localStorage[k]}catch(_){}},set:(k,v)=>{try{localStorage[k]=v}catch(_){}}};
+const post=(to,body)=>fetch(to,{method:"POST",body}).then(r=>r.ok).catch(()=>false);
+const lang=ar?"ar-u-nu-latn":undefined;
+const size=b=>"\u2066"+(b>=1e9?(b/1e9).toFixed(1)+" GB":b>=1e6?(b/1e6).toFixed(b<1e7?1:0)+" MB":Math.max(1,Math.round(b/1e3))+" KB")+"\u2069";
+const long=s=>{const m=Math.floor(s/60),h=Math.floor(m/60),p=n=>String(n).padStart(2,"0");return(h?h+":"+p(m%60):m)+":"+p(s%60)};
+const when=t=>{const d=new Date(t*1e3),n=new Date(),day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()),a=Math.round((day(n)-day(d))/864e5),h=d.toLocaleTimeString(lang,{hour:"numeric",minute:"2-digit"});
+  return a<2?new Intl.RelativeTimeFormat(lang,{numeric:"auto"}).format(-a,"day")+" · "+h:d.toLocaleDateString(lang,{day:"numeric",month:"short",year:d.getFullYear()===n.getFullYear()?undefined:"numeric"})+" · "+h};
+const isUrl=t=>/^https?:\/\/\S+$/.test(t.trim());
+const get=(id,name)=>"get/"+id+"/"+encodeURIComponent(name);
+let boot="";const thumb=id=>"thumb/"+id+"?"+boot;
+
+// ---- three pages
+let at=0,unread=0;
+T.tabs.forEach((n,i)=>{const b=el("button",i?"":"on",ic(["film","img","link"][i]),n);b.onclick=()=>tab(i);$("nav").append(b)});
+function tab(i){if(i===at)return scrollTo({top:0,behavior:"smooth"});at=i;[0,1,2].forEach(n=>{$("#t"+n).classList.toggle("on",n===i);$("nav").children[n].classList.toggle("on",n===i)});scrollTo(0,0);if(i===2){unread=0;badge()}}
+function badge(){const b=$("nav").children[2];$("em",b)?.remove();if(unread)b.append(el("em","",unread))}
+
+let off;
+function toast(title,text,word,press){
+  const t=$("#toast"),d=el("div","",el("b","",title));if(text)d.append(el("p","dim",text));put(t,d);
+  if(word){const b=el("button","btn",word);b.onclick=()=>{t.classList.remove("on");press()};t.append(b)}
+  t.classList.add("on");clearTimeout(off);off=setTimeout(()=>t.classList.remove("on"),word?6500:2400)}
+function sheet(title,...kids){put($("#sheet>div"),el("h3","",title),...kids);$("#sheet").classList.add("on")}
+const unsheet=()=>$("#sheet").classList.remove("on");
+$("#sheet").onclick=e=>{if(e.target===e.currentTarget)unsheet()};
+function line(icon,text,press,cls){const b=el("button","line "+(cls||""),icon&&ic(icon),el("span","",text));b.onclick=press;return b}
+function copy(text){
+  const a=el("textarea");a.value=text;a.readOnly=true;a.style.cssText="position:fixed;top:0;opacity:0;font-size:16px";document.body.append(a);
+  a.focus({preventScroll:true});a.setSelectionRange(0,text.length);let ok=false;try{ok=document.execCommand("copy")}catch(_){}a.remove();toast(ok?"✓ "+T.copied:T.nocopy,ok?text:"")}
+
+// ---- the remote control
+let recording=false;
+$("#remote").append(ic("ctl"));
+$("#remote").onclick=()=>{const go=w=>async()=>{unsheet();toast(await post("do/"+w)?"✓ "+T.did:T.fail)};
+  sheet(T.remote,line("replay",T.replay,go("replay")),line("rec",recording?T.stop:T.rec,go("record"),recording?"red":""),line("cam",T.shot,go("shot")),...(ios?[line("down",keep.get("short")?T.shortoff:T.one,()=>{if(keep.get("short")){keep.set("short","");unsheet();drawAgain()}else setup()})]:[]))};
+function drawAgain(){cards.clear();drawFeed()}
+
+// ---- the library
+let lib={lists:[],items:[]},clips=[],shots=[];
+const want={set:"all",game:"",sort:0,q:""},shotsOf={game:""};
+const inSet=c=>want.set==="all"||(want.set==="star"?c.star:want.set==="cut"?c.cut:(c.l||[]).includes(want.set));
+async function library(){
+  try{lib=await(await fetch("library",{cache:"no-store"})).json()}catch(_){return false}
+  lib.items.sort((a,b)=>b.t-a.t);clips=lib.items.filter(i=>!i.pic);shots=lib.items.filter(i=>i.pic);
+  if(typeof want.set==="number"&&want.set>=lib.lists.length)want.set="all";
+  if(want.game&&!clips.some(c=>c.g===want.game))want.game="";
+  draw0();draw1();return true}
+function photo(i,alt){if(!i.p)return null;const p=el("img");p.loading="lazy";p.decoding="async";p.alt=alt||"";p.onerror=()=>p.remove();p.src=thumb(i.id);return p}
+function chip(icon,name,n,on,press){const b=el("button","chip"+(on?" on":""),icon&&ic(icon),name,el("i","",n));b.onclick=press;return b}
+// A row that goes on to the side: a finger moves it, and so do a mouse that drags it, its wheel, and two arrows.
+function strip(r){
+  const go=w=>()=>r.scrollBy({left:w*r.clientWidth*.75,behavior:"smooth"}),a=el("button","l",ic("left")),b=el("button","r",ic("right")),s=el("div","strip",r,a,b);
+  a.onclick=go(-1);b.onclick=go(1);a.ariaLabel="←";b.ariaLabel="→";
+  // In a page that goes from right to left the numbers are below zero.
+  const ends=()=>{const most=r.scrollWidth-r.clientWidth,at=getComputedStyle(r).direction==="rtl"?most+r.scrollLeft:r.scrollLeft;s.classList.toggle("l",at>4);s.classList.toggle("r",at<most-4)};
+  r.addEventListener("scroll",ends,{passive:true});new ResizeObserver(ends).observe(r);
+  let from=null,was=0,far=false;
+  r.addEventListener("pointerdown",e=>{if(e.pointerType==="mouse"&&!e.button){from=e.clientX;was=r.scrollLeft;far=false}});
+  const move=e=>{if(from===null)return;if(!s.isConnected||!(e.buttons&1))return from=null;const by=e.clientX-from;if(Math.abs(by)>5)far=true;if(far)r.scrollLeft=was-by};
+  r.addEventListener("pointermove",e=>{if(from!==null&&!r.hasPointerCapture(e.pointerId)&&Math.abs(e.clientX-from)>5)r.setPointerCapture(e.pointerId);move(e)});
+  r.addEventListener("pointerup",()=>from=null);r.addEventListener("pointercancel",()=>from=null);r.addEventListener("dragstart",e=>e.preventDefault());
+  // It was dragged, not pressed.
+  r.addEventListener("click",e=>{if(far){e.stopPropagation();e.preventDefault();far=false}},true);
+  r.addEventListener("wheel",e=>{if(e.shiftKey||Math.abs(e.deltaX)>=Math.abs(e.deltaY)||r.scrollWidth<=r.clientWidth+4)return;const old=r.scrollLeft;r.scrollLeft+=getComputedStyle(r).direction==="rtl"?-e.deltaY:e.deltaY;if(r.scrollLeft!==old)e.preventDefault()},{passive:false});
+  return s}
+function gameRow(all,of,redraw){
+  const by=new Map();all.forEach(c=>{const g=by.get(c.g);if(g){g.n++;if(!g.c.p&&c.p)g.c=c}else by.set(c.g,{n:1,c})});
+  const r=el("div","row");if(by.size<2&&!of.game)return null;
+  for(const[g,{n,c}]of by){const b=el("button","game"+(of.game===g?" on":""),photo(c),el("span","",g),el("em","",n));b.onclick=()=>{of.game=of.game===g?"":g;redraw()};r.append(b)}
+  return strip(r)}
+// Only as many tiles as somebody can see; more come while scrolling.
+function grid(box,list,small,group,tile){
+  let i=0,last,g;const end=el("div");end.style.height="1px";box.append(end);
+  const more=()=>{for(const to=Math.min(list.length,i+48);i<to;i++){const m=group&&group(list[i]);if(!g||m!==last){last=m;if(m)end.before(el("h2","",m,el("small","",list.filter(x=>group(x)===m).length)));g=el("div","grid"+(small?" small":""));end.before(g)}g.append(tile(list[i],i))}
+    if(i>=list.length)eye.disconnect()};
+  const eye=new IntersectionObserver(e=>e[0].isIntersecting&&more(),{rootMargin:"900px"});more();eye.observe(end)}
+const month=c=>new Date(c.t*1e3).toLocaleDateString(lang,{month:"long",year:"numeric"}),day=c=>new Date(c.t*1e3).toLocaleDateString(lang,{weekday:"long",day:"numeric",month:"long"});
+const find=el("label","find",ic("find"));{const q=el("input");q.type="search";q.placeholder=T.find;q.enterKeyHint="search";q.oninput=()=>{want.q=q.value.trim().toLowerCase();list0()};find.append(q)}
+const top0=el("div"),list0box=el("div");$("#t0").append(find,top0,list0box);
+function keepScroll(box,f){const old=[...box.querySelectorAll(".row")].map(r=>r.scrollLeft);f();box.querySelectorAll(".row").forEach((r,i)=>r.scrollLeft=old[i]||0)}
+// One press on "All" shows everything again, whatever was chosen.
+const everything=(of,n,redraw)=>chip(null,T.all,n,!of.game&&(of.set||"all")==="all",()=>{of.game="";if(of.set)of.set="all";redraw();scrollTo({top:0})});
+function draw0(){
+  const pick=s=>()=>{want.set=want.set===s?"all":s;draw0()},n=f=>clips.filter(f).length,some=(i,t,k,s)=>k||want.set===s?chip(i,t,k,want.set===s,pick(s)):"";
+  keepScroll(top0,()=>{
+    const sets=el("div","row",everything(want,clips.length,draw0),some("star",T.stars,n(c=>c.star),"star"),...lib.lists.map((l,i)=>chip("list",l,n(c=>(c.l||[]).includes(i)),want.set===i,pick(i))),some("cut",T.cuts,n(c=>c.cut),"cut"));
+    put(top0,strip(sets),gameRow(clips.filter(inSet),want,draw0))});
+  list0()}
+function list0(){
+  let l=clips.filter(c=>inSet(c)&&(!want.game||c.g===want.game)&&(!want.q||(c.g+" "+c.n).toLowerCase().includes(want.q)));
+  if(want.sort===1)l=[...l].reverse();if(want.sort===2)l=[...l].sort((a,b)=>b.s-a.s);if(want.sort===3)l=[...l].sort((a,b)=>b.b-a.b);
+  const s=el("select");T.sorts.forEach((n,i)=>s.append(new Option(n+" ▾",i,false,i===want.sort)));s.onchange=()=>{want.sort=+s.value;list0()};
+  const head=want.game||(typeof want.set==="number"?lib.lists[want.set]:{star:T.stars,cut:T.cuts}[want.set])||T.everything;
+  put(list0box,el("h2","",head,el("small","",T.clips(l.length)),s));
+  if(!l.length)return list0box.append(el("div","empty",ic("film"),T.none));
+  grid(list0box,l,false,want.sort<2?month:null,(c,i)=>{
+    const b=el("button","tile",el("span","pic",ic(c.pic?"img":"film"),photo(c),c.star?el("s","","★"):null,c.s?el("u","",long(c.s)):null),el("b","",c.g),el("div","dim",when(c.t)));b.onclick=()=>show(l,i);return b})}
+function draw1(){
+  const box=$("#t1"),l=shots.filter(s=>!shotsOf.game||s.g===shotsOf.game);
+  keepScroll(box,()=>{const row=gameRow(shots,shotsOf,draw1);
+    put(box,row?el("div","row",everything(shotsOf,shots.length,draw1),shotsOf.game?chip(null,shotsOf.game,l.length,true,()=>{shotsOf.game="";draw1()}):""):"",row);
+    if(!l.length)return box.append(el("div","empty",ic("img"),T.noshots));
+    grid(box,l,true,day,(c,i)=>{const b=el("button","tile",el("span","pic",ic(c.pic?"img":"film"),photo(c),c.star?el("s","","★"):null));b.onclick=()=>show(l,i);return b})})}
+
+// ---- the one that is open
+const V=$("#view"),film=el("video");film.playsInline=true;film.controls=true;film.autoplay=true;film.setAttribute("playsinline","");film.preload="auto";
+let open=null,poll,follow;
+$("#shut").append(ic("x"));$("#shut").onclick=()=>history.back();
+addEventListener("popstate",()=>{if(open)shut()});
+function shut(){open=null;clearInterval(poll);clearInterval(follow);film.pause();film.removeAttribute("src");film.load();V.classList.remove("on");document.body.classList.remove("held")}
+function show(list,i){
+  if(!open){history.pushState({v:1},"");document.body.classList.add("held");V.classList.add("on")}
+  open={list,i};clearInterval(poll);clearInterval(follow);
+  const c=list[i],stage=$(".stage",V);
+  $(".bar b",V).textContent=c.g;$(".bar small",V).textContent=[when(c.t),c.s?long(c.s):"",size(c.b)].filter(Boolean).join(" · ");$("#count").textContent=list.length>1?i+1+" / "+list.length:"";
+  $(".hold",V).textContent=c.pic&&ios?T.hold:"";
+  if(c.pic){film.pause();const p=el("img","full");p.src="view/"+c.id;put(stage,p)}
+  else{
+    const back=c.p?el("img","back"):null;if(back)back.src=thumb(c.id);
+    const word=el("span","",T.ready),busy=el("div","busy",el("i"),word);put(stage,back,film,busy);film.style.opacity=0;
+    const there=()=>{busy.remove();back&&back.remove();film.style.opacity=1};
+    const failed=()=>{clearInterval(poll);film.style.opacity=0;put(busy,ic("x"),T.bad);stage.append(busy)};
+    film.onloadeddata=()=>{clearInterval(poll);there()};film.onerror=()=>{if(film.getAttribute("src")&&!film.again){film.again=1;setTimeout(()=>{if(open&&open.list[open.i]===c){film.src="view/"+c.id+"?2";film.play().catch(()=>{})}},600)}else if(film.getAttribute("src"))failed()};
+    // It starts in the same moment as the tap, or the phone would want another one for the sound.
+    film.again=0;if(!c.feed)post("want/"+c.id);film.src="view/"+c.id;film.play().catch(()=>{});
+    if(!c.feed)poll=setInterval(async()=>{try{const s=await(await fetch("state/"+c.id,{cache:"no-store"})).json();if(s.state==="wait"&&s.part>.02)word.textContent=T.ready+" "+Math.round(s.part*100)+"%";if(s.state==="bad")failed()}catch(_){}} ,400)}
+  acts(c);
+  const next=list[i+1];if(next&&next.pic)new Image().src="view/"+next.id}
+function acts(c){
+  const a=el("a","main",el("i"),ic("down"),el("span","",T.save));a.href=get(c.id,c.f);a.download=c.f;
+  if(ios){
+    // Safari puts every download into Files. Photos takes it only from a shortcut, or from the hand of the user.
+    if(keep.get("short")){a.removeAttribute("download");a.href=shortcut(c);a.onclick=()=>watchSave(c,a)}
+    else{a.removeAttribute("href");a.onclick=e=>{e.preventDefault();photos(c,a)}}
+  }else a.onclick=()=>watchSave(c,a);
+  const kids=[a];
+  if(!c.feed){
+    const s=el("button","star"+(c.star?" on":""),ic("star"),T.star);s.onclick=()=>{c.star=!c.star;s.classList.toggle("on",c.star);post("star/"+c.id)};
+    kids.push(s);
+    if(!c.pic){const l=el("button","",ic("list"),T.lists);l.onclick=()=>lists(c);kids.push(l)}
+    const d=el("button","",ic("bin"),T.del);d.onclick=()=>sheet(T.delq,el("p","dim",T.delt),line("bin",T.yes,async()=>{unsheet();if(await post("delete/"+c.id))history.back();else toast(T.fail)},"red"),line("x",T.no,unsheet));kids.push(d)}
+  put($(".acts",V),...kids)}
+const NAME="SMC Save";
+const shortcut=c=>"shortcuts://run-shortcut?name="+encodeURIComponent(NAME)+"&input=text&text="+encodeURIComponent(new URL(get(c.id,c.f),location.href).href);
+const walk=l=>l.map((s,i)=>el("div","step",el("i","",i+1),el("span","",s)));
+function download(c,a){const d=el("a");d.href=get(c.id,c.f);d.download=c.f;document.body.append(d);d.click();d.remove();if(a)watchSave(c,a)}
+function photos(c,a){
+  sheet(T.photos,line("star",T.one,()=>setup(c,a)),
+    c.pic?el("div","step",ic("img"),el("span","",T.hold)):line("down",T.once,()=>{download(c,a);sheet(T.photos,...walk(T.steps),line("ok",T.fine,unsheet))}))}
+// The shortcut is made once on the phone; after that one tap saves into Photos.
+function setup(c,a){
+  const go=(text,to)=>{const x=el("a","line",ic("link"),el("span","",text));x.href=to;x.style.cssText="color:inherit;text-decoration:none";return x};
+  const name=line("text",T.copyname+" "+NAME,()=>copy(NAME));
+  sheet(T.one,...(SHORTCUT?[go(T.add,SHORTCUT)]:[el("p","dim",T.why),...walk(T.make),name,go(T.openshort,"shortcuts://create-shortcut")]),
+    line("ok",T.made,()=>{keep.set("short",1);unsheet();if(c&&open)acts(c);toast("✓ "+T.ready1)}))}
+function watchSave(c,a){
+  clearInterval(follow);let old=-1,t0=0;
+  follow=setInterval(async()=>{let p=0;try{p=c.feed?(feed.find(f=>f.id===c.id)||{}).sent||0:(await(await fetch("state/"+c.id,{cache:"no-store"})).json()).sent}catch(_){}
+    if(old<0){old=p;if(p>=1)return;}
+    if(p>0&&!t0)t0=Date.now();
+    $("i",a).style.width=p*100+"%";const rate=c.b*p/Math.max(200,Date.now()-t0)/1e3;
+    $("span",a).textContent=p>=1?"✓ "+T.saved:p>0?Math.round(p*100)+"% · "+rate.toFixed(0)+" MB/s":T.save;if(p>=1&&p!==old)clearInterval(follow)},350)}
+function lists(c){
+  if(!lib.lists.length)return sheet(T.put,el("p","dim",T.nolists));
+  const draw=()=>sheet(T.put,...lib.lists.map((n,i)=>line((c.l||[]).includes(i)?"ok":"list",n,()=>{c.l=(c.l||[]).includes(i)?c.l.filter(x=>x!==i):[...(c.l||[]),i];post("list/"+c.id+"/"+i);draw()})));draw()}
+{let x,y,on;const s=$(".stage",V);
+ s.addEventListener("touchstart",e=>{const t=e.touches[0],r=s.getBoundingClientRect();on=e.touches.length===1&&!(film.isConnected&&t.clientY>r.bottom-90);x=t.clientX;y=t.clientY},{passive:true});
+ s.addEventListener("touchend",e=>{if(!on||!open)return;const t=e.changedTouches[0],dx=t.clientX-x,dy=t.clientY-y;
+  if(dy>110&&Math.abs(dx)<90)return history.back();if(Math.abs(dx)<70||Math.abs(dy)>80)return;
+  const n=open.i+(dx<0!==ar?1:-1);if(open.list[n])show(open.list,n)},{passive:true})}
+
+// ---- both ways
+let feed=[],copied="",shares=false;const ups=[];
+const words=el("div","words");words.contentEditable="true";words.dataset.hint=T.paste;words.setAttribute("role","textbox");words.setAttribute("aria-label",T.paste);
+const go=el("button","send",ic("up")),files=el("label","send two",ic("clip")),file=el("input");file.type="file";file.multiple=true;file.hidden=true;files.append(file);
+const pc=el("div","box pc"),flow=el("div");
+$("#t2").append(el("div","box write",files,words,go),pc,flow);
+async function sendText(t){if(!t.trim())return;const ok=await post("text",t);toast(ok?"✓ "+T.now:T.fail,ok?t:"");if(!ok&&!words.textContent)words.textContent=t;return ok}
+// What has no name of its own gets the time as its name.
+const named=f=>/^(image|photo|blob)?(\.\w+)?$/i.test(f.name||"")?new File([f],"Photo "+new Date().toLocaleTimeString("en-GB").replaceAll(":","-")+"."+((f.type||"image/png").split("/")[1]||"png").replace("jpeg","jpg").replace(/[^\w]/g,""),{type:f.type}):f;
+const sendFiles=l=>upload(l.map(named),"paste/");
+words.addEventListener("paste",e=>{
+  const d=e.clipboardData;if(!d)return;
+  let l=[...d.files||[]];if(!l.length)l=[...d.items||[]].filter(i=>i.kind==="file").map(i=>i.getAsFile()).filter(Boolean);
+  if(l.length){e.preventDefault();words.blur();return sendFiles(l)}
+  const t=d.getData("text/plain");
+  if(t){e.preventDefault();if(words.textContent.trim())document.execCommand("insertText",false,t);else{sendText(t);words.blur()}}});
+// Some phones put the picture straight into the box and tell nothing more.
+words.addEventListener("input",async()=>{
+  const p=[...words.querySelectorAll("img")];if(!p.length)return;
+  const l=[];for(const i of p){try{l.push(new File([await(await fetch(i.src)).blob()],""))}catch(_){}i.remove()}
+  if(!words.textContent.trim())words.textContent="";
+  if(l.length)sendFiles(l);else toast(T.fail)});
+go.onclick=()=>{const t=words.innerText;words.textContent="";sendText(t)};
+file.onchange=()=>{const l=[...file.files];file.value="";upload(l)};
+let queue=Promise.resolve();
+function upload(l,to="put/"){for(const f of l){const u={name:f.name,size:f.size,part:0,at:Date.now()/1e3};ups.unshift(u);
+  queue=queue.then(()=>new Promise(end=>{const x=new XMLHttpRequest(),t=Date.now();x.open("POST",to+encodeURIComponent(f.name));
+    x.upload.onprogress=p=>{u.part=p.loaded/p.total;u.rate=p.loaded/1e3/Math.max(1,Date.now()-t);u.bar&&(u.bar.style.width=u.part*100+"%",u.say.textContent=line2(u))};
+    x.onloadend=()=>{if(x.status===200){ups.splice(ups.indexOf(u),1);toast("✓ "+T.sent,f.name)}else{u.bad=1;toast(T.fail,f.name)}drawFeed();end()};x.send(f)}))}drawFeed()}
+const line2=u=>u.bad?T.fail:T.up+" "+Math.round(u.part*100)+"%"+(u.rate?" · "+u.rate.toFixed(u.rate<10?1:0)+" MB/s":"");
+const asItem=f=>({id:f.id,g:f.title,n:f.title,f:f.file,t:f.at,s:0,b:f.size,p:f.thumb,pic:f.kind==="picture",feed:true});
+function openFeed(f){const l=feed.filter(x=>(x.kind==="video"||x.kind==="picture")&&x.state==="ready").map(asItem);const i=l.findIndex(x=>x.id===f.id);if(i>=0)show(l,i)}
+function card(f){
+  const b=el("div");
+  if(f.kind==="text"){
+    const url=isUrl(f.text),p=el("p",url?"url":"",f.text);b.append(p);
+    const a=el("button","btn",T.copy);a.onclick=()=>copy(f.text);const foot=el("footer");
+    if(url&&!f.mine){const o=el("a","btn",T.open);o.href=f.text.trim();o.target="_blank";o.rel="noopener noreferrer";foot.append(o);a.className="btn two"}
+    foot.append(a);if(url&&f.mine){a.className="btn two";const o=el("button","btn",T.openpc);o.onclick=async()=>toast(await post("open",f.text)?"✓ "+T.did:T.fail);foot.prepend(o)}
+    foot.append(el("small","",when(f.at)));b.append(foot)}
+  else{
+    const film=f.kind==="video",see=(film||f.kind==="picture")&&f.state==="ready",x=el("span","ic"+(film||f.thumb?"":" f"));
+    if(f.thumb){const p=el("img");p.src=thumb(f.id);p.onerror=()=>p.remove();x.append(p)}
+    if(film)x.append(ic("play"));else if(!f.thumb)x.append(ic(f.kind==="picture"?"img":/\.(mov|mp4|m4v|mkv|webm)$/i.test(f.title)?"film":"file"));
+    const row=el("button","in",x,el("span","",el("b","",f.title),el("span","dim",f.sub)));if(see)row.onclick=()=>openFeed(f);b.append(row);
+    if(!f.mine){
+      const going=f.sent>0&&f.sent<1;
+      if(f.state==="wait"||going){const i=el("i");i.style.width=(going?f.sent:f.part)*100+"%";b.append(el("div","prog",i))}
+      const foot=el("footer");
+      if(f.state==="ready"){if(see){const w=el("button","btn",film?T.watch:T.open);w.onclick=()=>openFeed(f);foot.append(w)}
+        const s=el("a","btn"+(see?" two":""),f.sent>=1?"✓ "+T.saved:going?Math.round(f.sent*100)+"%":T.save);s.href=get(f.id,f.file);s.download=f.file;if(ios&&see){const c=asItem(f);if(keep.get("short")){s.removeAttribute("download");s.href=shortcut(c)}else{s.removeAttribute("href");s.onclick=()=>photos(c)}}foot.append(s)}
+      foot.append(el("small","",f.state==="wait"?T.wait+" "+Math.round(f.part*100)+"%":f.state==="bad"?T.bad:when(f.at)));b.append(foot)}
+    else b.append(el("footer","",el("small","","✓ "+T.sent+" · "+when(f.at))))}
+  return el("div","msg"+(f.mine?" mine":""),b)}
+// A card is only made anew if something in it changed, so that a tap never misses.
+const cards=new Map();
+function drawFeed(){
+  put(pc);const show=shares&&copied;pc.style.display="";
+  if(show){const b=el("button","btn",T.copy);b.onclick=()=>copy(copied);pc.append(el("div","",el("span","dim",T.pcclip),el("p","",copied.trim().slice(0,200))),b)}
+  else if(!shares)pc.append(el("div","dim",T.clipoff));else pc.style.display="none";
+  const all=ups.map(u=>{u.bar=el("i");u.bar.style.width=u.part*100+"%";u.say=el("small","",line2(u));const m=el("div","msg mine",el("div","",el("div","in",el("span","ic f",ic("file")),el("span","",el("b","",u.name),el("span","dim",size(u.size)))),el("div","prog",u.bar),el("footer","",u.say)));m.style.animation="none";return m});
+  const ids=new Set();
+  for(const f of feed){const key=JSON.stringify(f),old=cards.get(f.id);ids.add(f.id);
+    if(old&&old.key===key)all.push(old.e);else{const e=card(f);if(old)e.style.animation="none";cards.set(f.id,{key,e});all.push(e)}}
+  for(const k of cards.keys())if(!ids.has(k))cards.delete(k);
+  if(!all.length)all.push(el("div","empty",ic("link"),T.nothing));
+  if(all.length!==flow.children.length||all.some((e,i)=>flow.children[i]!==e))put(flow,...all)}
+
+// ---- news from the PC, in the moment they happen
+let v=0,libNo=0,lost=0,first=true;
+const say=on=>{$("#dot").className=on?"":"off";$("#where").textContent=on?T.on:T.off};
+async function news(){
+  let rest=120;
+  try{
+    const stop=new AbortController(),t=setTimeout(()=>stop.abort(),14000);
+    const r=await fetch("news?v="+v+"&on="+(document.hidden?0:1),{cache:"no-store",signal:stop.signal});clearTimeout(t);if(!r.ok)throw 0;
+    const n=await r.json();lost=0;say(true);
+    if(n.boot!==boot){boot=n.boot;cards.clear();libNo=0}
+    v=n.v;recording=n.recording;$("#remote").classList.toggle("live",recording);
+    const known=new Set(feed.map(f=>f.id)),fresh=first?[]:n.feed.filter(f=>!f.mine&&!known.has(f.id));
+    const clip=n.copied!==copied&&n.copied&&!first&&!n.feed.some(f=>f.mine&&f.text===n.copied);
+    feed=n.feed;copied=n.copied;shares=n.shares;drawFeed();
+    if(fresh.length&&(at!==2||open)){const f=fresh[0];if(at!==2){unread+=fresh.length;badge()}
+      if(f.kind==="text")toast(T.from,f.text,T.copy,()=>copy(f.text));
+      else toast(T.from,f.title,T.tabs[2],()=>{if(open)history.back();if(at!==2)tab(2);else scrollTo(0,0)})}
+    else if(clip&&!open)toast(T.pcclip,copied.trim().slice(0,120),T.copy,()=>copy(copied));
+    first=false;
+    if(n.library!==libNo&&await library())libNo=n.library;
+  }catch(_){v=0;if(++lost>=2)say(false);rest=lost<3?400:1500}
+  setTimeout(news,document.hidden?3000:rest)}
+
+if(!alone&&!keep.get("home")){const x=el("button","",ic("x")),t=el("div","tip",el("span","",el("b","",T.home),T.homes),x);t.firstChild.style.flex=1;x.onclick=()=>{t.remove();keep.set("home",1)};$("#t0").prepend(t)}
+say(true);drawFeed();
+// The name of the PC stays the same when its number in the network changes, so the icon on the home screen keeps working.
+if(HOST&&/^[\d.]+$/.test(location.hostname)&&location.hostname!=="127.0.0.1"&&!alone){
+  const to="http://"+HOST+".local:"+location.port+location.pathname;
+  Promise.race([fetch(to+"ping",{mode:"no-cors",cache:"no-store"}),new Promise((_,no)=>setTimeout(no,1500))]).then(()=>location.replace(to)).catch(news)}
+else news();
+</script>
+</body>
+</html>

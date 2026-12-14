@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use smc_core::games::{listed_under, pretty, DESKTOP};
 use smc_json::{parse, to_string_pretty, Value};
 
+use crate::programs::{entries, is_program, may_hold_clips, names};
 use crate::ready::is_unlocked;
 use crate::{MediaError, Tools};
 
@@ -33,7 +34,7 @@ pub struct Clip {
 }
 
 impl Clip {
-    fn new(path: PathBuf, folder: &str, bytes: u64, modified: SystemTime) -> Clip {
+    pub(crate) fn new(path: PathBuf, folder: &str, bytes: u64, modified: SystemTime) -> Clip {
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         Clip { path, name, game: String::new(), folder: pretty(folder), bytes, modified, duration: 0.0, thumb: None }
     }
@@ -104,7 +105,7 @@ impl Cache {
     }
 
     /// Fill in what is known. False if the clip has to be looked at.
-    fn fill(&self, c: &mut Clip) -> bool {
+    pub fn fill(&self, c: &mut Clip) -> bool {
         let Some(k) = self.known.get(&c.path) else { return false };
         if (k.modified, k.bytes) != (millis(c.modified), c.bytes) {
             return false;
@@ -190,15 +191,40 @@ pub fn scan(places: &Places, cache: &mut Cache) -> Vec<Clip> {
     found
 }
 
+/// Windows' own folders at the top of every drive.
+const NOT_CLIPS: [&str; 2] = ["$recycle.bin", "system volume information"];
+
+/// How many clips a folder has, with everything inside. An error if Windows does not let SMC look.
+pub fn count(dir: &Path) -> std::io::Result<usize> {
+    std::fs::read_dir(dir)?;
+    let mut all = vec![];
+    walk(dir, dir, "", &mut all);
+    Ok(all.len())
+}
+
+/// A folder that is really somewhere else, often on another drive. Not if it leads back to where the
+/// search is already, which would never end.
+fn leads_elsewhere(root: &Path, dir: &Path, link: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p);
+    let (Ok(root), Ok(dir), Ok(to)) = (real(root), real(dir), real(link)) else { return false };
+    // Links inside of links are not followed.
+    to.is_dir() && dir.starts_with(&root) && !root.starts_with(&to) && !to.starts_with(&root)
+}
+
 fn walk(root: &Path, dir: &Path, root_name: &str, out: &mut Vec<Clip>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
+    let entries = entries(dir);
+    // Someone may add a whole drive, with their games on it.
+    let program = dir != root && is_program(dir, &names(&entries));
+    for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let (Ok(kind), path) = (e.file_type(), e.path()) else { continue };
-        if name.starts_with('.') {
+        if program && !(kind.is_dir() && may_hold_clips(&name)) {
             continue;
         }
-        if kind.is_dir() {
+        if name.starts_with('.') || NOT_CLIPS.contains(&name.to_lowercase().as_str()) {
+            continue;
+        }
+        if kind.is_dir() || kind.is_symlink() && leads_elsewhere(root, dir, &path) {
             walk(root, &path, root_name, out);
         } else if kind.is_file() && is_clip(&path) {
             let Ok(m) = e.metadata() else { continue };
@@ -221,7 +247,8 @@ fn is_code(p: &Path) -> bool {
     read.is_err() || start[0] != 0x47 || start[188] != 0x47
 }
 
-pub(crate) fn is_clip(p: &Path) -> bool {
+/// A video by its name and, where the name says too little, by what is in it.
+pub fn is_clip(p: &Path) -> bool {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ts")) && is_code(p) {
         return false;
     }
@@ -315,6 +342,31 @@ pub fn time_text(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_lies_on_another_drive_is_followed_once() {
+        let d = std::env::temp_dir().join(format!("smc links {}", std::process::id()));
+        let (clips, far) = (d.join("clips"), d.join("far"));
+        std::fs::create_dir_all(clips.join("$RECYCLE.BIN")).unwrap();
+        std::fs::create_dir_all(far.join("inside")).unwrap();
+        for f in [clips.join("$RECYCLE.BIN/gone.mp4"), clips.join("a.mp4"), far.join("inside/b.mp4")] {
+            std::fs::write(f, vec![0; MIN_BYTES as usize]).unwrap();
+        }
+        let link = |at: &Path, to: &Path| {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([at, to]).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        link(&clips.join("Moved"), &far);
+        link(&clips.join("Round"), &d); // leads to itself
+        link(&far.join("Back"), &clips);
+        assert_eq!(count(&clips).unwrap(), 2);
+        let mut all = vec![];
+        walk(&clips, &clips, "top", &mut all);
+        assert!(all.iter().any(|c| c.folder == "Moved" && c.name == "b"), "{all:?}");
+        assert!(count(&d.join("nothing")).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn program_code_is_not_a_clip() {

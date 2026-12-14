@@ -7,7 +7,10 @@ pub mod folders;
 pub mod library;
 pub mod timeline;
 pub mod probe;
+pub mod programs;
+mod phone;
 pub mod ready;
+pub mod shots;
 pub mod tools;
 
 pub use probe::MediaInfo;

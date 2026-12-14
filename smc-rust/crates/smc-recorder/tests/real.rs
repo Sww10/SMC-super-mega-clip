@@ -81,6 +81,7 @@ fn records_from_a_fresh_install() {
     main.primary = true;
     let mut settings = Settings {
         clips_dir: temp.0.join("مقاطع").to_string_lossy().into_owned(),
+        own_engine: false,
         replay_slots: vec![main, Slot::new(6, "")],
         audio_mic_device: "off".into(),
         hotkey_record: String::new(),
@@ -129,4 +130,76 @@ fn records_from_a_fresh_install() {
     println!("closed after {:.1} s", t.elapsed().as_secs_f32());
     let i = tools.probe(&wait(&rx, "last file", saved)[0]).unwrap();
     assert!(i.height <= 720 && i.duration > 2.0, "{} {}", i.height, i.duration);
+}
+
+/// The same with SMC's own engine. Needs no OBS and no closed SMC.
+#[test]
+#[ignore = "records the screen"]
+fn records_with_our_own_engine() {
+    let temp = Temp(std::env::temp_dir().join(format!("smc محرك {}", std::process::id())));
+    let tools = Tools::locate(Path::new(".")).expect("ffmpeg on PATH");
+    let mut main = Slot::new(12, "");
+    main.primary = true;
+    let mut settings = Settings {
+        own_engine: true,
+        clips_dir: temp.0.join("مقاطع").to_string_lossy().into_owned(),
+        replay_slots: vec![main, Slot::new(6, "")],
+        audio_mic_device: "off".into(),
+        hotkey_record: String::new(),
+        hotkey_overlay: String::new(),
+        hotkey_marker: String::new(),
+        ..Settings::default()
+    };
+    let (tx, rx) = channel();
+    let options = |s: &Settings| Options::new(s, Path::new("C:/no obs"), &temp.0.join("data"));
+    let t = Instant::now();
+    let r = Recorder::start(options(&settings), move |e| drop(tx.send(e))).unwrap();
+    wait(&rx, "start", |e| matches!(e, Event::State(s) if s.phase == Phase::Ready && s.replay && s.own).then_some(()));
+    println!("ready after {:.2} s", t.elapsed().as_secs_f32());
+    let check = |clip: &Path, from: f64, to: f64, height: u32| {
+        let i = tools.probe(clip).unwrap();
+        println!("{} {:.2} s {}x{} {} tracks", clip.display(), i.duration, i.width, i.height, i.audio.len());
+        assert!((from..=to).contains(&i.duration), "{}", i.duration);
+        assert_eq!((i.audio.len(), i.height), (4, height));
+        let all = std::process::Command::new(&tools.ffmpeg).args(["-v", "error", "-i"]).arg(clip).args(["-f", "null", "-"]).output().unwrap();
+        assert!(all.stderr.is_empty(), "{}", String::from_utf8_lossy(&all.stderr));
+    };
+
+    // Two buttons in the middle of a recording, which ends when the quality changes.
+    std::thread::sleep(Duration::from_secs(3));
+    r.toggle_record();
+    wait(&rx, "recording", |e| matches!(e, Event::RecordingStarted).then_some(()));
+    std::thread::sleep(Duration::from_secs(13));
+    r.save_last(6);
+    r.save_last(12);
+    let clips = wait(&rx, "replay", saved);
+    assert_eq!(clips.len(), 2, "{clips:?}");
+    check(&clips[0], 11.3, 12.3, 1080);
+    check(&clips[1], 5.3, 6.3, 1080);
+    settings.quality_preset = "low".into();
+    r.configure(options(&settings));
+    check(&wait(&rx, "recording file", saved)[0], 12.5, 18.0, 1080);
+    std::thread::sleep(Duration::from_secs(1)); // it began again before the file was filed
+
+    // Quitting in the middle of a recording keeps it, and the replay leaves nothing behind.
+    r.toggle_record();
+    wait(&rx, "recording", |e| matches!(e, Event::RecordingStarted).then_some(()));
+    std::thread::sleep(Duration::from_secs(4));
+    let t = Instant::now();
+    r.stop();
+    println!("closed after {:.2} s", t.elapsed().as_secs_f32());
+    check(&wait(&rx, "last file", saved)[0], 3.5, 5.6, 720);
+    assert_eq!(std::fs::read_dir(temp.0.join("data/replay")).unwrap().count(), 0);
+
+    // Game Only without a game is black, and so small that nothing of the screen can be in it.
+    settings.capture_mode = "game".into();
+    let (tx, rx) = channel();
+    let r = Recorder::start(options(&settings), move |e| drop(tx.send(e))).unwrap();
+    wait(&rx, "ready again", ready);
+    std::thread::sleep(Duration::from_secs(5));
+    r.save_last(3);
+    let clip = wait(&rx, "black replay", saved).remove(0);
+    let size = std::fs::metadata(&clip).unwrap().len();
+    r.stop();
+    println!("black: {} KB", size / 1024);
 }

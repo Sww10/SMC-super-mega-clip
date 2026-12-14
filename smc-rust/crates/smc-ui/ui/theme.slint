@@ -4,7 +4,28 @@ export global Theme {
     in property <color> bg-elevated; in property <color> bg-hover; in property <color> border;
     in property <color> accent; in property <color> accent-hover; in property <color> accent-secondary;
     in property <color> accent-soft; in property <color> accent-text;
+    // For words, always readable: the main colour on any ground, words on accent-soft and on the second colour,
+    // and what a big chosen thing with ordinary text in it is filled with.
+    in property <color> accent-ink; in property <color> soft-ink; in property <color> second-ink; in property <color> soft-panel; in property <color> panel-ink;
     in property <color> text-primary; in property <color> text-secondary; in property <color> danger;
+    in property <color> warn; in property <color> good; in property <bool> light;
+    in property <color> wave-played; in property <color> wave-unplayed;
+    out property <color> shadow: light ? #00000038 : #00000090;
     in property <color> timeline-bg;
+    in property <color> card; in property <color> button; // a clip, and the quiet buttons
+    // the page: plain, or up to five colours that run into each other
+    in property <[color]> stops; in property <float> angle;
+    out property <brush> backdrop: self.run(stops, angle);
+    in property <[color]> side-stops; in property <float> side-angle; // the sidebar, the same way
+    out property <brush> sidebar: self.run(side-stops, side-angle);
+    pure public function run(c: [color], turn: float) -> brush {
+        return c.length < 2 ? c[0]
+            : c.length == 2 ? @linear-gradient(turn * 1deg, c[0] 0%, c[1] 100%)
+            : c.length == 3 ? @linear-gradient(turn * 1deg, c[0] 0%, c[1] 50%, c[2] 100%)
+            : c.length == 4 ? @linear-gradient(turn * 1deg, c[0] 0%, c[1] 33.3%, c[2] 66.7%, c[3] 100%)
+            : @linear-gradient(turn * 1deg, c[0] 0%, c[1] 25%, c[2] 50%, c[3] 75%, c[4] 100%);
+    }
+    // where the page lies in the window
+    in-out property <length> page-x; in-out property <length> page-y; in-out property <length> page-w: 100px; in-out property <length> page-h: 100px;
     out property <string> icons: "Segoe Fluent Icons";
 }

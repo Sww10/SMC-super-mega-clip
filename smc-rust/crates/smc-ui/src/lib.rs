@@ -1,11 +1,18 @@
 //! The SMC window. All rules live in the other crates; this one shows them and passes clicks on.
 
+mod answers;
 mod bar;
+mod bring;
+mod cloud;
+mod community;
 mod deleted;
 mod dock;
 pub mod draft;
 mod feedback;
 mod gallery;
+mod lists;
+mod phone;
+mod pick;
 mod places;
 mod player;
 mod preview;
@@ -13,8 +20,12 @@ mod python;
 mod prefs;
 mod recording;
 mod share;
+mod shots;
+mod start;
+mod studio;
 mod system;
 mod update;
+mod report;
 mod usage;
 
 use std::cell::{Cell, RefCell};
@@ -27,7 +38,7 @@ use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use smc_audio::mic::{self, MicInfo, MicSource};
 use smc_core::config::{MicMode, PRESETS};
 use smc_core::replay::label;
-use smc_core::theme::{themes, Rgb};
+use smc_core::theme::{after, Palette, Rgb};
 use smc_recorder::Recorder;
 use smc_store::Settings;
 use smc_win::pc::{self, PcInfo};
@@ -35,7 +46,7 @@ use smc_win::notice::Notices;
 use smc_win::record::ShortcutRecorder;
 use smc_win::Tray;
 
-use draft::{check_folder, length_name, shown, Draft};
+use draft::{check_folder, length_name, not_the_drive, shown, Draft};
 
 pub use recording::{quit_from_anywhere, show_from_anywhere};
 pub use python::replace_python;
@@ -81,6 +92,8 @@ pub struct App {
     presses: RefCell<HashMap<i32, Press>>,
     /// The clip of the last message over a game, and when that came.
     notice_clip: RefCell<Option<(PathBuf, Instant)>>,
+    /// Games that were told their keys, and when they were seen last.
+    greeted: RefCell<HashMap<String, Instant>>,
     /// The folder of the settings file; the recorder keeps its own files there too.
     data: PathBuf,
     capture: RefCell<Option<Recorder>>,
@@ -98,9 +111,16 @@ pub struct App {
     prefs: prefs::Page,
     usage: usage::Tracker,
     share: share::Page,
+    shots: shots::Page,
+    pick: pick::Pick,
     updates: update::Updates,
     deleted: deleted::Page,
+    bring: bring::Bring,
     talk: feedback::Talk,
+    answers: answers::Answers,
+    studio: studio::Studio,
+    community: community::Community,
+    phone: phone::Phone,
     /// Changes whenever waiting for a shortcut begins or ends.
     listening: Cell<u32>,
 }
@@ -137,8 +157,7 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
 }
 
 /// Give a window the colours of a theme.
-pub(crate) fn paint(t: &Theme, index: usize) {
-    let p = &themes()[index];
+pub(crate) fn paint(t: &Theme, p: &Palette) {
     t.set_bg_base(color(p.bg_base));
     t.set_bg_sidebar(color(p.bg_sidebar));
     t.set_bg_surface(color(p.bg_surface));
@@ -149,11 +168,29 @@ pub(crate) fn paint(t: &Theme, index: usize) {
     t.set_accent_hover(color(p.accent_hover));
     t.set_accent_secondary(color(p.accent_secondary));
     t.set_accent_soft(color(p.accent_soft));
-    t.set_accent_text(color(p.accent_text));
-    t.set_text_primary(color(p.text_primary));
-    t.set_text_secondary(color(p.text_secondary));
-    t.set_danger(color(p.danger));
+    // Words never vanish in what they stand on, whatever colours somebody chose.
+    let l = p.legible();
+    t.set_text_primary(color(l.text));
+    t.set_text_secondary(color(l.quiet));
+    t.set_accent_ink(color(l.accent));
+    t.set_soft_ink(color(l.on_soft));
+    t.set_second_ink(color(l.on_second));
+    t.set_soft_panel(color(l.panel));
+    t.set_panel_ink(color(l.on_panel));
+    t.set_accent_text(color(l.on_accent));
+    t.set_danger(color(l.danger));
+    t.set_warn(color(l.warn));
+    t.set_good(color(l.good));
+    t.set_light(p.light);
+    t.set_wave_played(color(p.wave_played));
+    t.set_wave_unplayed(color(p.wave_unplayed));
     t.set_timeline_bg(color(p.timeline_bg));
+    t.set_card(color(p.card));
+    t.set_button(color(p.button));
+    t.set_stops(model(studio::page_colors(p)));
+    t.set_angle(f32::from(p.angle));
+    t.set_side_stops(model(studio::side_colors(p)));
+    t.set_side_angle(f32::from(p.side_angle));
 }
 
 impl App {
@@ -183,9 +220,16 @@ impl App {
             prefs: prefs::Page::default(),
             usage: usage::Tracker::new(path.parent().unwrap_or(Path::new(""))),
             share: share::Page::new(path.parent().unwrap_or(Path::new(""))),
+            shots: shots::Page::default(),
+            pick: pick::Pick::default(),
             updates: update::Updates::default(),
             deleted: deleted::Page::default(),
+            bring: bring::Bring::default(),
             talk: feedback::Talk::default(),
+            answers: answers::Answers::default(),
+            studio: studio::Studio::default(),
+            community: Default::default(),
+            phone: phone::Phone::default(),
             listening: Cell::default(),
             pc,
             mics: RefCell::default(),
@@ -194,6 +238,7 @@ impl App {
             next_toast: Cell::new(0),
             presses: RefCell::default(),
             notice_clip: RefCell::default(),
+            greeted: RefCell::default(),
             path,
         });
         APP.set(Some(app.clone()));
@@ -213,19 +258,15 @@ impl App {
             })
         });
 
-        app.ui.global::<Setup>().set_themes(model(themes().iter().map(|t| ThemeTile {
-            name: t.name.into(),
-            base: color(t.bg_base),
-            surface: color(t.bg_elevated),
-            accent: color(t.accent),
-            secondary: color(t.accent_secondary),
-        })));
+        app.gather_looks();
         app.show_theme(app.saved_theme());
         app.refresh_status();
         app.show_prefs();
         app.show_usage();
         app.show_sharing();
+        app.show_shots();
         app.find_clouds();
+        app.sort_out_games();
         if loaded.recovered {
             app.toast(Kind::Problem, "Your settings file was damaged", "A copy was kept");
         }
@@ -280,6 +321,15 @@ impl App {
         });
     }
 
+    /// Something lies over the page. Moving pictures are windows of their own and would stand in front of it.
+    pub(crate) fn covered(&self) -> bool {
+        self.ui.global::<Ask>().get_open()
+            || self.ui.global::<Setup>().get_open()
+            || self.ui.global::<Phone>().get_open()
+            || self.ui.global::<Studio>().get_open()
+            || self.ui.get_menu_for() >= 0
+    }
+
     fn find_toast(&self, id: i32) -> Option<(usize, ToastData)> {
         self.toasts.iter().enumerate().find(|(_, t)| t.id == id)
     }
@@ -293,12 +343,11 @@ impl App {
     }
 
     fn saved_theme(&self) -> usize {
-        let id = self.settings.borrow().core_config().theme_id;
-        themes().iter().position(|t| t.id == id).unwrap_or(0)
+        self.find_look(after(&self.settings.borrow().theme_id)).unwrap_or(0)
     }
 
     fn show_theme(&self, index: usize) {
-        paint(&self.ui.global(), index);
+        paint(&self.ui.global(), &self.look_at(index));
         self.ui.global::<Setup>().set_theme(index as i32);
     }
 
@@ -357,11 +406,11 @@ impl App {
                 .into(),
             recommended: p.key == best,
         })));
-        setup.set_lengths(model(d.lengths.iter().map(|l| SharedString::from(length_name(*l)))));
+        setup.set_times(model(prefs::QUICK.iter().map(|q| SharedString::from(prefs::clock(*q)))));
+        self.show_replays(&d);
         setup.set_quality(d.quality as i32);
         setup.set_capture(d.capture as i32);
         setup.set_follow(d.follow);
-        setup.set_length(d.length as i32);
         setup.set_push_to_talk(d.push_to_talk);
         setup.set_problem("".into());
         setup.set_sort(d.sort);
@@ -369,20 +418,46 @@ impl App {
         setup.set_explorer(d.explorer);
         setup.set_startup(d.startup);
         setup.set_step(0);
+        setup.set_look_tab(0);
+        setup.set_look_used(-1);
         self.show_shortcuts(&d);
         let folder = d.folder.clone();
         self.draft.replace(d);
         self.set_clips_folder(folder);
         self.show_mics();
+        setup.set_engine(self.engine_advice().into());
+        setup.set_has_behind(false);
         setup.set_open(true);
+        if self.ui.global::<Player>().get_open() {
+            self.stop_watching();
+        }
+        self.ui.set_page(0); // the app behind it shows its best side
         self.fit();
         self.find_mics();
+        self.blur_soon();
+    }
+
+    fn show_replays(&self, d: &Draft) {
+        let setup = self.ui.global::<Setup>();
+        let main = d.main();
+        setup.set_replays(model(d.slots.iter().enumerate().map(|(i, x)| Replay {
+            time: prefs::clock(x.seconds).into(),
+            keys: shown(if i == main { &d.shortcuts[draft::REPLAY] } else { &x.hotkey }).into(),
+            on: x.enabled,
+        })));
+        let longest = smc_core::replay::buffer_seconds(&d.slots) - 1;
+        setup.set_replay_note(format!(
+            "Click a button to turn it on or off. SMC is smart about it: it only keeps what your longest button needs, now the last {}, and nothing else.",
+            length_name(longest)
+        ).into());
     }
 
     fn show_shortcuts(&self, d: &Draft) {
-        const ROWS: [(&str, &str); 3] = [
+        const ROWS: [(&str, &str); 5] = [
             ("Start / stop recording", "Record a full session"),
             ("Save instant replay", "Saves the moment that just happened"),
+            ("Screenshot of a part", "Choose a part of the screen, and draw on it"),
+            ("Screenshot of the whole screen", "Copied at once, so you can paste it"),
             ("Mic push-to-talk key", "Hold it to be heard in your clips"),
         ];
         let rows = ROWS.iter().zip(&d.shortcuts);
@@ -410,6 +485,7 @@ impl App {
         setup.set_problem(d.set_shortcut(which, keys).err().unwrap_or_default().into());
         setup.set_push_to_talk(d.push_to_talk);
         self.show_shortcuts(&d);
+        self.show_replays(&d);
     }
 
     fn record_shortcut(&self, which: usize) {
@@ -470,16 +546,16 @@ impl App {
             setup.set_folder_problem(format!("SMC can not save here: {e}").into());
             return;
         }
-        d.theme = setup.get_theme() as usize;
+        d.theme = self.look_at(setup.get_theme() as usize).id;
         d.quality = setup.get_quality() as usize;
         d.capture = setup.get_capture() as usize;
         d.follow = setup.get_follow();
-        d.length = setup.get_length() as usize;
         d.push_to_talk = setup.get_push_to_talk();
         d.sort = setup.get_sort();
         d.sound = setup.get_sound();
         d.explorer = setup.get_explorer();
         d.startup = setup.get_startup();
+        let first = !self.settings.borrow().setup_completed;
         d.apply(&mut self.settings.borrow_mut());
         let (startup, explorer) = (d.startup, d.explorer);
         if self.save() {
@@ -494,7 +570,7 @@ impl App {
             self.show_prefs();
             self.find_clips();
             self.apply_to_recorder();
-            self.toast(Kind::Done, "You're all set", "SMC is ready to record");
+            self.play_intro(first);
         }
     }
 
@@ -503,7 +579,32 @@ impl App {
     fn connect(&self) {
         // The callbacks look the app up instead of holding it, so no reference cycle keeps it alive.
         let setup = self.ui.global::<Setup>();
-        setup.on_pick_theme(|i| with_app(|a| a.show_theme(i as usize)));
+        self.connect_start();
+        setup.on_pick_theme(|i| {
+            with_app(|a| {
+                a.show_theme(i as usize);
+                a.ui.global::<Setup>().set_look_used(-1);
+                a.blur_behind();
+                a.blur_soon(); // some colours need a moment to change
+            })
+        });
+        setup.on_switch_replay(|i| {
+            with_app(|a| {
+                let mut d = a.draft.borrow_mut();
+                if !d.switch_slot(i as usize) {
+                    a.toast(Kind::Info, "One button must stay on", "");
+                }
+                a.show_replays(&d);
+            })
+        });
+        setup.on_replay_time(|i, q| {
+            with_app(|a| {
+                let mut d = a.draft.borrow_mut();
+                d.slots[i as usize].seconds = prefs::QUICK[q as usize];
+                d.slots[i as usize].enabled = true;
+                a.show_replays(&d);
+            })
+        });
         setup.on_record(|i| with_app(|a| a.record_shortcut(i as usize)));
         setup.on_clear(|i| with_app(|a| a.set_shortcut(i as usize, "")));
         setup.on_stop_recording(|| with_app(|a| a.stop_recording()));
@@ -522,8 +623,10 @@ impl App {
                 let opened = smc_win::folder::pick(&a.draft.borrow().folder, |picked| {
                     on_ui(move |a| {
                         a.dialog_open(false);
-                        if let Some(dir) = picked {
-                            a.set_clips_folder(dir);
+                        match picked {
+                            Ok(Some(dir)) => a.set_clips_folder(not_the_drive(dir)),
+                            Ok(None) => {}
+                            Err(e) => a.toast(Kind::Problem, "This folder can not be used", &e.message()),
                         }
                     });
                 });
@@ -545,6 +648,7 @@ impl App {
         self.ui.on_go(|page| {
             with_app(|a| {
                 a.stop_recording();
+                a.close_studio();
                 a.show_usage();
                 if page == 2 {
                     a.find_clouds();
@@ -553,9 +657,10 @@ impl App {
                 if watching {
                     a.stop_watching();
                 }
-                let bin = a.ui.global::<Deleted>().get_open();
-                if bin {
+                let (bin, bring) = (a.ui.global::<Deleted>().get_open(), a.ui.global::<Bring>().get_open());
+                if bin || bring {
                     a.open_deleted(false);
+                    a.open_bring(false);
                     if page == 0 {
                         return; // back to the clips
                     }
@@ -569,6 +674,7 @@ impl App {
         self.ui.on_close_window(|| with_app(|a| a.close_window()));
         self.ui.on_switch_mic(|| with_app(|a| a.switch_mic()));
         self.connect_gallery();
+        self.connect_shots();
         self.connect_player();
         self.connect_recording();
         self.connect_prefs();
@@ -576,12 +682,12 @@ impl App {
         self.connect_sharing();
         self.connect_updates();
         self.connect_deleted();
+        self.connect_lists();
+        self.connect_bring();
         self.connect_feedback();
-    }
-
-    pub(crate) fn open_clips_folder(&self) {
-        let dir = PathBuf::from(&self.settings.borrow().clips_dir);
-        self.open_in_explorer(&dir);
+        self.connect_studio();
+        self.connect_community();
+        self.connect_phone();
     }
 
     fn open_in_explorer(&self, dir: &Path) {

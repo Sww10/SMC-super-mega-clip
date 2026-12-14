@@ -1,0 +1,12 @@
+name = "smc"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+preview_urls = false
+
+[triggers]
+crons = ["17 3 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "smc"
+database_id = "local"

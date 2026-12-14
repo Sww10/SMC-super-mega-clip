@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, TimerMode};
-use smc_core::theme::{by_id, Rgb};
+use smc_core::theme::Rgb;
 use smc_recorder::options::MIC_TRACK;
 use smc_recorder::{Event, Options, Phase, Recorder, State};
 use smc_win::notice::{Message, Notices};
@@ -59,6 +59,11 @@ fn menu(recording: bool) -> Vec<MenuItem> {
 
 /// How long a message with a button stays, in ms, and how long the shortcut goes to its clip.
 const CLIP_NOTICE: u32 = 6500;
+/// How long after its start a game is told about, how long that stays, in ms, and after how long a game that was left
+/// counts as started again.
+const GREET_AFTER: Duration = Duration::from_secs(3);
+const GREETING: u32 = 9000;
+const AGAIN: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_millis(7200);
 
 impl App {
@@ -69,7 +74,8 @@ impl App {
             Err(e) => self.toast(Kind::Problem, "Messages over games do not work", &e.to_string()),
         }
         let icon = self.data.join("smc.ico");
-        if !icon.exists() {
+        // Also when an update brought another one.
+        if !std::fs::read(&icon).is_ok_and(|old| old == ICON) {
             let _ = std::fs::create_dir_all(&self.data).and_then(|()| std::fs::write(&icon, ICON));
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -84,10 +90,14 @@ impl App {
             }
             Err(e) => self.toast(Kind::Problem, "No tray icon", &e.to_string()),
         }
+        self.offer_for_videos();
         self.show_usage();
         self.usage.start();
         self.tell_about_crash();
         self.start_updates();
+        self.start_answers();
+        self.start_community();
+        self.wait_for_phone();
         self.count_days();
         self.show_prefs();
         if self.settings.borrow().setup_completed {
@@ -113,6 +123,15 @@ impl App {
         match &*self.capture.borrow() {
             Some(r) => f(r),
             None => self.tell(Kind::Problem, "The recorder is off", "Finish Welcome Setup first"),
+        }
+    }
+
+    /// A button on the phone.
+    pub(crate) fn do_for_phone(&self, what: &str) {
+        match what {
+            "replay" => self.with_recorder(Recorder::save),
+            "record" => self.with_recorder(Recorder::toggle_record),
+            _ => self.shoot(false, self.ui.get_st_game().into()),
         }
     }
 
@@ -193,6 +212,10 @@ impl App {
                 let on = self.settings.borrow().follow_mouse_monitor;
                 self.tell(Kind::Info, if on { "Following the mouse" } else { "Main screen only" }, if on { "The screen the mouse is on is recorded" } else { "The mouse is not followed" });
             }
+            Event::Shoot { area, game } => self.shoot(area, game),
+            Event::OpenLastShot => self.with_last_shot(|a, s| a.open_shot(&s.path)),
+            Event::DrawOnLastShot => self.with_last_shot(App::draw_on),
+            Event::LastToPhone => self.last_to_phone(),
             Event::Problem(p) => self.tell(Kind::Problem, "SMC", &p),
             // Right after "Clip saved" the shortcut goes to that clip.
             Event::Open if !self.ui.window().is_visible() && self.fresh_notice() => self.open_from_notice(),
@@ -208,6 +231,50 @@ impl App {
         }
     }
 
+    /// A game started: the keys that matter most, for those who do not know them yet. Not again while somebody
+    /// only looks at something else for a moment.
+    fn greet(&self, game: &str, ready: bool) {
+        let old = self.ui.get_st_game();
+        if !ready || (game.is_empty() && old.is_empty()) {
+            return;
+        }
+        let mut seen = self.greeted.borrow_mut();
+        if old != game && !old.is_empty() {
+            seen.insert(old.into(), Instant::now());
+        }
+        if game.is_empty() || seen.get(game).is_some_and(|t| t.elapsed() < AGAIN) {
+            return;
+        }
+        seen.insert(game.into(), Instant::now());
+        let game = game.to_string();
+        // The game shows its window first.
+        slint::Timer::single_shot(GREET_AFTER, move || {
+            with_app(|a| {
+                if a.ui.get_st_game() == game.as_str() && a.settings.borrow().game_hello {
+                    a.show_game_keys(&game);
+                }
+            })
+        });
+    }
+
+    fn show_game_keys(&self, game: &str) {
+        let s = self.settings.borrow();
+        let c = s.core_config();
+        let replay = self.ui.get_replay_on();
+        let main = c.slots.iter().find(|x| x.primary && x.enabled).or(c.slots.iter().find(|x| x.enabled));
+        let save = main.map(|x| (x.hotkey.as_str(), format!("Save the last {}", length_name(x.seconds)))).filter(|_| replay);
+        let all = [
+            save.unwrap_or((&s.hotkey_replay_toggle, "Start instant replay".into())),
+            (&s.hotkey_record, "Start / stop recording".into()),
+            (&s.hotkey_shot, "Screenshot".into()),
+            (&s.hotkey_overlay, "Open SMC".into()),
+        ];
+        let keys: Vec<(String, String)> = all.into_iter().map(|(k, what)| (shown(k), what)).filter(|k| !k.0.is_empty()).collect();
+        let text = if replay { "SMC is ready  ·  instant replay is on" } else { "SMC is ready  ·  instant replay is off" };
+        self.notify(Message { keys, millis: GREETING, ..self.message(Kind::Info, game, text, None) });
+        self.notice_clip.take();
+    }
+
     fn show_recorder(&self, s: &State) {
         let (phase, text) = match &s.phase {
             Phase::Starting => (1, "This takes a few seconds"),
@@ -218,10 +285,14 @@ impl App {
         self.ui.set_rec_text(text.into());
         self.ui.set_recording(s.recording.is_some());
         self.ui.set_replay_on(s.replay);
+        self.greet(s.game.as_deref().unwrap_or_default(), s.phase == Phase::Ready);
         self.ui.set_st_game(s.game.as_deref().unwrap_or_default().into());
         self.recording_since.set(s.recording);
         self.usage.set_recording(s.recording.is_some());
-        if self.prefs.talking.replace(s.talking) != s.talking && self.ui.window().is_visible() {
+        self.phone_recording(s.recording.is_some());
+        let own = (s.own, s.why_not_own.clone().unwrap_or_else(|| s.how.clone()));
+        let other = self.prefs.own.replace(own.clone()) != own;
+        if (self.prefs.talking.replace(s.talking) != s.talking || other) && self.ui.window().is_visible() {
             self.show_prefs();
         }
         self.show_time();
@@ -277,8 +348,15 @@ impl App {
         }
     }
 
-    /// With a button that opens `clip`.
-    fn tell_about(&self, kind: Kind, title: &str, text: &str, clip: Option<&Path>) {
+    pub(crate) fn picture_for_shot(&self, shot: &Path, thumb: PathBuf) {
+        let mine = self.notice_clip.borrow().as_ref().is_some_and(|c| c.0 == shot);
+        if let (true, Some(n)) = (mine && self.fresh_notice(), &*self.notices.borrow()) {
+            n.picture(thumb);
+        }
+    }
+
+    /// With a button that opens `clip`, or a screenshot.
+    pub(crate) fn tell_about(&self, kind: Kind, title: &str, text: &str, clip: Option<&Path>) {
         let here = smc_win::apps::foreground().is_some_and(|w| w.pid == std::process::id());
         // In full screen the clip would cover it.
         if here && self.ui.window().is_visible() && self.p().get_mode() == 0 {
@@ -292,12 +370,23 @@ impl App {
         if !s.toast_notifications && kind != Kind::Problem {
             return;
         }
+        drop(s);
+        self.notice_clip.replace(clip.map(|c| (c.to_path_buf(), Instant::now())));
+        self.notify(self.message(kind, title, text, clip));
+    }
+
+    fn notify(&self, m: Message) {
         if let Some(n) = &*self.notices.borrow() {
-            let p = by_id(&s.theme_id);
-            let rgb = |Rgb(r, g, b): Rgb| (r, g, b);
-            self.notice_clip.replace(clip.map(|c| (c.to_path_buf(), Instant::now())));
-            let keys = shown(&s.hotkey_overlay);
-            n.show(Message {
+            n.show(m);
+        }
+    }
+
+    /// In the colours of the theme.
+    fn message(&self, kind: Kind, title: &str, text: &str, clip: Option<&Path>) -> Message {
+        let p = self.look();
+        let rgb = |Rgb(r, g, b): Rgb| (r, g, b);
+        let keys = shown(&self.settings.borrow().hotkey_overlay);
+        Message {
                 title: title.into(),
                 text: text.into(),
                 hint: if clip.is_some() && !keys.is_empty() { format!("{keys} opens it too") } else { String::new() },
@@ -316,7 +405,7 @@ impl App {
                 foreground: rgb(p.text_primary),
                 muted: rgb(p.text_secondary),
                 millis: if clip.is_some() { CLIP_NOTICE } else if kind == Kind::Problem { 5000 } else { 2600 },
-            });
+                keys: vec![],
         }
     }
 }

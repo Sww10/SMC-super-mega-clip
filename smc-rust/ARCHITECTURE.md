@@ -52,7 +52,10 @@ smc-rust/
     smc-store   settings.json: lossless Python-compatible read/write, migration, atomic save         [DONE, 9 tests]
     smc-player  plays a clip in a child window with Media Foundation + D3D11, mixes all sound tracks live  [DONE, 3 tests + example `play`]
     smc-share   uploads for a link, Discord webhook, copies into a cloud folder  [DONE, 6 tests + 1 opt-in against the real services]
-    smc-recorder runs OBS + shortcuts + game detection + clip finishing, without a window  [DONE, 7 tests + 1 opt-in]
+    smc-recorder runs the recorder (ours or OBS) + shortcuts + game detection + clip finishing, without a window  [DONE, 7 tests + 2 opt-in]
+    smc-engine  SMC's own recorder: one monitor with the mouse, four tracks of sound, the encoder of any card, replay on the disk (see 5)  [the main recorder since 3.1; examples `trial`, `flash`]
+    smc-draw    drawing on a picture: pens, arrows, words, hidden parts, undo, strokes that become perfect shapes. Knows no window  [DONE, 10 tests]
+    smc-phone   the small web server a phone in the same Wi-Fi gets clips from, its page, and the code for the camera. Knows no window  [DONE, 5 tests]
     smc-ui      the window (see 4)   [sidebar, gallery, Welcome Setup DONE, 8 tests]
     smc-app     binary: wires everything, single instance, updater, crash log
 ```
@@ -99,8 +102,9 @@ gallery of M5 uses 13 MB with it.
 
 ## 5. Engines
 
-**Recording** stays on OBS (embedded, headless, websocket v5): it is the best capture path on
-Windows (Game Capture, NVENC, WASAPI). We keep it, wrapped by `smc-obs`.
+**Recording** is done by our own engine (`smc-engine`) since 3.1. OBS (embedded, headless, websocket v5, wrapped by
+`smc-obs`) is still in the package: it takes over if our engine fails within its first minute, or if the user turns ours
+off. It goes once users have proven that it is not needed.
 
 **Audio** keeps the native plugin (4 tracks: Game, Discord, Mic, Other; per-process loopback).
 The control file protocol is unchanged (`mic=default|off|<endpoint id>`), so the existing DLL
@@ -110,7 +114,66 @@ keeps working and can be replaced by a Rust plugin later.
 (record rolling 1-2 s `.ts`/fMP4 segments to disk, keep N, concatenate the last X on demand)
 makes a save a cheap stream-copy concat of the last X seconds, exact to the keyframe, with no big
 RAM buffer. This is the single biggest performance win available; it needs a prototype and a
-disk-wear budget before it replaces OBS's buffer.
+disk-wear budget before it replaces OBS's buffer. Measured 2026-12-13: with a 20 minute button at 18 Mbit/s, obs64 had
+3.0 GB of memory, 2.7 GB of which is that buffer.
+
+**Own engine, stage 1 (prototype, `smc-engine`).** Desktop Duplication -> video processor (scale, BT.709 NV12) -> NVENC
+through `nvEncodeAPI64.dll` itself (`nv.rs` is made by bindgen from the 12.1 header), everything on the card. Every step of
+one clock gives a picture, so the number of a picture is its time; the sound is one line of samples on the same clock, with
+silence filled in. Both go into 10 s files (`ring.rs`), old ones are deleted; a save feeds the files to ffmpeg (video copied,
+sound to AAC). Measured 2026-12-13 on an RTX 4070 SUPER, desktop, 1080p60 at 18 Mbit/s, beside the running obs64:
+
+| | obs64 | smc-engine |
+|---|---|---|
+| private memory | 3186 MB | 167 MB |
+| processor, of one core | 27.5 % | 1.5 % |
+| 3D part of the card | 16.2 % | 0.4 % |
+| encoder of the card | 21.4 % | 21.4 % |
+
+Saving 60 s took 0.28 s. A flash and a beep were 6 ms apart, the same through the whole clip. OBS does more at that time (four
+tracks, microphone, scene), so the comparison flatters the model a little.
+The replay writes about 8 GB an hour to the disk at 18 Mbit/s, and 2.8 GB of sound (four tracks, not compressed before a save).
+
+**Stage 2 (four tracks, microphone, mouse).** `programs.rs` decides who is on which track, by the rules of the OBS plugin;
+`sound.rs` has a thread for every program (process loopback) and the microphone; `mix.rs` adds every packet at the moment it
+was heard, so silence, late starts and several programs need no care, and writes what is older than 150 ms. All tracks are in
+one line of eight channels on the disk; the save makes four named tracks of it. `hear` changes game, microphone and loudness
+at once (push-to-talk is muting track 3). The mouse is drawn on the card (`pointer.rs`, shaders made by `fxc`, see
+`pointer.hlsl`). After the PC slept the engine ends with `Paused` and a new one has to be started.
+Checked 2026-12-13 with test tones: game, Discord and another program each only on their own track; a flash and a beep 14 ms
+apart; a program that becomes the game changes its track without a gap; the pointer is where it should be; 191 MB, 4 % of one
+core, 60 s with four tracks saved in 0.45 s. Not checked: a real voice (the microphone of this PC was silent, also for
+ffmpeg), a real game, full screen of its own. Not there: noise suppression, HEVC and AV1, HDR, AMD and Intel.
+
+**Stage 3 (inside SMC).** Settings > Recording > Engine (`own_engine`). The
+worker of `smc-recorder` either talks to OBS or owns our engine (`own.rs`); the app sees the same states and events, plus
+`State::own`, `how` and `why_not_own`, which the settings page shows. OBS does it after our engine failed within its first
+minute (until a setting changes).
+* A save only notes which files it needs (`Engine::take`); the thread that finishes clips writes them. `Ring` deletes nothing
+  that somebody still reads, and everything when it ends. The replay lies in `replay/` of the data folder; leftovers of a
+  crash go at the next start.
+* A recording (`write.rs`) reads the replay while it grows and gives it to one ffmpeg, pictures through stdin and sound
+  through a named pipe, so a slow disk never holds up the pictures. Lessons about ffmpeg: raw pictures without a time make it
+  hold back everything until the end (`-use_wallclock_as_timestamps`, then `setts` for the exact time); without `delay_moov`
+  the sound of a fragmented file is 21 ms late. The file is fragmented while it grows and an ordinary one at the end.
+* With instant replay off nothing runs until a recording starts.
+* The engine can go on with another monitor without a gap in the replay: the one with the mouse, or the one with the game.
+* Push-to-talk: the louder of now and 150 ms ago counts, so the end of a word is not swallowed.
+Checked 2026-12-13 (RTX 4070 SUPER, two monitors): `tests/real.rs` with our engine (two lengths at once during a recording,
+changed quality, quitting while it records), switching between both in the settings while SMC runs, the second monitor and
+back, sound and picture of a recording as far apart as in a replay, ffmpeg killed in the middle: the file plays to its last
+second. Ready after 0.2 s. Not checked: a real game, a real voice, push-to-talk by hand, a card under full load.
+
+**Stage 4 (every card, every encoder; on for everybody).** `encode.rs` goes down a list until something gives a picture:
+NVENC itself -> the encoder Windows knows (Media Foundation, `windows_way.rs`; AMD and Intel) -> ffmpeg with `_amf` / `_qsv`
+/ `_nvenc` by the maker of the card (`soft.rs`) -> the same with H.264 -> x264 on the processor. Each way makes a short trial
+run first, so a driver that only says it can is skipped. H.264, HEVC and AV1.
+* Media Foundation on NVIDIA wants its result taken before it asks for more, so `send` puts finished pictures aside.
+* Game Only hides everything else (`View`): the window of the game is cut out, and without a game the picture is black. A
+  disabled stream of the video processor crashed the driver, so black is a sheet that is drawn.
+* Noise reduction is RNNoise (`nnnoiseless`, 10 ms at 48 kHz). Upright monitors are turned on the card.
+Measured 2026-12-13 (1080p60, 18 Mbit/s): 5-12 % of one core and 106-150 MB through the card, about 20 % and 300-350 MB
+through ffmpeg, about 90 % with x264. Not checked: AMD and Intel cards, an upright monitor, a real voice.
 
 ## 6. Roadmap
 
@@ -237,7 +300,7 @@ disk-wear budget before it replaces OBS's buffer.
    right click on a clip) counts more. Files are never moved. `Library.last` is the card of the clip watched last.
    The wheel moves every page through `Glider` (`widgets.slint`): Slint's own glide starts from a standstill at each turn.
 
-   **Beta 11.** `smc-win/bin.rs` reads Windows' Recycle Bin (`$I` / `$R` files); the page "Deleted" shows only clips of
+   **Beta 11.** `smc-win/bin.rs` reads Windows' Recycle Bin (`$I` / `$R` files); the page "Bin" shows only clips of
    the folders SMC knows. A message can carry an action (`Press::Open`, `Press::Undo`).
    `feedback.rs`: reports and the one-time rating go to a Discord webhook. `release.py` reads it from
    `C:/smc_build/reports.txt` and puts it scrambled into the program. It is not secret from somebody determined: if it
@@ -246,6 +309,46 @@ disk-wear budget before it replaces OBS's buffer.
    **3.0.1.** Clips of other recorders (Medal: HEVC or AV1) need decoders that many PCs lack. When Windows can not open
    a clip, `smc-player/pipe.rs` takes the pictures from the bundled FFmpeg (at most 1440p60, one process per jump); the
    sound still comes from Windows. `SMC_PLAY_WITH_FFMPEG=1` forces this way in a debug build.
+
+   **3.1 (beta).** *Screenshots.* `smc-win/capture.rs` copies one picture of a monitor with Desktop Duplication (GDI if
+   that fails); `smc-media/shots.rs` names and finds the files (`Screenshots\<game>\` in the clips folder);
+   `smc-ui/pick.rs` has the window to choose a part (`PickWindow`), which shows the picture taken when the
+   key was pressed and takes nothing before the user confirms. The clipboard gets the picture before the file is written.
+   The page is laid out like a photo library: rows of one height that fill the width (`fill`), a title for every day, albums
+   for games, favorites, several at once. It is the second half of the Gallery (`GalleryHead`): both halves have the same two rows, and nothing on their left
+   side changes its place. The viewer grows out of the tile and goes back into it (a tile says where it is while its picture is open); pulled
+   down it closes, pulled aside the neighbour comes along (`slide`; five pictures around it are read ahead), the wheel and a double click look closer, and only then the whole file is read.
+   *Drawing.* `smc-draw` keeps the picture as it was and a list of marks over it. A line is drawn from the distance of every
+   point to it, kept for each square of 256 points: so it may cross itself without getting darker, and only new pieces are
+   computed while the hand moves. The window shows the squares, and gets new ones only where something changed. A hand that
+   rests 0.85 s asks `shape.rs` what it drew. Words are written by Windows (GDI+), because Arabic has to be joined.
+   A saved picture opens in the same window, standing on an empty monitor; what comes out is a new file.
+   `lift` takes marks out of the picture, `pull` shows them moved, turned or grown, `keep` puts them back in their old places.
+   *First start.* `start.rs`: a picture of the window, out of focus, lies behind Welcome Setup (`take_snapshot`, the setup
+   hidden for that moment); `Intro` hangs on one clock (`t`); in the tour, `TourSpot` inside a button says where it is.
+   *Themes.* `theme.rs` makes them from three recipes: `neon`, `night`, `day`. Light ones need `Theme.warn`, `good` and
+   `shadow` instead of fixed colours; what lies on a picture stays dark in every theme.
+   Own themes (`studio.rs`, `studio.slint`) are kept as `id|code` in the settings; a code is one line of text
+   (`Palette::code`, "SMC1;..."). All of SMC is painted with the draft while it is made. A suggestion goes to Discord
+   (`feedback.rs`), and the developer puts its line into `themes.txt` of the repository, which every SMC reads twice a day
+   and keeps beside the settings. `SMC_THEMES=<file>` tries it out. The page may run through five colours: `Backdrop`
+   shows a piece of it where something has to be hidden.
+   *To the phone.* `smc-phone` serves one page on port 47010 (up to 47013) with a random key in its address; only what was
+   offered can be fetched. It is plain HTTP inside the house, because no browser trusts a certificate we could make; so it
+   only runs while something is sent and ten minutes after, unless the user wants it always. The first time, one firewall
+   rule (local network only) is made with administrator rights. `Tools::for_phone` copies H.264 and HEVC with one mixed
+   sound track, and converts the rest. Windows can not take part in AirDrop, and a web page can not write into the Photos of
+   an iPhone: there the last step is Share, Save Video. `SHORTCUT` in `phone.rs` is the place for an iOS shortcut that does
+   it in one tap. `SMC_PHONE_LOCAL=1` keeps a debug build on this PC, so that Windows asks nothing.
+   *Answers.* `answers.rs`: a webhook can only be written to, so the developer answers in `replies.txt` of the repository, below
+   the number of the report (40 random bits, only in the Discord card). SMC reads the whole file every two hours, only
+   while a report is younger than 60 days. The file is public. `SMC_ANSWERS=<file>` tries it out.
+   While a clip is open, the key saves the clip's own picture. `SMC_KEEP_CLIPBOARD=1` keeps a debug build away from the
+   clipboard. *Open with.* Every installed copy offers itself there (`ExplorerMenu::offer`); the setting only adds the entry
+   in the menu itself. *Games' own videos.* `smc-media/programs.rs` knows the folder of a game or
+   program by what is in it (a program file beside its libraries or data, marks of the shops), and neither "Find clips" nor a
+   folder that was added goes into it; `sort_out_games` takes such folders out of the Gallery once. *Drives.* "Find clips" searches all drives side by side, each with its own time limit, and starts
+   with the user's real Videos folder (it may lie on another drive). Folders that are links to another drive are followed.
 
    `python.rs` replaces the Python version: it keeps clip folders and favorites, deletes only files it knows by name, and
    does nothing in a beta. `zip_url` in the manifest is empty, so the Python updater takes the installer (it starts SMC
@@ -259,6 +362,125 @@ disk-wear budget before it replaces OBS's buffer.
 (MSVC) and FFmpeg 9.1: the exact-cut tests ran against real ffmpeg, and the `share_mode(0)` lock
 check was tested against files held open for writing.
 
+   **3.1.0-beta.6.**
+
+   *Readable words.* `Palette::legible()` gives every ink for the ground it stands on (`accent-ink`, `soft-ink`, `second-ink`,
+   `panel-ink` in `theme.slint`), so a theme can not hide a word. Whoever makes an element uses these, never `accent` for
+   words. The sidebar may run through several colours (`side`, `side_angle`). Themes that left the program: `after()`.
+
+   *Community (`community.rs`, `cloud.rs`, `../cloud`).* A Cloudflare Worker with a D1 database keeps the themes people share,
+   their ratings, and the letters to the developer; `cloud/README.md` has its addresses. (Until beta.6 suggestions waited
+   for the developer.) Discord buttons open a page of the server; a link is signed (HMAC) and opening it changes nothing. One vote for a
+   person (a random number), not for one's own theme, at most four from one address. The program knows only the address
+   of the server (`SMC_CLOUD`, from `C:/smc_build/cloud.txt`), then not the webhook. Without a server: webhook or GitHub for
+   letters, `themes.txt` and `replies.txt` for the rest, and no ratings. Taken themes lie in the settings (`taken_themes`).
+
+   *Straight into an app on the phone (`smc-phone/app.rs`).* ES File Explorer's WiFi Transfer is GCDWebUploader: `GET /` has
+   "fileupload" in it, `POST /upload` takes `path` and `files[]`. SMC knocks at the last address, then at ports 5050, 80 and
+   8080 of the home network, only after the user asked to send something. Checked against an imitation, not against a phone.
+
+   *Gallery.* `lists.rs` (names and paths in the settings), `bring.rs` (finds clips in the usual places; they stay where they
+   are), the Bin with choosing, and `delete_forever`. `App::covered()` says whether something lies over the page: the video
+   is a window of its own and has to hide then.
+
+   *A trial build leaves Windows alone* (`FOR_TRYING` in `system.rs`): it once took the place of the installed SMC in autostart.
+
+   **3.1.0-beta.7.**
+
+   *SMC's own page on the phone (`smc-phone`, `page.html`).* The first way now; the other app is the second (`phone_other`).
+   After the first yes the key stays and the server is always there (`phone_stays`). The page asks `list?on=1` about once a
+   second, so `Server::here` knows whether somebody looks: then a click on Phone sends without opening anything. The server
+   counts what it sent, and the page starts one download after the other. `clips` and `want/<id>` let the phone take a clip,
+   `put/<name>` lets it bring videos and pictures (nothing else, 20 GB at most, `.part` until whole, a name that can not
+   leave the folder). The page moves to `<pc>.local` if the phone finds it, so a new number from the router does no harm.
+   Checked with Edge as an iPhone (look, take, download, bring); not with a real one. Saving into Photos stays Share, Save Video.
+
+   *Statistics.* `smc-core/stats.rs` also keeps hours, a story of spans, the longest sitting and breaks; older days have only
+   sums. `report.rs` makes the words and the week card, `usage.rs` the page. The week begins on Sunday. Storage is gone from it.
+
+   *Opening (`dock.rs`).* The window glides in from the edge while it fades in (`screen::fade_to`, cloaked until the first
+   step), the lines of the sidebar follow (`Arrive`), pages come up (`Enter`). `hide_window` stays immediate for everything
+   that needs the screen; only the user's own closing is animated. Off when Windows animations are off.
+
+   *Community.* Publishing is at once, the developer can hide a theme from Discord; the same id from the same voter changes
+   it. `shared_themes` remembers which own theme is which on the server. The setup shows them too.
+
+   *Bin.* Only real clips: `.ts` is told from TypeScript by its content (`library::is_clip`).
+
+   *Logo.* `assets/smc.svg`; `smc.ico`, `smc.png` and the phone's `icon.png` are made from it. Up to 40 pixels a plainer drawing.
+
+   **3.1.0-beta.8.**
+
+   *The page of the phone, new (`page.html`).* Three tabs: clips, screenshots, link. `library` gives everything at once
+   (lists, games, stars), `news?v=N` waits up to 8 s until something is newer than N, so both sides know at once and nobody
+   asks every second. `view/<id>` of a library clip waits until its copy for the phone is made (H.264/HEVC is copied, not
+   encoded), so a tap plays: 0.76 s in Edge. Nothing downloads by itself any more. `star`, `list`, `delete` (bin only), `do`
+   (replay, record, shot) are the buttons of the program. At most six copies are kept.
+
+   *Phone link (`link.slint`, `phone.rs`).* Texts, links and files, both ways, in one feed; `text` from the phone goes to the
+   clipboard of the PC at once. The other way the page shows what was copied here and one tap takes it: only if
+   `phone_clip` is on (off at first), and never what password programs mark as secret. A browser may not read or write the
+   clipboard without a tap, and iOS allows the new clipboard calls only over HTTPS. Files that are neither video nor
+   picture go to Downloads/From my phone with the mark of the internet, so Windows warns before it runs one.
+
+   *Opening.* See 3.1.0-beta.9.
+
+   *Server.* The worker is live; `packaging/release.py` bakes its address in (`SMC_CLOUD`). Beta.8 itself was built without it: the address had the name of the Windows user in it, and the script refuses that. Webhook addresses are checked
+   without what stands after `?`.
+
+   Checked with Edge as an iPhone: lists, star, play, save, pictures, text, files, a clip sent from the PC. Not checked: a
+   real iPhone, a real second monitor, a gallery of hundreds of clips on a phone.
+
+   **3.1.0-beta.9.**
+
+   *Opening.* The window fades in where it stands (0.22 s) and its lines settle by 14 px. Nothing travels over the screen:
+   the gleam and the window that opened by its width are gone, the user disliked both.
+
+   *Pictures of any kind.* `added_pictures` and `picture_folders` in the settings; the files stay where they are. A picture
+   opened in Explorer is a guest (`Page::guests`): the others of its folder are left and right of it, "Add to SMC" keeps it.
+   png, jpg, jfif, webp, bmp. `Picture::open` turns a photo as the camera was held, and leaves what GDI+ does not know to
+   WIC; `shots.rs` reads the same turn for the shape. `explorer.rs::offer_pictures` + `announce` put SMC under Default apps;
+   only the user can choose it there, so the button opens that page. No .gif: only its first picture would be seen.
+
+   *Paste.* `paste/<name>` is like `put/<name>`, and the PC has the file in its clipboard afterwards. The box of the page is
+   a `contenteditable`, as iOS pastes pictures nowhere else. On the PC Ctrl+V is caught before the line for texts
+   (`capture-key-pressed`); a picture without a file comes as PNG or DIB (`files::paste_picture`).
+
+   *Into Photos.* Safari puts downloads into Files; `navigator.share` needs HTTPS. So Save starts the shortcut "SMC Save"
+   (Get Contents of URL, Save to Photo Album), which the user makes once; the page explains it. With an iCloud link to that
+   shortcut in `SHORTCUT` (`phone.rs`) it becomes one tap on "Add".
+
+   *Logo.* Edge to edge and without the bright line; `smc-small.png` (plainer, 96 px) is for the sidebar.
+
+   Checked with Edge as an iPhone: landscape in two sizes, pasted pictures and texts, the sheets for Photos; in the program:
+   turned jpg, webp, adding, the opening. Not checked: the shortcut and pasting on a real iPhone, Ctrl+V of a picture on the
+   PC in the running program (only its parts), the page Default apps.
+
+   **3.1.0-beta.10.**
+   *Keys when a game starts.* `recording.rs::greet` sees the game change in the state of the recorder, waits three seconds
+   and shows a notice with `Message::keys` (`notice.rs`: rows below the words, each with its keys). A game that was left for
+   less than 20 minutes is not greeted again. `game_hello` switches it off.
+
+   *Pictures of this PC.* `find_pictures` (off at first): `shots.rs::look_through` reads Pictures, Screenshots, Downloads,
+   Desktop and Videos\Captures, leaves out programs (`programs.rs`), small ones and those that are only in the cloud
+   (reading them would download them), and calls all of them "Desktop". `smc-win/watch.rs` waits for new file names in every
+   folder of the page, so nothing is asked again and again. Sizes are read once for each file (`size_once`). The page asks
+   the disk for no small picture any more (`Page::made`), and a newer search ends an older one.
+
+   *By game.* SMC's own folder comes first in `scan`: added by hand, it took the names of the games away.
+
+   *Deleting.* One way out for both kinds of deleting (`shots_gone`): the next picture, or the page after the last guest.
+
+   *Themes.* Five for each person, counted by the server and, before sending, by the app. Removing asks first, and stands
+   on the card in the list too, as the theme itself may be deleted here already.
+
+   *Phone page with a mouse.* `strip()`: dragging, wheel, arrows, also from right to left. "All" clears the game as well.
+
+   *Settings.* A tab for pictures; the numbers of the tabs after it moved by one. New shortcuts without keys at first: last
+   picture, draw on it, newest clip or picture to the phone.
+
+   Checked in the running program and with Edge at the size of a PC. Not checked: the greeting inside a real game.
+
 ## 7. Quality gates
 
 * `cargo test` and `cargo clippy -- -D warnings` clean on every change.
@@ -269,3 +491,35 @@ check was tested against files held open for writing.
 
 * Player: libmpv (embed, scriptable, great decode) vs. continuing to embed MPC-HC.
 * Whether `smc-obs` talks to OBS through `obws` (crate) or a small purpose-built client.
+
+   **3.1.0-beta.11.**
+   *Closed games.* `playing.rs` kept a closed game as `game()` for the 180 s in which a clip still gets its name. Now these
+   are two things: `game()` ends with the next look (2 s) after the process is gone, or after 6 s without any window
+   (`apps::has_window`; some games stay behind without one), and only `clip_name()` remembers. A game that was left is
+   greeted again after 10 s. With Game Only nothing is seen while no game is in front; that is meant so.
+
+   *Card with the keys.* A notice with `Message::keys` is wide, stands at the top in the middle and fades in: every shortcut
+   as keys, the last one in the accent colour, what it does below. Discord shows its messages at the top right, over the old
+   place. Every notice also goes to the front again each 0.4 s while it is there.
+
+   *Community.* "super color" is gone from `themes.txt`, the schema and the server: nobody's app owned it, so nobody could
+   take it back. The list may be empty.
+
+   *Security, read through.* Phone page: off until wanted, 60 random bits in its address, no names from outside used as paths,
+   uploads marked as from the internet, links only http(s). It is plain HTTP: who can listen in the same network can read along.
+   Updates: https and SHA-256, but the hash comes from the same GitHub account as the file, and nothing is signed.
+
+   **3.1.0-beta.12.**
+   *White bar in full screen.* winit gives every window `WS_CAPTION` and covers it, and sets it again with every change. The
+   window of the buttons has no frame of Windows 11 (`float`), so Windows painted the old title bar into it on some PCs.
+   `screen.rs::bare` is a subclass that refuses that style and the painting. Made to appear on purpose with the old code, gone
+   with the new one.
+
+   *Card with the keys.* Top right again, where the user wants it: sign, game, the shortcut for the replay big and in the
+   accent colour, three others below, keys at the right edge. Against Discord's messages there is only going to the front.
+
+   *Print Screen and Win + Shift + S* (`windows_shots`, on at first; Settings, Pictures). `smc-win/snip.rs`: Windows does not
+   let anybody register Win + Shift + S, so this is a keyboard hook, only while it is switched on. It swallows these two,
+   passes all others on, and is gone while the user records a shortcut. A combination given to something else stays there.
+
+   *License.* GPL-3.0-only (before: only "MIT" in Cargo.toml and no file), because the audio plugin is linked to OBS.

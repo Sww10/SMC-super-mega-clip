@@ -16,7 +16,7 @@ component Round inherits Rectangle {
 
 // The buttons over the picture in full screen. Everything in the colour of the background is a hole.
 export component BarWindow inherits Window {
-    title: "SMC controls"; no-frame: true; always-on-top: true; background: #010203;
+    title: ""; no-frame: true; always-on-top: true; background: #010203;
     preferred-width: 1280px; preferred-height: 118px; min-width: 200px; min-height: 60px;
     default-font-family: "Segoe UI";
     property <float> part: clamp(Player.position / max(0.1, Player.duration), 0, 1);
@@ -53,7 +53,7 @@ export component BarWindow inherits Window {
             VerticalLayout { alignment: center; Slider { width: 110px; value: Player.volume; dim: Player.muted; moved(v) => { Player.set-volume(v); } } }
             Text { text: "   " + Player.time; font-size: 14px; font-weight: 700; color: white; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
-            if Player.zoomed : Round { icon: "\u{E71E}"; text: Player.zoom; ink: Theme.accent; clicked => { Player.reset-zoom(); } }
+            if Player.zoomed : Round { icon: "\u{E71E}"; text: Player.zoom; ink: Theme.accent-ink; clicked => { Player.reset-zoom(); } }
             Round { icon: "\u{E945}"; text: Player.speed; clicked => { Player.next-speed(); } }
             Round { icon: "\u{E73F}"; clicked => { Player.switch-full(); } }
         }

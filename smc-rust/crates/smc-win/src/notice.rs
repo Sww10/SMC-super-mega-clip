@@ -44,6 +44,12 @@ const CARD: (f32, f32, f32) = (66.0, 170.0, 400.0);
 const CLIP_CARD: (f32, f32, f32) = (86.0, 330.0, 460.0);
 /// Where the words begin, without and with the picture.
 const WORDS: (f32, f32) = (62.0, 130.0);
+/// The card with shortcuts: how wide it is at least and at most.
+const KEYS_CARD: (f32, f32) = (330.0, 460.0);
+/// Where its first shortcut begins, how high that one is, and how high each of the others.
+const KEYS: (f32, f32, f32) = (70.0, 50.0, 34.0);
+/// Other programs (Discord's overlay) put themselves over everything, too. So often this one goes to the front again.
+const FRONT: Duration = Duration::from_millis(400);
 const BUTTON: (f32, f32) = (64.0, 32.0);
 /// Between the words and the button, and from there to the edge.
 const GAP: f32 = 16.0;
@@ -65,6 +71,9 @@ pub struct Message {
     pub icon: char,
     /// The button; without one the card lets clicks through. With one there is room for a picture.
     pub button: Option<String>,
+    /// Shortcuts ("ALT + S"), each with what it does. The first one is the most
+    /// important. Not together with a button.
+    pub keys: Vec<(String, String)>,
     pub accent: Rgb,
     /// On the accent colour.
     pub ink: Rgb,
@@ -140,6 +149,7 @@ struct State {
     left: Option<Instant>,
     ticked: Instant,
     over_button: bool,
+    fronted: Instant,
     /// Top right corner of the monitor, and its scaling.
     corner: (i32, i32),
     scale: f32,
@@ -168,6 +178,7 @@ unsafe fn run(
         left: None,
         ticked: now,
         over_button: false,
+        fronted: now,
         corner: (0, 0),
         scale: 1.0,
         card: [0.0; 4],
@@ -261,7 +272,12 @@ unsafe fn come(hwnd: HWND, s: &mut State, m: Message) {
         Some(_) => (CLIP_CARD, WORDS.1, GAP + BUTTON.0 + GAP),
         None => (CARD, WORDS.0, GAP * 1.3),
     };
-    s.size = ((before + s.painter.width(&m) + after).clamp(shape.1, shape.2).ceil(), shape.0);
+    let words = s.painter.width(&m);
+    s.size = if m.keys.is_empty() {
+        ((before + words + after).clamp(shape.1, shape.2).ceil(), shape.0)
+    } else {
+        (s.painter.keys_width(&m).max(words + 84.0).clamp(KEYS_CARD.0, KEYS_CARD.1).ceil(), paint::keys_height(m.keys.len()))
+    };
     s.now = Some(m);
     s.painter.drop_picture();
     // On that monitor first: its scaling is known only then.
@@ -294,6 +310,10 @@ unsafe fn frame(hwnd: HWND, s: &mut State) -> bool {
     let stay = Duration::from_millis(m.millis.into());
     if age > ENTER + stay {
         s.left.get_or_insert(now);
+    }
+    if s.fronted.elapsed() > FRONT {
+        s.fronted = now;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE);
     }
     let (solid, away) = match s.left {
         Some(t) => {
@@ -352,8 +372,9 @@ mod paint {
     use std::path::Path;
 
     use windows::Win32::Graphics::GdiPlus::*;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
 
-    use super::{w, null_mut, Message, Rgb, BUTTON, GAP, HSTRING, LINE, PCWSTR, ROOM, WORDS};
+    use super::{w, null_mut, Message, Rgb, BUTTON, GAP, HSTRING, KEYS, LINE, PCWSTR, ROOM, WORDS};
 
     /// 32 bits, colours already multiplied with the alpha.
     const PREMULTIPLIED: i32 = 0x000E_200B;
@@ -361,6 +382,7 @@ mod paint {
 
     pub struct Painter {
         token: usize,
+        logo: *mut GpImage,
         /// The picture, and its size.
         picture: Option<(*mut GpImage, f32, f32)>,
     }
@@ -452,26 +474,103 @@ mod paint {
         needs.Width
     }
 
+    /// A surface to measure on.
+    unsafe fn on_nothing<T>(f: impl FnOnce(*mut GpGraphics) -> T) -> T {
+        let (mut bitmap, mut g) = (null_mut(), null_mut());
+        GdipCreateBitmapFromScan0(8, 8, 0, PREMULTIPLIED, None, &mut bitmap);
+        GdipGetImageGraphicsContext(bitmap.cast(), &mut g);
+        GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+        let out = f(g);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage(bitmap.cast());
+        out
+    }
+
+    const PLUS: f32 = 13.0;
+
+    /// The keys of one shortcut, each with its width. `high`: how high they are drawn.
+    unsafe fn caps(g: *mut GpGraphics, keys: &str, high: f32) -> Vec<(&str, f32)> {
+        keys.split(" + ").map(|k| (k, (measure(g, k, &STRONG, high * 0.5) + high * 0.36).max(high + 2.0).ceil())).collect()
+    }
+
+    fn together(caps: &[(&str, f32)]) -> f32 {
+        caps.iter().map(|c| c.1 + PLUS).sum::<f32>() - PLUS
+    }
+
+    /// How high the keys are and how big the words: the first shortcut matters most.
+    fn sizes(i: usize) -> (f32, f32) {
+        if i == 0 { (32.0, 15.0) } else { (25.0, 13.0) }
+    }
+
+    pub fn keys_height(rows: usize) -> f32 {
+        KEYS.0 + KEYS.1 + 6.0 + (rows.max(1) - 1) as f32 * KEYS.2 + 18.0
+    }
+
+    /// The sign of SMC, the game, and below them what each shortcut does, with its keys like those on the keyboard.
+    unsafe fn draw_keys(g: *mut GpGraphics, logo: *mut GpImage, m: &Message, w: f32) {
+        if !logo.is_null() {
+            GdipDrawImageRect(g, logo, 16.0, 15.0, 42.0, 42.0);
+        }
+        text(g, &m.title, &STRONG, 17.0, [66.0, 14.0, w - 78.0, 24.0], Align::Left, color(m.foreground, 1.0));
+        text(g, &m.text, &PLAIN, 12.5, [66.0, 37.0, w - 78.0, 18.0], Align::Left, color(m.muted, 1.0));
+        let mut y = KEYS.0;
+        for (i, (keys, what)) in m.keys.iter().enumerate() {
+            let (high, letters) = sizes(i);
+            let row = if i == 0 { KEYS.1 } else { KEYS.2 };
+            if i == 0 {
+                fill(g, [12.0, y, w - 24.0, row], 11.0, color(mix(m.background, m.accent, 0.17), 1.0));
+            }
+            let (fonts, ink) = if i == 0 { (&STRONG[..], m.foreground) } else { (&PLAIN[..], mix(m.muted, m.foreground, 0.55)) };
+            let caps = caps(g, keys, high);
+            let mut x = w - 22.0 - together(&caps);
+            text(g, what, fonts, letters, [22.0, y, x - 26.0, row], Align::Left, color(ink, 1.0));
+            let top = y + (row - high) / 2.0;
+            for (n, (word, width)) in caps.iter().enumerate() {
+                let (face, side, ink) = if i == 0 {
+                    (m.accent, mix(m.accent, (0, 0, 0), 0.42), m.ink)
+                } else {
+                    (mix(m.background, m.foreground, 0.14), mix(m.background, m.foreground, 0.3), m.foreground)
+                };
+                fill(g, [x, top, *width, high], 7.0, color(side, 1.0));
+                fill(g, [x, top, *width, high - 3.0], 7.0, color(face, 1.0));
+                text(g, word, &STRONG, high * 0.5, [x - 4.0, top, width + 8.0, high - 3.0], Align::Middle, color(ink, 1.0));
+                x += width;
+                if n + 1 < caps.len() {
+                    text(g, "+", &PLAIN, 12.0, [x - 4.0, top, PLUS + 8.0, high - 3.0], Align::Middle, color(m.muted, 1.0));
+                    x += PLUS;
+                }
+            }
+            y += if i == 0 { row + 6.0 } else { row };
+        }
+    }
+
     impl Painter {
+        pub unsafe fn keys_width(&self, m: &Message) -> f32 {
+            on_nothing(|g| {
+                let row = |(i, (k, what)): (usize, &(String, String))| {
+                    let (high, letters) = sizes(i);
+                    measure(g, what, if i == 0 { &STRONG } else { &PLAIN }, letters) + together(&caps(g, k, high)) + 22.0 * 2.0 + 30.0
+                };
+                m.keys.iter().enumerate().map(row).fold(0.0, f32::max)
+            })
+        }
+
         /// Of the longest line.
         pub unsafe fn width(&self, m: &Message) -> f32 {
-            let (mut bitmap, mut g) = (null_mut(), null_mut());
-            GdipCreateBitmapFromScan0(8, 8, 0, PREMULTIPLIED, None, &mut bitmap);
-            GdipGetImageGraphicsContext(bitmap.cast(), &mut g);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
             let used = lines(m);
             let wide = used.iter().enumerate().filter(|(_, l)| !l.0.is_empty());
-            let most = wide.map(|(i, l)| measure(g, l.0, if i == 0 { &STRONG } else { &PLAIN }, l.1)).fold(0.0, f32::max);
-            GdipDeleteGraphics(g);
-            GdipDisposeImage(bitmap.cast());
-            most
+            on_nothing(|g| wide.map(|(i, l)| measure(g, l.0, if i == 0 { &STRONG } else { &PLAIN }, l.1)).fold(0.0, f32::max))
         }
 
         pub unsafe fn new() -> Painter {
             let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
             let mut token = 0;
             GdiplusStartup(&mut token, &input, null_mut());
-            Painter { token, picture: None }
+            let mut logo = null_mut();
+            if let Some(s) = SHCreateMemStream(Some(include_bytes!("../../../../assets/smc-small.png"))) {
+                GdipLoadImageFromStream(&s, &mut logo); // it stays null if that fails
+            }
+            Painter { token, logo, picture: None }
         }
 
         pub unsafe fn set_picture(&mut self, file: &Path) {
@@ -505,7 +604,8 @@ mod paint {
             GdipTranslateWorldTransform(g, ROOM, ROOM, MatrixOrderPrepend);
 
             let (w, whole) = card;
-            let h = whole - LINE; // what is in it is in the middle of the part above the line
+            // What is in it is in the middle of the part above the line.
+            let h = whole - LINE;
             for i in 1..=8 {
                 let more = i as f32 * 1.9;
                 fill(g, [-more, 5.0 - more, w + 2.0 * more, whole + 2.0 * more], 16.0 + more, color((0, 0, 0), 0.042));
@@ -513,6 +613,20 @@ mod paint {
             fill(g, [0.0, 0.0, w, whole], 16.0, color(mix(m.background, m.foreground, 0.16), 1.0)); // the edge
             fill(g, [1.0, 1.0, w - 2.0, whole - 2.0], 15.0, color(m.background, 1.0));
 
+            if m.keys.is_empty() {
+                self.draw_words(g, (w, h), m, over_button);
+            } else {
+                draw_keys(g, self.logo, m, w);
+            }
+
+            // The time that is left.
+            fill(g, [16.0, whole - 5.5, (w - 32.0) * rest, 2.5], 1.25, color(m.accent, if rest > 0.01 { 0.85 } else { 0.0 }));
+            GdipDeleteGraphics(g);
+            GdipDisposeImage(bitmap.cast());
+        }
+
+        /// The sign or the picture, the words, and the button.
+        unsafe fn draw_words(&self, g: *mut GpGraphics, (w, h): (f32, f32), m: &Message, over_button: bool) {
             let mut x = WORDS.0;
             if m.button.is_some() {
                 let spot = [11.0, (h - 60.0) / 2.0, 106.0, 60.0];
@@ -564,11 +678,6 @@ mod paint {
                 text(g, line, fonts, *size, [x, y, wide, *high], Align::Left, color(c, 1.0));
                 y += high;
             }
-
-            // The time that is left.
-            fill(g, [16.0, whole - 5.5, (w - 32.0) * rest, 2.5], 1.25, color(m.accent, if rest > 0.01 { 0.85 } else { 0.0 }));
-            GdipDeleteGraphics(g);
-            GdipDisposeImage(bitmap.cast());
         }
     }
 
@@ -577,6 +686,9 @@ mod paint {
             // SAFETY: nothing of GDI+ is in use any more but the picture.
             unsafe {
                 self.drop_picture();
+                if !self.logo.is_null() {
+                    GdipDisposeImage(self.logo);
+                }
                 GdiplusShutdown(self.token);
             }
         }

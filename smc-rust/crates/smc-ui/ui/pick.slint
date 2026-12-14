@@ -1,0 +1,375 @@
+import { Theme } from "theme.slint";
+import { Icon, Hint, Slider, Label, ToolButton } from "widgets.slint";
+import { Colors, ColorWheel } from "color.slint";
+
+// A square of the picture with what is drawn on it.
+export struct Patch { x: length, y: length, w: length, h: length, picture: image }
+struct Place { x: float, y: float }
+
+component PickButton inherits Rectangle {
+    in property <string> icon; in property <string> text; in property <bool> main;
+    callback clicked <=> t.clicked;
+    height: 34px; min-width: word.preferred-width + 48px; horizontal-stretch: 0; border-radius: 10px;
+    background: main ? (t.has-hover ? Theme.accent-hover : Theme.accent) : t.has-hover ? Theme.bg-hover : transparent;
+    animate background { duration: 120ms; }
+    Icon { x: 12px; width: 16px; text: icon; font-size: 13px; color: main ? Theme.accent-text : Theme.text-primary; }
+    word := Text { x: 34px; text: root.text; font-size: 12px; font-weight: 700; color: main ? Theme.accent-text : Theme.text-primary; }
+    t := TouchArea { mouse-cursor: pointer; }
+}
+
+// A tool: says its name while the mouse is on it.
+component Tool inherits Rectangle {
+    in property <string> icon; in property <string> name; in property <bool> on; in property <bool> enabled: true;
+    in-out property <string> tip;
+    callback clicked <=> t.clicked;
+    property <bool> over: t.has-hover;
+    changed over => { if (over) { tip = name; } else if (tip == name) { tip = ""; } }
+    width: 36px; height: 34px; border-radius: 10px; opacity: enabled ? 1 : 0.35;
+    background: on ? Theme.accent : t.has-hover ? Theme.bg-hover : transparent;
+    animate background { duration: 120ms; }
+    Icon { text: icon; font-size: 15px; color: on ? Theme.accent-text : Theme.text-primary; }
+    t := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; }
+}
+
+component Gap inherits Rectangle {
+    width: 13px;
+    Rectangle { width: 1px; height: 20px; background: Theme.border; }
+}
+
+component Sheet inherits Rectangle {
+    height: 46px; border-radius: 15px; border-width: 1px; border-color: Theme.border; background: Theme.bg-elevated;
+    drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Theme.shadow;
+    TouchArea { }
+    @children
+}
+
+// The whole monitor, standing still: choose a part of it, and draw on it. Nothing is taken before the user says so.
+// A corner of what is selected; the round one above turns it.
+component Grip inherits Rectangle {
+    in property <bool> turns; in property <MouseCursor> cursor;
+    callback down(length, length); callback drag(length, length); callback up();
+    width: turns ? 24px : 14px; height: self.width; border-radius: self.width / 2; background: white; border-width: 2px; border-color: Theme.accent;
+    if turns : Icon { text: "\u{E7AD}"; font-size: 12px; color: #111111; }
+    t := TouchArea {
+        x: -6px; y: -6px; width: parent.width + 12px; height: parent.height + 12px; mouse-cursor: cursor;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { root.down(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+            else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.up(); }
+        }
+        moved => { root.drag(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    }
+}
+
+export component PickWindow inherits Window {
+    title: "SMC screenshot"; no-frame: true; always-on-top: true; background: black;
+    min-width: 100px; min-height: 100px; preferred-width: 1280px; preferred-height: 720px; default-font-family: "Segoe UI";
+    in property <image> dark; // the screen, made darker
+    in property <[Patch]> patches; // and as it is, with the drawing
+    in property <float> scale: 1; // real points for one of ours
+    in property <bool> has-last; in property <string> again; // the shortcut, which also finishes
+    in property <bool> saved-one; // a picture that was saved before
+    // the chosen part
+    in-out property <bool> chosen;
+    in-out property <length> sx; in-out property <length> sy; in-out property <length> sw; in-out property <length> sh;
+    callback done(); callback cancel(); callback last(); callback window-at(length, length);
+
+    // 0 the part itself, 1 pen, 2 arrow, 3 words, 4 hide, 5 select, 6 rub out
+    in-out property <int> tool;
+    in property <[image]> pens; in property <[string]> pen-names; in-out property <int> pen;
+    // the bar of colours is the user's; ink -1: one that is not in it
+    in property <[color]> colors; in-out property <int> ink: 1; in-out property <color> own: white;
+    out property <color> paint: ink >= 0 && ink < colors.length ? colors[ink] : own;
+    in-out property <bool> choosing; // the wheel is open
+    callback add-color(color); callback remove-color(int); callback usual-colors();
+    // what is selected: its frame, and what the mouse does with it (0 move, 1 size, 2 turn)
+    in-out property <bool> has-sel; in-out property <length> fx; in-out property <length> fy; in-out property <length> fw; in-out property <length> fh;
+    in-out property <int> grip; in-out property <bool> adding;
+    in-out property <bool> banding; in-out property <length> bx; in-out property <length> by; in-out property <length> bw; in-out property <length> bh;
+    callback select-all(); callback remove-selected(); callback twice();
+    in-out property <float> pen-size: 0.3; in-out property <float> word-size: 0.35; in-out property <int> back;
+    in property <bool> can-undo; in property <bool> can-redo;
+    in-out property <bool> shaped; // the user knows what holding still does
+    // in real points
+    out property <float> thick: round((3 + pen-size * pen-size * 42) * scale) * (pen == 2 ? 2.4 : 1);
+    out property <float> letters: round((15 + word-size * word-size * 95) * scale);
+    callback down(length, length); callback drag(length, length); callback up();
+    callback undo(); callback redo(); callback recolor();
+    // words that are being written, and where
+    in-out property <bool> writing; in-out property <string> words; in-out property <length> wx; in-out property <length> wy;
+    callback write-at(length, length); callback wrote();
+    forward-focus: keys;
+
+    pure function whole(v: length) -> length { return round(v / 1px * scale) / scale * 1px; }
+    function choose(l: length, t: length, r: length, b: length) {
+        sx = whole(clamp(min(l, r), 0px, root.width)); sy = whole(clamp(min(t, b), 0px, root.height));
+        sw = whole(clamp(max(l, r), 0px, root.width)) - sx; sh = whole(clamp(max(t, b), 0px, root.height)) - sy;
+        chosen = sw >= 1px && sh >= 1px;
+    }
+    function move-to(x: length, y: length) { sx = whole(clamp(x, 0px, root.width - sw)); sy = whole(clamp(y, 0px, root.height - sh)); }
+    function all() { choose(0px, 0px, root.width, root.height); }
+    function settle() { if (writing) { wrote(); writing = false; keys.focus(); } }
+    function finish() { if (chosen) { settle(); done(); } }
+    function take-tool(t: int) { settle(); tool = t; tip = ""; has-sel = false; choosing = false; tool-taken(); }
+    callback tool-taken();
+    function arrow(dx: length, dy: length, size: bool) {
+        if (size) { choose(sx, sy, max(sx + 4px, sx + sw + dx), max(sy + 4px, sy + sh + dy)); } else { move-to(sx + dx, sy + dy); }
+    }
+    property <string> tip;
+
+    keys := FocusScope {
+        x: 0; y: 0; width: root.width; height: root.height;
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { if (choosing) { choosing = false; } else if (has-sel) { has-sel = false; tool-taken(); } else if (tool > 0 && !saved-one) { take-tool(0); } else { cancel(); } return accept; }
+            if (e.text == Key.Return || (e.modifiers.control && (e.text == "c" || e.text == "ؤ" || e.text == "s" || e.text == "س"))) { finish(); return accept; }
+            if (e.modifiers.control && (e.text == "z" || e.text == "ئ")) { if (e.modifiers.shift) { redo(); } else { undo(); } return accept; }
+            if (e.modifiers.control && (e.text == "y" || e.text == "غ")) { redo(); return accept; }
+            if (e.modifiers.control && (e.text == "a" || e.text == "ش")) { if (tool == 0 || !can-undo) { all(); } else { if (tool != 5) { take-tool(5); } select-all(); } return accept; }
+            if (has-sel && (e.text == Key.Delete || e.text == Key.Backspace)) { remove-selected(); return accept; }
+            if (has-sel && e.modifiers.control && (e.text == "d" || e.text == "ي")) { twice(); return accept; }
+            if (!chosen || tool > 0) { return reject; }
+            if (e.text == Key.LeftArrow) { arrow((e.modifiers.control ? -10px : -1px) / scale, 0px, e.modifiers.shift); return accept; }
+            if (e.text == Key.RightArrow) { arrow((e.modifiers.control ? 10px : 1px) / scale, 0px, e.modifiers.shift); return accept; }
+            if (e.text == Key.UpArrow) { arrow(0px, (e.modifiers.control ? -10px : -1px) / scale, e.modifiers.shift); return accept; }
+            if (e.text == Key.DownArrow) { arrow(0px, (e.modifiers.control ? 10px : 1px) / scale, e.modifiers.shift); return accept; }
+            return reject;
+        }
+        Image { x: 0; y: 0; width: root.width; height: root.height; source: dark; }
+        if chosen : Rectangle {
+            x: sx; y: sy; width: sw; height: sh; clip: true;
+            for p in patches : Image {
+                property <bool> near: p.x < sx + sw && p.x + p.w > sx && p.y < sy + sh && p.y + p.h > sy;
+                x: p.x - sx; y: p.y - sy; width: near ? p.w : 0px; height: near ? p.h : 0px; source: p.picture; image-fit: fill;
+            }
+        }
+        if chosen : Rectangle { x: sx - 2px; y: sy - 2px; width: sw + 4px; height: sh + 4px; border-width: 2px; border-color: Theme.accent; }
+
+        t := TouchArea {
+            enabled: tool == 0;
+            // What the mouse holds: 0 nothing, 1 a new part, 2 all of it, otherwise its edges: 4 left, 8 right, 16 top, 32 bottom
+            property <int> hold;
+            property <length> px; property <length> py; // where it began
+            property <length> fx; property <length> fy; property <length> fr; property <length> fb; // the part at that time
+            property <bool> far;
+            property <length> near: 9px;
+            pure function at(x: length, y: length) -> int {
+                return !chosen || x < sx - near || x > sx + sw + near || y < sy - near || y > sy + sh + near ? 1
+                    : max(2, (abs(x - sx) <= near ? 4 : abs(x - sx - sw) <= near ? 8 : 0) + (abs(y - sy) <= near ? 16 : abs(y - sy - sh) <= near ? 32 : 0));
+            }
+            property <int> now: hold > 0 ? hold : at(self.mouse-x, self.mouse-y);
+            mouse-cursor: now == 2 ? MouseCursor.move : now == 4 || now == 8 ? MouseCursor.ew-resize : now == 16 || now == 32 ? MouseCursor.ns-resize
+                : now == 20 || now == 40 ? MouseCursor.nwse-resize : now == 24 || now == 36 ? MouseCursor.nesw-resize : MouseCursor.crosshair;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    if (chosen && !saved-one) { chosen = false; } else { cancel(); }
+                } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    px = self.mouse-x; py = self.mouse-y; far = false;
+                    fx = sx; fy = sy; fr = sx + sw; fb = sy + sh;
+                    hold = at(px, py);
+                } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                    if (hold == 1 && !far && !saved-one) { window-at(self.mouse-x, self.mouse-y); }
+                    hold = 0;
+                } else if (e.kind == PointerEventKind.cancel) { hold = 0; }
+            }
+            moved => {
+                if (far || abs(self.mouse-x - px) >= 4px || abs(self.mouse-y - py) >= 4px) {
+                    far = true;
+                    if (hold == 1) { choose(px, py, self.mouse-x, self.mouse-y); }
+                    else if (hold == 2) { move-to(fx + self.mouse-x - px, fy + self.mouse-y - py); }
+                    else if (hold > 2) {
+                        choose(mod(hold, 16) == 4 ? fx + self.mouse-x - px : fx, hold >= 16 && hold < 32 ? fy + self.mouse-y - py : fy,
+                               mod(hold, 16) == 8 ? fr + self.mouse-x - px : fr, hold >= 32 ? fb + self.mouse-y - py : fb);
+                    }
+                }
+            }
+            double-clicked => { if (at(self.mouse-x, self.mouse-y) == 2) { finish(); } }
+        }
+        // Drawing happens on the part only, but a line may leave it.
+        hand := TouchArea {
+            enabled: tool > 0; visible: tool > 0;
+            x: sx; y: sy; width: sw; height: sh;
+            property <bool> busy;
+            mouse-cursor: tool == 5 ? MouseCursor.default : tool == 3 ? MouseCursor.text : MouseCursor.crosshair;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    if (tool == 3) {
+                        if (writing) { settle(); } else { write-at(sx + self.mouse-x, sy + self.mouse-y); }
+                    } else { busy = true; choosing = false; grip = 0; adding = e.modifiers.control || e.modifiers.shift; down(sx + self.mouse-x, sy + self.mouse-y); }
+                } else if (busy && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel)) { busy = false; up(); }
+            }
+            moved => { if (busy) { drag(sx + self.mouse-x, sy + self.mouse-y); } }
+            scroll-event(e) => {
+                if (tool == 3) { word-size = clamp(word-size + (e.delta-y > 0 ? 0.06 : -0.06), 0, 1); } else { pen-size = clamp(pen-size + (e.delta-y > 0 ? 0.06 : -0.06), 0, 1); }
+                return accept;
+            }
+        }
+        // how thick the pen is
+        if hand.has-hover && (tool == 1 || tool == 2) && thick / scale > 5 : Rectangle {
+            x: hand.x + hand.mouse-x - self.width / 2; y: hand.y + hand.mouse-y - self.height / 2;
+            width: thick / scale * 1px; height: self.width; border-radius: self.width / 2; border-width: 1px; border-color: white.with-alpha(0.75);
+        }
+
+        // what is selected
+        if tool == 5 && banding : Rectangle { x: bx; y: by; width: bw; height: bh; border-width: 1px; border-color: Theme.accent; background: Theme.accent.with-alpha(0.14); }
+        if tool == 5 && has-sel : Rectangle { x: fx - 3px; y: fy - 3px; width: fw + 6px; height: fh + 6px; border-radius: 3px; border-width: 2px; border-color: Theme.accent; }
+        if tool == 5 && has-sel && grip != 2 : Rectangle { x: fx + fw / 2 - 1px; y: fy - 26px; width: 2px; height: 24px; background: Theme.accent; }
+        for c[i] in [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }] : Grip {
+            visible: tool == 5 && has-sel; x: fx + fw * c.x - 7px + (c.x * 6 - 3) * 1px; y: fy + fh * c.y - 7px + (c.y * 6 - 3) * 1px;
+            cursor: i == 0 || i == 3 ? MouseCursor.nwse-resize : MouseCursor.nesw-resize;
+            down(x, y) => { grip = 1; root.down(x, y); } drag(x, y) => { root.drag(x, y); } up => { root.up(); }
+        }
+        Grip {
+            visible: tool == 5 && has-sel; turns: true; x: fx + fw / 2 - 12px; y: fy - 50px < 0px ? fy + fh + 14px : fy - 46px; cursor: grab;
+            down(x, y) => { grip = 2; root.down(x, y); } drag(x, y) => { root.drag(x, y); } up => { root.up(); }
+        }
+
+        if writing : Rectangle {
+            property <length> room: letters / scale * 0.36px;
+            x: wx - room; y: wy - room; width: input.width + 2 * room; height: input.preferred-height + 2 * room; border-radius: room * 0.9;
+            background: back == 1 ? paint : back == 2 ? #0c0c0ca0 : transparent;
+            border-width: back == 0 ? 1px : 0px; border-color: white.with-alpha(0.6);
+            TouchArea { mouse-cursor: text; clicked => { input.focus(); } }
+            input := TextInput {
+                x: room; y: room; width: max(letters / scale * 0.6px, self.preferred-width + 3px); height: self.preferred-height;
+                text <=> root.words; single-line: false; wrap: no-wrap; font-size: letters / scale * 1px; font-weight: 700;
+                color: back == 1 ? (paint.to-hsv().value > 0.75 && paint.to-hsv().saturation < 0.75 ? #111111 : white) : paint;
+                selection-background-color: Theme.accent; selection-foreground-color: Theme.accent-text;
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape || (e.text == Key.Return && !e.modifiers.shift)) { settle(); return accept; }
+                    return reject;
+                }
+            }
+        }
+
+        // the handles
+        property <[Place]> handles: [{ x: 0, y: 0 }, { x: 0.5, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 0.5 }, { x: 1, y: 0.5 }, { x: 0, y: 1 }, { x: 0.5, y: 1 }, { x: 1, y: 1 }];
+        for h in handles : Rectangle {
+            visible: chosen && tool == 0; x: sx + sw * h.x - 5px; y: sy + sh * h.y - 5px; width: 10px; height: 10px; border-radius: 5px;
+            background: Theme.accent; border-width: 1px; border-color: black;
+        }
+        // how big it is, above the part or inside
+        if chosen && tool == 0 : Rectangle {
+            x: clamp(sx, 4px, root.width - self.width - 4px); y: sy > 34px ? sy - 32px : sy + 8px; width: size.preferred-width + 20px; height: 24px; border-radius: 6px; background: #101012;
+            size := Text { text: round(sw / 1px * scale) + " × " + round(sh / 1px * scale); font-size: 12px; font-weight: 700; color: white; }
+        }
+
+        // what can be done: below the part, above it, or inside
+        property <bool> styled: chosen && ((tool >= 1 && tool <= 3) || (tool == 5 && can-undo));
+        property <string> told: tip != "" ? tip : tool == 1 && !shaped ? "Hold still at the end of a line: it becomes a perfect circle, box or line"
+            : tool == 2 ? "Drag from where it begins to what it points at" : tool == 3 && !writing ? "Click where the words go, or click words to change them"
+            : tool == 4 ? "Drag over names or numbers nobody should read" : tool == 5 && has-sel ? "Drag to move · a corner changes the size · the round handle turns" : tool == 5 ? "Click something you drew, or drag a box around several" : tool == 6 ? "Click what should go" : "";
+        bars := Rectangle {
+            visible: t.hold == 0 && !hand.busy;
+            property <length> high: 46px + (styled ? 54px : 0px);
+            width: max(line.preferred-width, styled ? style.preferred-width : 0px); height: high;
+            x: chosen ? clamp(sx + sw / 2 - self.width / 2, 8px, root.width - self.width - 8px) : (root.width - self.width) / 2;
+            y: !chosen ? 28px : sy + sh + high + 46px < root.height ? sy + sh + 12px : sy > high + 76px ? sy - high - 40px : sy + sh - high - 44px;
+            Sheet {
+                y: 0; width: line.preferred-width;
+                line := HorizontalLayout {
+                    padding: 6px; spacing: 3px;
+                    if !chosen : Text { text: "   Drag to choose a part, or click a window   "; font-size: 12px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; }
+                    if !chosen : PickButton { icon: "\u{E740}"; text: "Whole screen"; clicked => { all(); } }
+                    if !chosen && has-last : PickButton { icon: "\u{E81C}"; text: "Same place as before"; clicked => { last(); } }
+                    if chosen : Tool { icon: "\u{E7A8}"; name: "Choose the part"; on: tool == 0; tip <=> tip; clicked => { take-tool(0); } }
+                    if chosen : Gap { }
+                    if chosen : Tool { icon: "\u{E70F}"; name: "Draw"; on: tool == 1; tip <=> tip; clicked => { take-tool(1); } }
+                    if chosen : Tool { icon: "\u{E8AD}"; name: "Arrow"; on: tool == 2; tip <=> tip; clicked => { take-tool(2); } }
+                    if chosen : Tool { icon: "\u{E8D2}"; name: "Words"; on: tool == 3; tip <=> tip; clicked => { take-tool(3); } }
+                    if chosen : Tool { icon: "\u{ED1A}"; name: "Hide something"; on: tool == 4; tip <=> tip; clicked => { take-tool(4); } }
+                    if chosen && (can-undo || tool > 4) : Tool { icon: "\u{E8B0}"; name: "Select: move, turn, resize"; on: tool == 5; tip <=> tip; clicked => { take-tool(5); } }
+                    if chosen && (can-undo || tool > 4) : Tool { icon: "\u{E75C}"; name: "Rub out"; on: tool == 6; tip <=> tip; clicked => { take-tool(6); } }
+                    if chosen && (can-undo || can-redo) : Gap { }
+                    if chosen && (can-undo || can-redo) : Tool { icon: "\u{E7A7}"; name: "Undo  ·  Ctrl+Z"; enabled: can-undo; tip <=> tip; clicked => { undo(); } }
+                    if chosen && (can-undo || can-redo) : Tool { icon: "\u{E7A6}"; name: "Redo  ·  Ctrl+Y"; enabled: can-redo; tip <=> tip; clicked => { redo(); } }
+                    if chosen : Gap { }
+                    if chosen : PickButton { icon: "\u{E73E}"; text: (saved-one ? "Save a copy" : "Take it") + (again == "" ? "" : "  ·  " + again); main: true; clicked => { finish(); } }
+                    Tool { icon: "\u{E711}"; name: "Cancel  ·  Esc"; tip <=> tip; clicked => { cancel(); } }
+                }
+            }
+            if styled : Sheet {
+                y: 54px; width: style.preferred-width;
+            }
+            style := HorizontalLayout {
+                visible: styled; y: 54px; width: self.preferred-width; height: 46px; padding: 6px; padding-left: 9px; padding-right: 14px; spacing: 3px;
+                if styled && tool == 5 : HorizontalLayout {
+                    spacing: 4px;
+                    PickButton { icon: "\u{E8B3}"; text: "Select all"; clicked => { select-all(); } }
+                    if has-sel : PickButton { icon: "\u{E8C8}"; text: "Double"; clicked => { twice(); } }
+                    if has-sel : PickButton { icon: "\u{E74D}"; text: "Delete"; clicked => { remove-selected(); } }
+                }
+                if styled && tool < 3 : HorizontalLayout {
+                    spacing: 2px;
+                    for p[i] in pens : Rectangle {
+                        width: 50px; border-radius: 10px; background: pen == i ? Theme.soft-panel : over.has-hover ? Theme.bg-hover : transparent;
+                        border-width: pen == i ? 2px : 0px; border-color: Theme.accent;
+                        Image { source: p; width: 42px; height: 26px; }
+                        property <bool> here: over.has-hover;
+                        changed here => { if (here) { tip = pen-names[i]; } else if (tip == pen-names[i]) { tip = ""; } }
+                        over := TouchArea { mouse-cursor: pointer; clicked => { pen = i; } }
+                    }
+                }
+                if styled && tool == 3 : HorizontalLayout {
+                    spacing: 4px;
+                    for name[i] in ["Plain", "Box", "Dark"] : Rectangle {
+                        width: 46px; border-radius: 10px; background: back == i ? Theme.soft-panel : look.has-hover ? Theme.bg-hover : transparent;
+                        border-width: back == i ? 2px : 0px; border-color: Theme.accent;
+                        Rectangle {
+                            width: 32px; height: 22px; border-radius: 6px; background: i == 1 ? paint : i == 2 ? #0c0c0cc0 : transparent;
+                            Text { text: "Aa"; font-size: 14px; font-weight: 800; color: i == 1 ? (paint.to-hsv().value > 0.75 && paint.to-hsv().saturation < 0.75 ? #111111 : white) : i == 2 ? white : Theme.text-primary; }
+                        }
+                        look := TouchArea { mouse-cursor: pointer; clicked => { back = i; } }
+                    }
+                }
+                property <bool> inked: styled && (tool != 5 || has-sel);
+                if inked : Gap { }
+                if inked : HorizontalLayout {
+                    for c[i] in colors : Rectangle {
+                        width: 25px;
+                        Rectangle {
+                            width: ink == i ? 22px : dot.has-hover ? 20px : 17px; height: self.width; border-radius: self.width / 2; background: c;
+                            animate width { duration: 120ms; easing: ease-out; }
+                            border-width: ink == i ? 3px : 1px; border-color: ink == i ? Theme.text-primary : Theme.text-secondary.with-alpha(0.5);
+                        }
+                        property <bool> here: dot.has-hover;
+                        changed here => { if (here) { tip = "Right click removes this color"; } else if (tip == "Right click removes this color") { tip = ""; } }
+                        dot := TouchArea {
+                            mouse-cursor: pointer; clicked => { ink = i; recolor(); }
+                            pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { tip = ""; remove-color(i); } }
+                        }
+                    }
+                    Tool { icon: choosing ? "\u{E70E}" : "\u{E710}"; name: "Any color you like"; on: choosing || ink < 0; tip <=> tip; clicked => { if (!choosing) { own = paint; } choosing = !choosing; } }
+                }
+                if styled && tool != 5 : Gap { }
+                if styled && tool != 5 : VerticalLayout {
+                    alignment: center;
+                    Slider {
+                        width: 92px; value: tool == 3 ? word-size : pen-size;
+                        moved(v) => { if (tool == 3) { word-size = v; } else { pen-size = v; } }
+                    }
+                }
+            }
+            if told != "" && chosen : Rectangle {
+                y: parent.height + 8px; width: says.preferred-width + 24px; height: 24px; border-radius: 12px; background: #101012d8;
+                says := Text { text: told; font-size: 11px; font-weight: 600; color: white; }
+            }
+        }
+        // the wheel
+        if choosing && styled : Sheet {
+            property <length> below: bars.y + bars.high + 8px;
+            width: 256px; height: 346px; border-radius: 16px;
+            x: clamp(bars.x + bars.width - self.width, 8px, root.width - self.width - 8px);
+            y: below + self.height + 8px < root.height ? below : bars.y - self.height - 8px > 0px ? bars.y - self.height - 8px : 8px;
+            wheel := ColorWheel {
+                x: 16px; y: 16px; side: 190px; value: paint;
+                picked(c) => { own = c; ink = -1; } let-go => { recolor(); }
+            }
+            HorizontalLayout {
+                x: 16px; y: 262px; width: parent.width - 32px; height: 30px; spacing: 6px;
+                ToolButton { height: 30px; horizontal-stretch: 1; text: ink < 0 ? "Keep in my bar" : "It is in your bar"; on: ink < 0; enabled: ink < 0; clicked => { add-color(own); } }
+                if ink >= 0 && colors.length > 1 : ToolButton { height: 30px; text: "Remove"; ink: Theme.danger; clicked => { own = paint; remove-color(ink); } }
+            }
+            ToolButton { x: 16px; y: 300px; width: parent.width - 32px; height: 30px; text: "Back to the usual colors"; clicked => { usual-colors(); } }
+        }
+    }
+}

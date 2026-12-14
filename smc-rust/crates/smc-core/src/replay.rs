@@ -29,6 +29,14 @@ impl Slot {
     }
 }
 
+/// What everybody begins with: five buttons, from the quick laugh to the whole round.
+pub fn usual() -> Vec<Slot> {
+    let all = [(30, "alt+1"), (60, "alt+2"), (120, "alt+3"), (300, "alt+4"), (600, "alt+5")];
+    let mut v: Vec<Slot> = all.map(|(s, k)| Slot::new(s, k)).into();
+    v[2].primary = true;
+    v
+}
+
 /// Clean user input: 1..=5 slots, seconds clamped, duplicate hotkeys blanked, exactly one primary
 /// and it is an enabled one (the first enabled slot if none was chosen).
 pub fn normalize(slots: Vec<Slot>) -> Vec<Slot> {

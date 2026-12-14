@@ -42,7 +42,7 @@ fn track_filter(i: usize, t: &Heard, from: f64) -> String {
 }
 
 /// All tracks into one. None if nothing would be heard.
-fn mix_filter(tracks: &[Heard], from: f64) -> Option<String> {
+pub(crate) fn mix_filter(tracks: &[Heard], from: f64) -> Option<String> {
     let on: Vec<(usize, &Heard)> = tracks.iter().enumerate().filter(|t| t.1.gain > 0.01).collect();
     let mut f: String = on.iter().map(|(i, t)| track_filter(*i, t, from) + ";").collect();
     on.iter().for_each(|(i, _)| f += &format!("[a{i}]"));
@@ -58,7 +58,7 @@ fn rates(megabytes: f64, duration: f64) -> (u32, u32) {
 
 impl Tools {
     /// Run `make`, then check the result; leaves nothing broken behind.
-    fn checked(
+    pub(crate) fn checked(
         &self, dst: &Path, tracks: usize, make: impl FnOnce() -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
         let good = make().and_then(|()| self.probe(dst)).and_then(|got| match got {
@@ -178,22 +178,27 @@ impl Tools {
         args.extend(["-b:a".into(), format!("{sound}k"), "-ac".into(), "2".into()]);
         args.extend(["-movflags".into(), "+faststart".into(), s(dst)]);
         self.checked(dst, usize::from(filter.is_some()), || {
-            let mut job = self.command("ffmpeg", &args).spawn().map_err(|_| MediaError::ToolMissing("ffmpeg".into()))?;
-            // With "-v error" the few lines of errors fit into the pipe, so reading them last is safe.
-            for line in BufReader::new(job.stdout.take().expect("piped")).lines().map_while(Result::ok) {
-                if let Some(us) = line.strip_prefix("out_time_us=").and_then(|t| t.parse::<f64>().ok()) {
-                    progress((us / 1e6 / info.duration.max(0.1)).clamp(0.0, 0.99));
-                }
-            }
-            let mut stderr = String::new();
-            let _ = job.stderr.take().expect("piped").read_to_string(&mut stderr);
-            let status = job.wait()?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(MediaError::ToolFailed { tool: "ffmpeg", status: status.code(), stderr })
-            }
+            self.watched(&args, info.duration, &mut progress)
         })
+    }
+
+    /// Run ffmpeg with `-progress pipe:1`; `progress` gets 0 to 1 of `duration`.
+    pub(crate) fn watched(&self, args: &[String], duration: f64, progress: &mut dyn FnMut(f64)) -> Result<(), MediaError> {
+        let mut job = self.command("ffmpeg", args).spawn().map_err(|_| MediaError::ToolMissing("ffmpeg".into()))?;
+        // With "-v error" the few lines of errors fit into the pipe, so reading them last is safe.
+        for line in BufReader::new(job.stdout.take().expect("piped")).lines().map_while(Result::ok) {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|t| t.parse::<f64>().ok()) {
+                progress((us / 1e6 / duration.max(0.1)).clamp(0.0, 0.99));
+            }
+        }
+        let mut stderr = String::new();
+        let _ = job.stderr.take().expect("piped").read_to_string(&mut stderr);
+        let status = job.wait()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(MediaError::ToolFailed { tool: "ffmpeg", status: status.code(), stderr })
+        }
     }
 
     /// One picture in full size; the kind of file follows from its name.

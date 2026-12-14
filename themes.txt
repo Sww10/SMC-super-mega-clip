@@ -1,0 +1,9 @@
+Themes that everybody gets. SMC reads this file twice a day.
+
+How to add one:
+  1. Copy the line that begins with SMC1; from Discord, where a suggestion arrived.
+  2. Paste it at the end of this file, on a line of its own.
+  3. Commit the change. The theme appears on the page "Community themes", with the name of who made it.
+
+To take one away, delete its line. Who uses it right now keeps it as their own.
+Everybody can read this file.

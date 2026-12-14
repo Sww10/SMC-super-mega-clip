@@ -56,6 +56,22 @@ impl Screens {
         Ok(())
     }
 
+    /// The monitor to go on with: the one with the mouse, or the one with the game, or the main one.
+    pub fn wish(&mut self, follow: bool, game: Option<(i32, i32)>) -> Option<Monitor> {
+        let due = |t: Option<Instant>, every| t.is_none_or(|t| t.elapsed() >= every);
+        if !due(self.looked, EVERY) {
+            return None;
+        }
+        self.looked = Some(Instant::now());
+        if due(self.counted, COUNT_EVERY) {
+            self.counted = Some(Instant::now());
+            self.all = monitor::all();
+        }
+        let place = if follow { monitor::mouse() } else { game };
+        let id = self.plan(place, follow || game.is_some(), None).monitor?;
+        self.all.iter().find(|m| m.id == id).cloned()
+    }
+
     fn plan(&mut self, mouse: Option<(i32, i32)>, follow: bool, game: Option<(i32, i32)>) -> Change {
         let mut change = Change { monitor: None, hide_game: None };
         let Some(main) = self.all.first().map(|m| m.id.clone()) else { return change };

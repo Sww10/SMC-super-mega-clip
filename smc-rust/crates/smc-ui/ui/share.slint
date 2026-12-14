@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { Phone } from "phone.slint";
 import { Icon, Label, Hint, Entry, ToolButton, Card, PageHead, Scroll, SwitchLine, Tile } from "widgets.slint";
 
 export struct ServiceRow { name: string, about: string }
@@ -27,7 +28,7 @@ export global Sharing {
 component ServiceTile inherits Tile {
     in property <ServiceRow> data;
     height: 96px; border-radius: 10px; horizontal-stretch: 1; preferred-width: 100px;
-    Label { x: 12px; y: 12px; width: parent.width - 24px; text: data.name; font-size: 13px; font-weight: 700; color: root.selected ? Theme.accent : Theme.text-primary; }
+    Label { x: 12px; y: 12px; width: parent.width - 24px; text: data.name; font-size: 13px; font-weight: 700; color: root.selected ? Theme.panel-ink : Theme.text-primary; }
     Hint { x: 12px; y: 36px; width: parent.width - 24px; height: 52px; text: data.about; font-size: 10px; wrap: word-wrap; vertical-alignment: top; }
 }
 
@@ -55,7 +56,7 @@ component LinkLine inherits Rectangle {
             Label { text: data.name; font-size: 12px; }
             Hint { text: data.link == "" ? data.sub : data.sub + " · " + data.link; font-size: 10px; }
         }
-        if data.link != "" : VerticalLayout { alignment: center; ToolButton { text: "Copy link"; ink: Theme.accent; clicked => { Sharing.copy-link(id); } } }
+        if data.link != "" : VerticalLayout { alignment: center; ToolButton { text: "Copy link"; ink: Theme.accent-ink; clicked => { Sharing.copy-link(id); } } }
         if data.link != "" : VerticalLayout { alignment: center; ToolButton { text: "Open"; clicked => { Sharing.open-link(id); } } }
         VerticalLayout { alignment: center; ToolButton { icon: "\u{E74D}"; ink: data.can-remove ? Theme.danger : Theme.text-secondary; clicked => { Sharing.remove-link(id); } } }
     }
@@ -67,6 +68,10 @@ export component SharePage inherits Rectangle {
     Scroll {
         y: 62px; height: parent.height - self.y;
         if Sharing.busy : Upload {}
+        Card {
+            title: "To your phone"; sub: "Open a clip and press Phone, or choose several in the Gallery. Your phone reads a code and gets them straight from this PC, over your own Wi-Fi: full quality, no app, no account, no internet.";
+            HorizontalLayout { alignment: start; ToolButton { height: 32px; text: "Show the code"; on: true; clicked => { Phone.show(); } } }
+        }
         Card {
             title: "Share a clip";
             sub: "Open a clip and press Share, or right-click it in the Gallery. The link is copied by itself when the clip is up. No account needed. Anyone who has the link can watch, so do not send private things.";
@@ -82,7 +87,7 @@ export component SharePage inherits Rectangle {
                     horizontal-stretch: 1; text: Sharing.webhook; placeholder: "https://discord.com/api/webhooks/…";
                     gone => { Sharing.type-webhook(self.text); } accepted => { Sharing.type-webhook(self.text); }
                 }
-                Text { width: 60px; text: Sharing.has-webhook ? "● Ready" : ""; font-size: 11px; color: Theme.accent; vertical-alignment: center; }
+                Text { width: 60px; text: Sharing.has-webhook ? "● Ready" : ""; font-size: 11px; color: Theme.accent-ink; vertical-alignment: center; }
             }
             if Sharing.problem != "" : Text { text: Sharing.problem; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
             Hint {

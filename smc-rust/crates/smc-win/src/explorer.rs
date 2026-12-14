@@ -10,6 +10,10 @@ use crate::Result;
 pub const VIDEO_EXTS: [&str; 7] = [".mp4", ".mkv", ".mov", ".avi", ".flv", ".ts", ".webm"];
 pub const MENU_LABEL: &str = "▶ Play Fullscreen in SMC";
 
+pub const PICTURE_EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp"];
+const PICTURE: &str = "SMC.Picture";
+/// The list of programs that can be chosen in Windows Settings, Default apps.
+const PROGRAMS: &str = r"Software\RegisteredApplications";
 const PROGID: &str = "SMC.VideoFile";
 const VERB: &str = "SMCPlay";
 /// Left behind by versions from before the rename.
@@ -28,8 +32,9 @@ impl Default for ExplorerMenu {
 }
 
 impl ExplorerMenu {
-    /// Point the menu at `exe` (full path). Also repairs entries that point at an old location.
-    pub fn register(&self, exe: &str) -> Result<()> {
+    /// Put SMC into the list of "Open with", for every video. That changes no default and adds nothing
+    /// to the menu itself, so every installed SMC does it.
+    pub fn offer(&self, exe: &str) -> Result<()> {
         let command = command_for(exe);
         let icon = format!("{exe},0");
 
@@ -44,28 +49,100 @@ impl ExplorerMenu {
         self.set(&format!(r"{app}\shell\open\command"), "", &command)?;
         for ext in VIDEO_EXTS {
             self.set(&format!(r"{app}\SupportedTypes"), ext, "")?;
-
-            let verb = verb_key(ext, VERB);
-            self.set(&verb, "", MENU_LABEL)?;
-            self.set(&verb, "Icon", &icon)?;
-            self.set(&format!(r"{verb}\command"), "", &command)?;
             CURRENT_USER.create(self.path(&progids_key(ext)))?.set_bytes(PROGID, REG_NONE, &[])?;
         }
         refresh_explorer();
         Ok(())
     }
 
-    /// Remove everything `register` added (and the old ClipVault entries). Other programs'
-    /// entries for the same file types stay.
-    pub fn unregister(&self, exe: &str) -> Result<()> {
+    /// Let the user choose SMC for pictures. Windows alone decides which program opens them, so this only puts SMC into
+    /// the lists.
+    pub fn offer_pictures(&self, exe: &str) -> Result<()> {
+        let command = command_for(exe);
+        self.set(PICTURE, "", "Picture")?;
+        self.set(PICTURE, "FriendlyTypeName", "Picture")?;
+        self.set(&format!(r"{PICTURE}\DefaultIcon"), "", &format!("{exe},0"))?;
+        self.set(&format!(r"{PICTURE}\shell\open\command"), "", &command)?;
+        let about = format!(r"{PICTURE}\Capabilities");
+        self.set(&about, "ApplicationName", "SMC")?;
+        self.set(&about, "ApplicationDescription", "Your clips and pictures")?;
+        self.set(&about, "ApplicationIcon", &format!("{exe},0"))?;
+        let app = format!(r"Applications\{}", file_name(exe));
+        self.set(&app, "FriendlyAppName", "SMC")?;
+        self.set(&format!(r"{app}\shell\open\command"), "", &command)?;
+        for ext in PICTURE_EXTS {
+            self.set(&format!(r"{about}\FileAssociations"), ext, PICTURE)?;
+            self.set(&format!(r"{app}\SupportedTypes"), ext, "")?;
+            CURRENT_USER.create(self.path(&progids_key(ext)))?.set_bytes(PICTURE, REG_NONE, &[])?;
+        }
+        refresh_explorer();
+        Ok(())
+    }
+
+    pub fn offers_pictures_for(&self, exe: &str) -> bool {
+        let now = CURRENT_USER.open(self.path(&format!(r"{PICTURE}\shell\open\command"))).and_then(|k| k.get_string(""));
+        now.is_ok_and(|c| c.eq_ignore_ascii_case(&command_for(exe)))
+    }
+
+    /// Under "Default apps" in Windows Settings.
+    pub fn announce(&self) -> Result<()> {
+        CURRENT_USER.create(PROGRAMS)?.set_string("SMC", self.path(&format!(r"{PICTURE}\Capabilities")))
+    }
+
+    fn withdraw_pictures(&self) -> Result<()> {
+        self.remove(PICTURE)?;
+        for ext in PICTURE_EXTS {
+            let key = self.path(&progids_key(ext));
+            if CURRENT_USER.open(&key).and_then(|k| k.get_type(PICTURE)).is_ok() {
+                CURRENT_USER.create(&key)?.remove_value(PICTURE)?;
+            }
+        }
+        let ours = self.path(&format!(r"{PICTURE}\Capabilities"));
+        if CURRENT_USER.open(PROGRAMS).and_then(|k| k.get_string("SMC")).is_ok_and(|v| v == ours) {
+            CURRENT_USER.create(PROGRAMS)?.remove_value("SMC")?;
+        }
+        Ok(())
+    }
+
+    /// In "Open with", and as this very exe.
+    pub fn is_offered_for(&self, exe: &str) -> bool {
+        let key = self.path(&format!(r"{PROGID}\shell\open\command"));
+        let now = CURRENT_USER.open(key).and_then(|k| k.get_string(""));
+        now.is_ok_and(|c| c.eq_ignore_ascii_case(&command_for(exe)))
+    }
+
+    /// Point the menu at `exe` (full path). Also repairs entries that point at an old location.
+    pub fn register(&self, exe: &str) -> Result<()> {
+        let (command, icon) = (command_for(exe), format!("{exe},0"));
+        for ext in VIDEO_EXTS {
+            let verb = verb_key(ext, VERB);
+            self.set(&verb, "", MENU_LABEL)?;
+            self.set(&verb, "Icon", &icon)?;
+            self.set(&format!(r"{verb}\command"), "", &command)?;
+        }
+        refresh_explorer();
+        Ok(())
+    }
+
+    /// Remove what `register` added (and the old ClipVault entries).
+    pub fn unregister(&self) -> Result<()> {
+        for ext in VIDEO_EXTS {
+            for verb in [VERB, OLD_VERB] {
+                self.remove(&verb_key(ext, verb))?;
+            }
+        }
+        refresh_explorer();
+        Ok(())
+    }
+
+    /// Remove what `offer` added. Other programs' entries for the same file types stay.
+    pub fn withdraw(&self, exe: &str) -> Result<()> {
+        self.withdraw_pictures()?;
         for progid in [PROGID, OLD_PROGID] {
             self.remove(progid)?;
         }
         self.remove(&format!(r"Applications\{}", file_name(exe)))?;
         for ext in VIDEO_EXTS {
-            for verb in [VERB, OLD_VERB] {
-                self.remove(&verb_key(ext, verb))?;
-            }
             let key = self.path(&progids_key(ext));
             for progid in [PROGID, OLD_PROGID] {
                 if CURRENT_USER.open(&key).and_then(|k| k.get_type(progid)).is_ok() {
@@ -105,7 +182,7 @@ impl ExplorerMenu {
     }
 }
 
-/// The Python version also offered itself under "Default apps"; this one does not.
+/// The Python version offered itself for videos under "Default apps"; this one only for pictures, in another place.
 pub fn forget_default_app() {
     let list = r"Software\RegisteredApplications";
     if CURRENT_USER.open(list).and_then(|k| k.get_string("SMC")).is_ok_and(|v| v == r"Software\SMC\Capabilities") {
@@ -151,6 +228,9 @@ mod tests {
         let s = Scratch::new("explorer_add");
         let m = ExplorerMenu { classes: s.0.clone() };
         assert_eq!(m.command(), None);
+        m.offer(EXE).unwrap();
+        assert!(m.is_offered_for(EXE) && !m.is_offered_for(r"C:\old\SMC.exe"));
+        assert_eq!(m.command(), None, "only in the list of Open with");
         m.register(EXE).unwrap();
         assert!(m.is_registered_for(EXE));
         assert!(!m.is_registered_for(r"C:\old\SMC.exe"));
@@ -168,7 +248,12 @@ mod tests {
     fn unregister_removes_ours_and_old_ones_but_nobody_elses() {
         let s = Scratch::new("explorer_remove");
         let m = ExplorerMenu { classes: s.0.clone() };
-        m.unregister(EXE).unwrap(); // nothing there is not an error
+        m.unregister().unwrap(); // nothing there is not an error
+        m.withdraw(EXE).unwrap();
+        m.offer(EXE).unwrap();
+        m.offer_pictures(EXE).unwrap();
+        assert!(m.offers_pictures_for(EXE) && !m.offers_pictures_for(r"C:\old\SMC.exe"));
+        assert_eq!(get(&m, r"SMC.Picture\Capabilities\FileAssociations", ".webp").unwrap(), "SMC.Picture");
         m.register(EXE).unwrap();
         m.set(&verb_key(".mp4", OLD_VERB), "", "old").unwrap();
         m.set(&verb_key(".mp4", "VLCPlay"), "", "vlc").unwrap();
@@ -176,13 +261,15 @@ mod tests {
         for p in ["VLC.mp4", OLD_PROGID] {
             mp4.set_bytes(p, REG_NONE, &[]).unwrap();
         }
-        m.unregister(EXE).unwrap();
+        m.unregister().unwrap();
         assert_eq!(m.command(), None);
+        assert!(m.is_offered_for(EXE), "the menu is off, Open with stays");
+        m.withdraw(EXE).unwrap();
         assert_eq!(get(&m, &verb_key(".mp4", OLD_VERB), ""), None);
         assert_eq!(get(&m, &verb_key(".mp4", "VLCPlay"), "").unwrap(), "vlc");
         assert!(mp4.get_type("VLC.mp4").is_ok());
         assert!(mp4.get_type(PROGID).is_err() && mp4.get_type(OLD_PROGID).is_err());
-        assert!(CURRENT_USER.open(m.path(PROGID)).is_err());
+        assert!(CURRENT_USER.open(m.path(PROGID)).is_err() && CURRENT_USER.open(m.path(PICTURE)).is_err());
         assert!(CURRENT_USER.open(m.path(r"Applications\SMC.exe")).is_err());
     }
 }
