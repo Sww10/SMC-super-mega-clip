@@ -22,7 +22,7 @@ mod write;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::JoinHandle;
@@ -107,6 +107,31 @@ pub struct Figures {
     pub late: AtomicU64,
 }
 
+struct Second {
+    monitor: Monitor,
+    video: Video,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    pictures: Arc<Mutex<Ring>>,
+    problem: Arc<Mutex<Option<Error>>>,
+    seconds: u32,
+}
+
+impl Second {
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub struct Engine {
     video: Video,
     stop: Arc<AtomicBool>,
@@ -114,8 +139,14 @@ pub struct Engine {
     pictures: Arc<Mutex<Ring>>,
     sound: Arc<Mutex<Ring>>,
     dir: PathBuf,
+    ffmpeg: PathBuf,
+    from: i64,
+    primary_secs: AtomicU32,
+    second: Mutex<Option<Second>>,
+    second_share: screen::ShareSlot,
     hears: Arc<Mutex<ControlConfig>>,
-    health: Arc<Mutex<[sound::Health; mix::TRACKS]>>,
+    track_names: Vec<String>,
+    health: Arc<Mutex<Vec<sound::Health>>>,
     pub figures: Arc<Figures>,
     problem: Arc<Mutex<Option<Error>>>,
     found: Found,
@@ -140,8 +171,14 @@ impl Engine {
         monitor: Monitor, video: Video, hears: ControlConfig, dir: &Path, seconds: u32, ffmpeg: &Path,
     ) -> Result<Engine, Error> {
         let (fps, rate, keep) = (u64::from(video.fps), mix::RATE, u64::from(seconds) + 5);
+        let track_names = {
+            let t = hears.track_titles();
+            if t.is_empty() { vec!["Apps".into()] } else { t }
+        };
+        let track_count = track_names.len();
         let pictures = Arc::new(Mutex::new(Ring::new(dir, "video", fps * 10, fps * keep)?));
         let sound = Arc::new(Mutex::new(Ring::new(dir, "sound", rate * 30, rate * keep)?));
+        let from = clock::now();
         let mut e = Engine {
             video: video.clone(),
             stop: Arc::default(),
@@ -149,20 +186,25 @@ impl Engine {
             pictures: pictures.clone(),
             sound: sound.clone(),
             dir: dir.into(),
+            ffmpeg: ffmpeg.to_path_buf(),
+            from,
+            primary_secs: AtomicU32::new(seconds),
+            second: Mutex::new(None),
+            second_share: Arc::new(Mutex::new(None)),
             hears: Arc::new(Mutex::new(hears)),
-            health: Arc::default(),
+            track_names,
+            health: Arc::new(Mutex::new(vec![sound::Health::default(); track_count])),
             figures: Arc::default(),
             problem: Arc::default(),
             found: Found { codec: video.codec, by: String::new(), on_card: false },
             switch: Arc::default(),
             view: Arc::default(),
         };
-        let from = clock::now();
         let (stop, figures, problem, switch) = (e.stop.clone(), e.figures.clone(), e.problem.clone(), e.switch.clone());
-        let (view, clean) = (e.view.clone(), video.clean_mic);
+        let (view, clean, share_in) = (e.view.clone(), video.clean_mic, e.second_share.clone());
         let ((tell, found), ffmpeg) = (channel(), ffmpeg.to_path_buf());
         e.threads.push(std::thread::spawn(move || {
-            if let Err(e) = film(&monitor, &video, from, &stop, &pictures, &figures, &switch, &view, &ffmpeg, &tell) {
+            if let Err(e) = film(&monitor, &video, from, &stop, &pictures, &figures, &switch, &view, &ffmpeg, &tell, None, Some(share_in)) {
                 lock(&problem).replace(e);
             }
         }));
@@ -172,21 +214,22 @@ impl Engine {
         };
         e.video.codec = e.found.codec;
         let (stop, hears, health) = (e.stop.clone(), e.hears.clone(), e.health.clone());
+        let frame = mix::frame_bytes(track_count);
         e.threads.push(std::thread::spawn(move || {
-            sound::run(from, hears, clean, &stop, health, |b| {
-                let _ = lock(&sound).add(b, (b.len() / mix::FRAME) as u64, true);
+            sound::run(from, track_count, hears, clean, &stop, health, |b| {
+                let _ = lock(&sound).add(b, (b.len() / frame) as u64, true);
             });
         }));
         Ok(e)
     }
 
-    /// Another game, microphone or loudness, at once. Muting the third track is how push-to-talk works.
+    /// Another game, microphone or loudness, at once.
     pub fn hear(&self, what: ControlConfig) {
         *lock(&self.hears) = what;
     }
 
-    /// How the four tracks of sound are doing.
-    pub fn health(&self) -> [sound::Health; mix::TRACKS] {
+    /// How each track of sound is doing.
+    pub fn health(&self) -> Vec<sound::Health> {
         lock(&self.health).clone()
     }
 
@@ -217,13 +260,121 @@ impl Engine {
 
     /// Another length for the replay.
     pub fn keep(&self, seconds: u32) {
+        self.primary_secs.store(seconds, Ordering::Relaxed);
         let keep = u64::from(seconds) + 5;
         lock(&self.pictures).set_keep(keep * u64::from(self.video.fps));
+        self.sync_sound_keep();
+    }
+
+    fn sync_sound_keep(&self) {
+        let primary = self.primary_secs.load(Ordering::Relaxed);
+        let second = lock(&self.second).as_ref().map_or(0, |s| s.seconds);
+        let keep = u64::from(primary.max(second)) + 5;
         lock(&self.sound).set_keep(keep * mix::RATE);
     }
 
+    /// Start a dedicated replay buffer for a second monitor, sharing the existing 4-track audio ring.
+    pub fn start_second(&self, monitor: Monitor, mut video: Video, seconds: u32) -> Result<(), Error> {
+        self.stop_second();
+        let (fps, keep) = (u64::from(video.fps), u64::from(seconds) + 5);
+        let pictures = Arc::new(Mutex::new(Ring::new(&self.dir, "video2", fps * 10, fps * keep)?));
+        let stop = Arc::new(AtomicBool::new(false));
+        let problem = Arc::new(Mutex::new(None));
+        let figures = Arc::new(Figures::default());
+        let switch = Arc::new(Mutex::new(None));
+        let view = Arc::new(Mutex::new(View::All));
+        let (tell, found) = channel();
+        let (m, v, from, ffmpeg) = (monitor.clone(), video.clone(), self.from, self.ffmpeg.clone());
+        let (stop_c, pic_c, prob_c, share_out) = (stop.clone(), pictures.clone(), problem.clone(), self.second_share.clone());
+        let thread = std::thread::spawn(move || {
+            if let Err(e) = film(&m, &v, from, &stop_c, &pic_c, &figures, &switch, &view, &ffmpeg, &tell, Some(share_out), None) {
+                lock(&prob_c).replace(e);
+            }
+        });
+        let found = match found.recv_timeout(OPENS_WITHIN) {
+            Ok(f) => f,
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = thread.join();
+                return Err(lock(&problem).take().unwrap_or(Error::Driver("no encoder answers for second screen".into())));
+            }
+        };
+        video.codec = found.codec;
+        *lock(&self.second) = Some(Second {
+            monitor,
+            video,
+            stop,
+            thread: Some(thread),
+            pictures,
+            problem,
+            seconds,
+        });
+        self.sync_sound_keep();
+        Ok(())
+    }
+
+    /// Stop the second-monitor replay buffer and free its encoder and disk files.
+    pub fn stop_second(&self) {
+        let old = lock(&self.second).take();
+        drop(old);
+        self.sync_sound_keep();
+    }
+
+    /// Update the retention length of the second-monitor replay buffer.
+    pub fn keep_second(&self, seconds: u32) {
+        if let Some(s) = lock(&self.second).as_mut() {
+            s.seconds = seconds;
+            let keep = u64::from(seconds) + 5;
+            lock(&s.pictures).set_keep(keep * u64::from(s.video.fps));
+        }
+        self.sync_sound_keep();
+    }
+
+    /// Whether the second-monitor buffer is active.
+    pub fn second_active(&self) -> bool {
+        lock(&self.second).is_some()
+    }
+
+    /// Which monitor the second buffer is currently recording, if active.
+    pub fn second_monitor(&self) -> Option<Monitor> {
+        lock(&self.second).as_ref().map(|s| s.monitor.clone())
+    }
+
+    /// Why the second-monitor stream stopped by itself. Says it once.
+    pub fn second_problem(&self) -> Option<Error> {
+        lock(&self.second).as_ref().and_then(|s| lock(&s.problem).take())
+    }
+
+    /// Take the last `seconds` from the second monitor's replay buffer.
+    pub fn take_second(&self, seconds: u32) -> Result<Taken, Error> {
+        let (pictures, video) = {
+            let guard = lock(&self.second);
+            let s = guard.as_ref().ok_or_else(|| Error::Driver("second screen replay is off".into()))?;
+            (s.pictures.clone(), s.video.clone())
+        };
+        let fps = u64::from(video.fps);
+        let mut p = lock(&pictures);
+        let end = p.pieces();
+        let nothing = || Error::Driver("nothing is recorded on the second screen yet".into());
+        let (first, cut) = p.cut(end.saturating_sub(u64::from(seconds) * fps))?.ok_or_else(nothing)?;
+        let sound_byte = first * mix::RATE / fps * mix::frame_bytes(self.track_names.len()) as u64;
+        let sound_hold = lock(&self.sound).hold(sound_byte);
+        Ok(Taken {
+            length: (end - first) as f64 / fps as f64,
+            first,
+            pictures: cut,
+            video,
+            dir: self.dir.clone(),
+            sound: self.sound.clone(),
+            _sound_hold: sound_hold,
+            track_names: self.track_names.clone(),
+            _ring: pictures.clone(),
+        })
+    }
+
     pub fn bytes_on_disk(&self) -> u64 {
-        lock(&self.pictures).bytes() + lock(&self.sound).bytes()
+        let second = lock(&self.second).as_ref().map_or(0, |s| lock(&s.pictures).bytes());
+        lock(&self.pictures).bytes() + lock(&self.sound).bytes() + second
     }
 
     /// Take the last seconds, to be written later. Never longer than asked: it begins at the first key picture.
@@ -233,6 +384,8 @@ impl Engine {
         let end = p.pieces();
         let nothing = || Error::Driver("nothing is recorded yet".into());
         let (first, pictures) = p.cut(end.saturating_sub(u64::from(seconds) * fps))?.ok_or_else(nothing)?;
+        let sound_byte = first * mix::RATE / fps * mix::frame_bytes(self.track_names.len()) as u64;
+        let sound_hold = lock(&self.sound).hold(sound_byte);
         Ok(Taken {
             length: (end - first) as f64 / fps as f64,
             first,
@@ -240,18 +393,21 @@ impl Engine {
             video: self.video.clone(),
             dir: self.dir.clone(),
             sound: self.sound.clone(),
+            _sound_hold: sound_hold,
+            track_names: self.track_names.clone(),
             _ring: self.pictures.clone(),
         })
     }
 
     /// Write everything from now on into a file, until `Recording::end`.
     pub fn record(&self, ffmpeg: &Path, to: &Path) -> Result<Recording, Error> {
-        Recording::start(ffmpeg, to, &self.video, &self.pictures, &self.sound)
+        Recording::start(ffmpeg, to, &self.video, &self.pictures, &self.sound, &self.track_names)
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stop_second();
         self.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -265,8 +421,9 @@ impl Drop for Engine {
 fn film(
     m: &Monitor, v: &Video, from: i64, stop: &AtomicBool, ring: &Mutex<Ring>, figures: &Figures, switch: &Mutex<Option<Monitor>>,
     view: &Mutex<View>, ffmpeg: &Path, tell: &Sender<Found>,
+    share_out: Option<screen::ShareSlot>, share_in: Option<screen::ShareSlot>,
 ) -> Result<(), Error> {
-    let mut screen = screen::Screen::open(m, v, PLACES, v.pointer)?;
+    let mut screen = screen::Screen::open_shared(m, v, PLACES, v.pointer, share_out, share_in)?;
     let (mut encoder, found) = encode::open(&screen, v, ffmpeg)?;
     let timer = clock::Timer::new()?;
     clock::hurry();

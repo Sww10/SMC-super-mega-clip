@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use smc_audio::control::{merged_excludes, ControlConfig};
 use smc_audio::scene;
-use smc_core::config::{CaptureMode, Encoder, Level, MicDevice, MicMode, QualityPreset};
+use smc_core::config::{AudioTrack, CaptureMode, Encoder, Level, MicDevice, MicMode, QualityPreset, TrackKind};
 use smc_core::hotkey::Hotkey;
 use smc_core::replay::{buffer_seconds, Slot};
 use smc_json::Value;
@@ -29,6 +29,8 @@ pub const KEY_SHOT_AREA: u32 = 21;
 pub const KEY_LAST_SHOT: u32 = 22;
 pub const KEY_DRAW_SHOT: u32 = 23;
 pub const KEY_TO_PHONE: u32 = 24;
+pub const KEY_SECOND_SAVE: u32 = 25;
+pub const KEY_SECOND_TOGGLE: u32 = 26;
 
 /// OBS's names of the four sound tracks, in the order of `Settings::audio_levels`.
 pub const INPUTS: [&str; 4] = ["Game Audio", "Discord Audio", smc_obs::setup::MIC_INPUT, "Other Apps Audio"];
@@ -47,6 +49,8 @@ pub struct Fixed {
     pub mic_noise_filter: bool,
     /// The user wishes for SMC's own engine in the place of OBS.
     pub own_engine: bool,
+    /// Ordered track kinds/names for SMC's own engine (volume/mute changes apply live without restart).
+    pub track_layout: Vec<TrackKind>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,12 +60,18 @@ pub struct Options {
     pub sort_by_game: bool,
     /// Record the monitor the mouse is on, not always the main one.
     pub follow_mouse: bool,
+    /// Keep a dedicated replay buffer for the second monitor.
+    pub second_monitor: bool,
+    pub second_monitor_secs: u32,
     pub mic: MicDevice,
     /// Record the microphone only while this is held.
     pub push_to_talk: Option<Hotkey>,
     pub game_exe: String,
     pub exclude_exes: Vec<String>,
+    /// Legacy 4-track levels for OBS compatibility.
     pub levels: [Level; 4],
+    /// Ordered dynamic audio tracks for SMC's own engine.
+    pub tracks: Vec<AudioTrack>,
     pub keys: Vec<(u32, Hotkey)>,
     /// What Print Screen and Win + Shift + S do; `None`: what Windows does with them.
     pub snip: [Option<u32>; 2],
@@ -86,6 +96,8 @@ impl Options {
             (KEY_LAST_SHOT, &s.hotkey_last_shot),
             (KEY_DRAW_SHOT, &s.hotkey_draw_shot),
             (KEY_TO_PHONE, &s.hotkey_to_phone),
+            (KEY_SECOND_SAVE, &s.hotkey_second_monitor_save),
+            (KEY_SECOND_TOGGLE, &s.hotkey_second_monitor_toggle),
         ];
         let quality = c.picture();
         let slots = c.slots.iter().enumerate().filter(|(_, x)| x.enabled);
@@ -106,11 +118,14 @@ impl Options {
             push_to_talk: Hotkey::parse(&c.hotkey_mic_ptt).filter(|_| c.mic_mode == MicMode::PushToTalk),
             sort_by_game: c.auto_sort_by_game,
             follow_mouse: s.follow_mouse_monitor && c.capture != CaptureMode::Game,
+            second_monitor: s.second_monitor_replay,
+            second_monitor_secs: s.second_monitor_seconds.clamp(5, 3600) as u32,
             mic: c.mic_device,
             slots: c.slots,
             game_exe: s.audio_game_exe.trim().to_string(),
             exclude_exes: merged_excludes(&s.audio_exclude_exes),
-            levels: s.audio_levels,
+            levels: s.legacy_audio_levels(),
+            tracks: s.audio_tracks.clone(),
             fixed: Fixed {
                 engine: engine.into(),
                 audio_dir: data.join("audio"),
@@ -119,6 +134,7 @@ impl Options {
                 capture: c.capture,
                 mic_noise_filter: s.mic_noise_suppression,
                 own_engine: s.own_engine,
+                track_layout: s.audio_tracks.iter().map(|t| t.kind.clone()).collect(),
             },
         }
     }
@@ -183,6 +199,7 @@ impl Options {
             game_pid,
             mic: self.mic.clone(),
             exclude_exes: self.exclude_exes.clone(),
+            tracks: self.tracks.clone(),
             ..ControlConfig::default()
         }
     }

@@ -22,8 +22,6 @@ use crate::{lock, mix, Error, Video};
 
 /// So long a clip waits at most for the sound of its last moment.
 const SOUND_WAIT: Duration = Duration::from_millis(500);
-/// Names of the tracks in the file.
-const TRACKS: [&str; mix::TRACKS] = ["Game", "Discord", "Mic", "Other Apps"];
 /// So that no console window flashes over the game.
 pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
 static PIPES: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +30,7 @@ static PIPES: AtomicU64 = AtomicU64::new(0);
 const END_WITHIN: Duration = Duration::from_secs(60);
 
 /// `live`: the pictures come while they are made.
-fn ffmpeg(tool: &Path, v: &Video, live: bool) -> Command {
+fn ffmpeg(tool: &Path, v: &Video, live: bool, track_count: usize) -> Command {
     let mut c = Command::new(tool);
     c.creation_flags(NO_WINDOW).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     // Without the two about probing it would think about the first five seconds before it writes anything.
@@ -42,16 +40,17 @@ fn ffmpeg(tool: &Path, v: &Video, live: bool) -> Command {
         c.args(["-use_wallclock_as_timestamps", "1"]);
     }
     c.args(["-f", v.codec.raw(), "-framerate", &v.fps.to_string(), "-i", "pipe:0"]);
-    c.args(["-f", "s16le", "-ar", "48000", "-ac", &(mix::TRACKS * 2).to_string()]);
+    c.args(["-f", "s16le", "-ar", "48000", "-ac", &(track_count * 2).to_string()]);
     c
 }
 
-/// The four tracks out of the second input.
-fn tracks(c: &mut Command, v: &Video) {
-    let parts: Vec<_> = (0..mix::TRACKS).map(|t| format!("[1:a]pan=stereo|c0=c{}|c1=c{}[t{t}]", t * 2, t * 2 + 1)).collect();
+/// The named tracks out of the second input.
+fn tracks(c: &mut Command, v: &Video, track_names: &[String]) {
+    let parts: Vec<_> = (0..track_names.len()).map(|t| format!("[1:a]pan=stereo|c0=c{}|c1=c{}[t{t}]", t * 2, t * 2 + 1)).collect();
     c.args(["-filter_complex", &parts.join(";"), "-map", "0:v"]);
-    for (t, name) in TRACKS.iter().enumerate() {
-        c.args(["-map", &format!("[t{t}]"), &format!("-metadata:s:a:{t}"), &format!("title={name}")]);
+    for (t, name) in track_names.iter().enumerate() {
+        let clean = name.replace(['\r', '\n'], " ");
+        c.args(["-map", &format!("[t{t}]"), &format!("-metadata:s:a:{t}"), &format!("title={clean}")]);
     }
     // Raw pictures carry no time.
     c.args(["-bsf:v", &format!("setts=pts=N/{0}/TB:dts=N/{0}/TB", v.fps)]);
@@ -84,6 +83,9 @@ pub struct Taken {
     /// Seconds.
     pub(crate) length: f64,
     pub(crate) sound: Arc<Mutex<Ring>>,
+    /// Keeps the needed sound ring chunks alive until `write()` reads them.
+    pub(crate) _sound_hold: Arc<AtomicU64>,
+    pub(crate) track_names: Vec<String>,
     /// Its files stay as long as the ring does.
     pub(crate) _ring: Arc<Mutex<Ring>>,
 }
@@ -92,17 +94,18 @@ impl Taken {
     /// Blocks until the file is complete. `to` says by its name what kind of file it becomes.
     pub fn write(&self, tool: &Path, to: &Path) -> Result<(), Error> {
         let wanted = self.first * mix::RATE / u64::from(self.video.fps);
+        let frame = mix::frame_bytes(self.track_names.len()) as u64;
         // The sound is written a little later than the pictures.
         wait_for(&self.sound, wanted + (self.length * mix::RATE as f64) as u64);
-        let sound = lock(&self.sound).cut_from(wanted * mix::FRAME as u64)?.ok_or_else(|| Error::Driver("no sound is recorded yet".into()))?;
+        let sound = lock(&self.sound).cut_from(wanted * frame)?.ok_or_else(|| Error::Driver("no sound is recorded yet".into()))?;
         let names: Vec<_> = sound.files.iter().filter_map(|(p, _)| Some(p.file_name()?.to_str()?.to_string())).collect();
         let to = std::path::absolute(to)?;
 
-        let mut c = ffmpeg(tool, &self.video, false);
+        let mut c = ffmpeg(tool, &self.video, false, self.track_names.len());
         c.current_dir(&self.dir); // so that the names are short
         c.args(["-skip_initial_bytes", &sound.skip.to_string()]);
         c.args(["-i", &format!("concat:{}", names.join("|"))]);
-        tracks(&mut c, &self.video);
+        tracks(&mut c, &self.video, &self.track_names);
         c.args(["-t", &format!("{:.6}", self.length)]).arg(to);
         let mut child = c.spawn()?;
         // It ends the line itself once it has enough.
@@ -121,6 +124,7 @@ pub struct Recording {
     pipe: String,
     pictures: Arc<Mutex<Ring>>,
     sound: Arc<Mutex<Ring>>,
+    sound_frame: u64,
     /// The picture it begins with.
     first: u64,
     /// The bytes of both where it ends.
@@ -130,10 +134,18 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub(crate) fn start(tool: &Path, to: &Path, video: &Video, pictures: &Arc<Mutex<Ring>>, sound: &Arc<Mutex<Ring>>) -> Result<Recording, Error> {
+    pub(crate) fn start(
+        tool: &Path,
+        to: &Path,
+        video: &Video,
+        pictures: &Arc<Mutex<Ring>>,
+        sound: &Arc<Mutex<Ring>>,
+        track_names: &[String],
+    ) -> Result<Recording, Error> {
         let (first, byte) = lock(pictures).newest_start();
         let ends = [0; 2].map(|_| Arc::new(AtomicU64::new(u64::MAX)));
-        let from = first * mix::RATE / u64::from(video.fps) * mix::FRAME as u64;
+        let sound_frame = mix::frame_bytes(track_names.len()) as u64;
+        let from = first * mix::RATE / u64::from(video.fps) * sound_frame;
         let (see, hear) = (Follow::new(pictures, byte, &ends[0]), Follow::new(sound, from, &ends[1]));
 
         let pipe = format!(r"\\.\pipe\smc-sound-{}-{}", std::process::id(), PIPES.fetch_add(1, Ordering::Relaxed));
@@ -146,9 +158,9 @@ impl Recording {
             }
             Owned::new(h)
         };
-        let mut c = ffmpeg(tool, video, true);
+        let mut c = ffmpeg(tool, video, true, track_names.len());
         c.args(["-i", &pipe]);
-        tracks(&mut c, video);
+        tracks(&mut c, video, track_names);
         // If the PC loses its power the file can still be played up to there. `delay_moov`: without it the
         // sound is 21 ms late, because the file can not say that its first piece is only a run-up.
         if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
@@ -173,6 +185,7 @@ impl Recording {
             pipe,
             pictures: pictures.clone(),
             sound: sound.clone(),
+            sound_frame,
             first,
             ends,
             words: Some(words),
@@ -193,7 +206,7 @@ impl Recording {
         let sample = |picture: u64| picture * mix::RATE / u64::from(self.video.fps);
         let until = sample(self.first) + sample(pieces.max(self.first) - self.first);
         self.ends[0].store(bytes, Ordering::Relaxed);
-        self.ends[1].store(until * mix::FRAME as u64, Ordering::Relaxed);
+        self.ends[1].store(until * self.sound_frame, Ordering::Relaxed);
         wait_for(&self.sound, until);
     }
 

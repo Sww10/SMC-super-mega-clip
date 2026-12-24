@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use smc_audio::ControlConfig;
 use nnnoiseless::DenoiseState;
-use smc_core::config::MicDevice;
+use smc_core::config::{MicDevice, TrackKind};
 use windows::core::{implement, Interface, Ref, Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
@@ -24,8 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 
-use crate::mix::{Mix, Place, LATE, RATE, TRACKS};
-use crate::programs::{plan, Process, Processes, DISCORD, GAME, MIC, OTHER};
+use crate::mix::{Mix, Place, LATE, RATE};
+use crate::programs::{plan, Process, Processes};
 use crate::{clock, lock};
 
 /// How often SMC looks who is there.
@@ -99,16 +99,24 @@ impl Drop for Source {
     }
 }
 
-/// Runs until `stop`. `zero`: the moment that is sample 0. `write` gets all four tracks in order.
-pub fn run(zero: i64, config: Arc<Mutex<ControlConfig>>, clean: bool, stop: &AtomicBool, health: Arc<Mutex<[Health; TRACKS]>>, mut write: impl FnMut(&[u8])) {
-    let mix = Arc::new(Mutex::new(Mix::default()));
+/// Runs until `stop`. `zero`: the moment that is sample 0. `write` gets all `track_count` tracks in order.
+pub fn run(
+    zero: i64,
+    track_count: usize,
+    config: Arc<Mutex<ControlConfig>>,
+    clean: bool,
+    stop: &AtomicBool,
+    health: Arc<Mutex<Vec<Health>>>,
+    mut write: impl FnMut(&[u8]),
+) {
+    let mix = Arc::new(Mutex::new(Mix::new(track_count)));
     let (done, wait) = channel::<()>();
     let keeper = {
         let (mix, config) = (mix.clone(), config.clone());
         std::thread::spawn(move || {
             // SAFETY: as in `Source::start`.
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let mut sources = Sources { clean, ..Default::default() };
+            let mut sources = Sources::new(track_count, clean);
             while wait.recv_timeout(if sources.starting() { LOOK_SOON } else { LOOK }) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 let config = lock(&config).clone();
                 sources.keep_up(&config, zero, &mix);
@@ -118,18 +126,20 @@ pub fn run(zero: i64, config: Arc<Mutex<ControlConfig>>, clean: bool, stop: &Ato
     };
     // What is written now was heard LATE ago. The louder one of then and now counts, so that push-to-talk
     // does not swallow the end of a word.
-    let mut lately: VecDeque<(Instant, [f32; TRACKS])> = VecDeque::new();
+    let mut lately: VecDeque<(Instant, Vec<f32>)> = VecDeque::new();
     let late = Duration::from_micros(LATE * 1_000_000 / RATE);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(WRITE);
-        lately.push_back((Instant::now(), gains(&lock(&config))));
+        lately.push_back((Instant::now(), gains(&lock(&config), track_count)));
         while lately.front().is_some_and(|(t, _)| t.elapsed() > late) {
             lately.pop_front();
         }
-        let gains = std::array::from_fn(|t| lately.iter().map(|(_, g)| g[t]).fold(0.0, f32::max));
+        let gains: Vec<f32> = (0..track_count)
+            .map(|t| lately.iter().map(|(_, g)| g[t]).fold(0.0, f32::max))
+            .collect();
         let bytes = {
             let mut m = lock(&mix);
-            m.set_gains(gains);
+            m.set_gains(&gains);
             m.take(clock::samples_since(zero).saturating_sub(LATE))
         };
         write(&bytes);
@@ -138,8 +148,8 @@ pub fn run(zero: i64, config: Arc<Mutex<ControlConfig>>, clean: bool, stop: &Ato
     let _ = keeper.join();
 }
 
-fn gains(c: &ControlConfig) -> [f32; TRACKS] {
-    std::array::from_fn(|t| if c.mutes[t] { 0.0 } else { c.gains[t].clamp(0.0, 4.0) })
+fn gains(c: &ControlConfig, count: usize) -> Vec<f32> {
+    (0..count).map(|t| c.track_gain(t).clamp(0.0, 4.0)).collect()
 }
 
 /// Takes the noise out of a voice, a hundredth of a second at a time.
@@ -179,37 +189,46 @@ impl Quiet {
 }
 
 /// Those of each track.
-#[derive(Default)]
 struct Sources {
-    of: [HashMap<From, Source>; TRACKS],
+    of: Vec<HashMap<From, Source>>,
     /// Less noise in the microphone.
     clean: bool,
 }
 
 impl Sources {
+    fn new(track_count: usize, clean: bool) -> Sources {
+        Sources { of: (0..track_count).map(|_| HashMap::new()).collect(), clean }
+    }
+
     fn starting(&self) -> bool {
         self.of.iter().flat_map(HashMap::values).any(|s| s.state() == STARTING)
     }
 
-    fn health(&self) -> [Health; TRACKS] {
-        std::array::from_fn(|t| Health {
-            heard: self.of[t].values().filter(|s| s.state() == HEARD).count(),
-            problem: self.of[t].values().find_map(|s| lock(&s.why).clone()),
-        })
+    fn health(&self) -> Vec<Health> {
+        self.of
+            .iter()
+            .map(|m| Health {
+                heard: m.values().filter(|s| s.state() == HEARD).count(),
+                problem: m.values().find_map(|s| lock(&s.why).clone()),
+            })
+            .collect()
     }
 
     fn keep_up(&mut self, config: &ControlConfig, zero: i64, mix: &Arc<Mutex<Mix>>) {
         let all = processes();
         let plan = plan(config, &all, &playing().unwrap_or_default());
         let mic = mic(&config.mic);
-        for t in [GAME, DISCORD, MIC, OTHER] {
-            let wanted: Vec<From> = if t == MIC {
+        let n = self.of.len().min(config.tracks.len());
+        // Once every track's newly-started sources are heard, old duplicate sources stop immediately.
+        let moved = (0..n).all(|idx| self.of[idx].values().all(|s| s.state() != STARTING));
+        for t in 0..n {
+            let kind = &config.tracks[t].kind;
+            let wanted: Vec<From> = if *kind == TrackKind::Mic {
                 mic.iter().cloned().map(From::Mic).collect()
             } else {
-                plan.tracks[t].iter().map(|p| From::Program(*p)).collect()
+                plan.tracks.get(t).into_iter().flatten().map(|p| From::Program(*p)).collect()
             };
-            // Once the new track of a program is heard, the old one stops, so nothing is missing between them.
-            let moved = [GAME, DISCORD].iter().all(|t| self.of[*t].values().all(|s| s.state() != STARTING));
+            let is_other = *kind == TrackKind::Other;
             self.of[t].retain(|from, s| {
                 if wanted.contains(from) {
                     s.wanted = Instant::now();
@@ -217,7 +236,7 @@ impl Sources {
                 }
                 match from {
                     From::Mic(_) => false,
-                    From::Program(p) if t == OTHER && moved && plan.not_other.contains(p) => false,
+                    From::Program(p) if moved && ((is_other && plan.not_other.contains(p)) || plan.tracks.iter().enumerate().any(|(ot, set)| ot != t && set.contains(p))) => false,
                     From::Program(p) => all.contains_key(p) && s.wanted.elapsed() < GRACE,
                 }
             });
