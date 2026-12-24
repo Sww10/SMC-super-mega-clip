@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Icon, Label, Hint, ToolButton, Slider } from "widgets.slint";
+import { Icon, Label, Hint, ToolButton, Slider, Glider, ScrollBar } from "widgets.slint";
 import { Sharing } from "share.slint";
 
 export struct CutMark { from: float, to: float, text: string, selected: bool }
@@ -289,7 +289,8 @@ export component PlayerPage inherits Rectangle {
         : 44px + 50px + 8px + panel-height + 12px;
     // One panel, one time axis: pictures and sound tracks begin and end at the same place.
     property <length> gutter: Player.show-tracks ? 276px : 18px;
-    property <length> lanes: Player.show-tracks ? max(1, Player.tracks.length) * 44px : 0px;
+    property <length> lanes-full: max(1, Player.tracks.length) * 44px;
+    property <length> lanes: Player.show-tracks ? min(lanes-full, 5 * 44px) : 0px;
     property <length> panel-height: 102px + lanes + (pills ? 32px : 0px) + (muted ? 32px : 0px) + (Player.show-tracks ? 38px : 0px);
     property <length> room: max(120px, root.height - top - below);
 
@@ -390,10 +391,19 @@ export component PlayerPage inherits Rectangle {
             Hint { text: Player.show-wave ? "With the wave of all tracks" : "Click to jump, drag to look"; font-size: 10px; }
         }
         if Player.show-tracks : Rectangle {
-            x: 6px; y: 100px; width: parent.width - 12px; height: lanes;
+            x: 6px; y: 100px; width: parent.width - 12px; height: lanes; clip: true;
             if Player.tracks.length == 0 : Hint { text: "This clip has no sound."; horizontal-alignment: center; vertical-alignment: center; }
-            for t[i] in Player.tracks : TrackRow { data: t; index: i; side: gutter; rest: 12px; x: 0; y: i * 44px; width: parent.width; }
-            if Player.tracks.length > 0 : Rectangle { x: line.x-of(Player.position) - 1px; y: -2px; width: 2px; height: parent.height - 2px; background: Theme.text-primary; }
+            lanes-scroll := Glider {
+                width: parent.width; height: parent.height;
+                content-width: self.width; content-height: lanes-full;
+                for t[i] in Player.tracks : TrackRow { data: t; index: i; side: gutter; rest: 12px; x: 0; y: i * 44px; width: parent.width; }
+                if Player.tracks.length > 0 : Rectangle { x: line.x-of(Player.position) - 1px; y: -2px; width: 2px; height: max(parent.height, lanes-full) - 2px; background: Theme.text-primary; }
+            }
+            ScrollBar {
+                x: parent.width - 8px; height: parent.height;
+                content-y: lanes-scroll.content-y; content-height: lanes-scroll.content-height;
+                jump(y) => { lanes-scroll.jump(y); }
+            }
         }
         if pills : HorizontalLayout {
             x: 10px; y: 102px + lanes; width: parent.width - 20px; height: 24px; spacing: 6px;

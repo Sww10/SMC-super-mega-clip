@@ -1,10 +1,17 @@
 //! Which programs are on screen, to find out what is being played.
 
-use windows::core::{BOOL, PWSTR};
+use std::collections::HashMap;
+
+use windows::core::{Interface, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Media::Audio::{
+    eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -185,6 +192,67 @@ fn fills_monitor(hwnd: HWND) -> bool {
     }
     let (w, s) = (rect(hwnd), m.rcMonitor);
     w.left <= s.left && w.top <= s.top && w.right >= s.right && w.bottom >= s.bottom
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioApp {
+    /// Lowercase executable file name, e.g. `"spotify.exe"`.
+    pub exe: String,
+    /// Clean human-readable display name, e.g. `"Spotify"`.
+    pub name: String,
+    /// Full executable path for extracting the app icon.
+    pub path: String,
+}
+
+/// Every running app with an active (non-expired) WASAPI playback session, grouped by lowercase `.exe`.
+pub fn active_audio_apps(exclude: &[String]) -> Vec<AudioApp> {
+    let mut by_exe: HashMap<String, String> = HashMap::new();
+    let me = std::process::id();
+    // SAFETY: plain COM/WASAPI enumeration; COM initialized and balanced on this thread if newly initialized.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uninit = init.is_ok();
+        let _ = (|| -> windows::core::Result<()> {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let speakers = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            for d in 0..speakers.GetCount()? {
+                let Ok(manager) = speakers.Item(d).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else {
+                    continue;
+                };
+                let Ok(list) = manager.GetSessionEnumerator() else { continue };
+                for i in 0..list.GetCount()? {
+                    let Ok(one) = list.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                    if one.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
+                        continue;
+                    }
+                    let Ok(pid) = one.GetProcessId() else { continue };
+                    if pid == 0 || pid == me {
+                        continue;
+                    }
+                    let Some(path) = exe_path(pid) else { continue };
+                    let Some(file) = path.rsplit('\\').next() else { continue };
+                    let exe = file.to_lowercase();
+                    if exe.is_empty() || exe == "smc.exe" || exclude.iter().any(|e| e.eq_ignore_ascii_case(&exe)) {
+                        continue;
+                    }
+                    by_exe.entry(exe).or_insert(path);
+                }
+            }
+            Ok(())
+        })();
+        if uninit {
+            CoUninitialize();
+        }
+    }
+    let mut apps: Vec<AudioApp> = by_exe
+        .into_iter()
+        .map(|(exe, path)| {
+            let name = smc_core::stats::app_name(&exe);
+            AudioApp { exe, name, path }
+        })
+        .collect();
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.exe.cmp(&b.exe)));
+    apps
 }
 
 const ICON: i32 = 64;

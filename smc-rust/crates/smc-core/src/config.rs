@@ -163,6 +163,148 @@ impl Default for Level {
     }
 }
 
+/// Maximum number of recording audio tracks (3 built-in + up to 9 user-added apps).
+pub const MAX_AUDIO_TRACKS: usize = 12;
+
+/// What a single recording audio track captures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Game,
+    Mic,
+    Other,
+    /// A user-added application track matched by lowercase `.exe` file name.
+    App { exe: String, name: String, path: String },
+}
+
+impl TrackKind {
+    /// Display name in the UI.
+    pub fn label(&self) -> &str {
+        match self {
+            TrackKind::Game => "Game",
+            TrackKind::Mic => "Microphone",
+            TrackKind::Other => "Other apps",
+            TrackKind::App { name, exe, .. } => if name.is_empty() { exe } else { name },
+        }
+    }
+
+    /// Track title embedded into recorded MP4/MKV metadata.
+    pub fn file_title(&self) -> &str {
+        match self {
+            TrackKind::Game => "Game",
+            TrackKind::Mic => "Mic",
+            TrackKind::Other => "Other Apps",
+            TrackKind::App { name, exe, .. } => if name.is_empty() { exe } else { name },
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, TrackKind::App { .. })
+    }
+
+    pub fn app_exe(&self) -> Option<&str> {
+        match self {
+            TrackKind::App { exe, .. } => Some(exe.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// One recording audio track in the user's chosen order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub kind: TrackKind,
+    pub percent: u32,
+    pub muted: bool,
+}
+
+impl AudioTrack {
+    pub fn builtin(kind: TrackKind, level: Level) -> AudioTrack {
+        AudioTrack { kind, percent: level.percent.min(100), muted: level.muted }
+    }
+
+    pub fn app(exe: &str, name: String, path: String) -> AudioTrack {
+        let exe = normalize_exe(exe);
+        let name = if name.trim().is_empty() { crate::stats::app_name(&exe) } else { name.trim().to_string() };
+        AudioTrack { kind: TrackKind::App { exe, name, path }, percent: 100, muted: false }
+    }
+
+    pub fn level(&self) -> Level {
+        Level { percent: self.percent.min(100), muted: self.muted }
+    }
+}
+
+/// Normalize an executable name or path to lowercase `name.exe`.
+pub fn normalize_exe(s: &str) -> String {
+    let base = s.trim().rsplit(['\\', '/']).next().unwrap_or("").trim().to_lowercase();
+    if base.is_empty() {
+        return String::new();
+    }
+    if base.ends_with(".exe") { base } else { format!("{base}.exe") }
+}
+
+/// Default 3 built-in tracks (Microphone, Game, Other apps) — no hardcoded Discord track.
+pub fn default_audio_tracks(levels: &[Level; 4]) -> Vec<AudioTrack> {
+    vec![
+        AudioTrack::builtin(TrackKind::Mic, levels[2]),
+        AudioTrack::builtin(TrackKind::Game, levels[0]),
+        AudioTrack::builtin(TrackKind::Other, levels[3]),
+    ]
+}
+
+/// Guarantee all 3 built-in tracks exist once, deduplicate custom apps, and clamp percent/count.
+pub fn normalize_audio_tracks(mut tracks: Vec<AudioTrack>, fallback_levels: &[Level; 4]) -> Vec<AudioTrack> {
+    let mut seen = [false; 3]; // [game, mic, other]
+    let mut seen_apps: Vec<String> = vec![];
+    tracks.retain_mut(|t| {
+        t.percent = t.percent.min(100);
+        match &mut t.kind {
+            TrackKind::Game => {
+                if seen[0] { return false; }
+                seen[0] = true;
+                true
+            }
+            TrackKind::Mic => {
+                if seen[1] { return false; }
+                seen[1] = true;
+                true
+            }
+            TrackKind::Other => {
+                if seen[2] { return false; }
+                seen[2] = true;
+                true
+            }
+            TrackKind::App { exe, name, .. } => {
+                *exe = normalize_exe(exe);
+                if exe.is_empty() || seen_apps.contains(exe) {
+                    return false;
+                }
+                if name.trim().is_empty() {
+                    *name = crate::stats::app_name(exe);
+                }
+                seen_apps.push(exe.clone());
+                true
+            }
+        }
+    });
+    if !seen[1] {
+        tracks.insert(0, AudioTrack::builtin(TrackKind::Mic, fallback_levels[2]));
+    }
+    if !seen[0] {
+        tracks.push(AudioTrack::builtin(TrackKind::Game, fallback_levels[0]));
+    }
+    if !seen[2] {
+        tracks.push(AudioTrack::builtin(TrackKind::Other, fallback_levels[3]));
+    }
+    while tracks.len() > MAX_AUDIO_TRACKS {
+        if let Some(pos) = tracks.iter().rposition(|t| !t.kind.is_builtin()) {
+            tracks.remove(pos);
+        } else {
+            break;
+        }
+    }
+    tracks
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub theme_id: String,

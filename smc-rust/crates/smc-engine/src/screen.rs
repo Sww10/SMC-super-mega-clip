@@ -1,11 +1,12 @@
 //! Pictures of a monitor, made into the size and colours of the video. All of it happens on the card.
 
 use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
 
 use smc_win::capture::output_of;
 use smc_win::monitor::Monitor;
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HMODULE, LUID, RECT};
+use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_MODE_ROTATION_IDENTITY, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
@@ -14,7 +15,19 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::pointer::Pointer;
-use crate::{clock, made_one, Error, Video};
+use crate::{clock, lock, made_one, Error, Video};
+
+/// A GPU texture shared by the second-monitor capture stream so the primary stream can follow the mouse
+/// onto the second monitor without opening a second DXGI Desktop Duplication session on the same output.
+#[derive(Clone, Debug)]
+pub struct SharedFrame {
+    pub monitor_id: String,
+    /// `IDXGIResource::GetSharedHandle` value (0 while the second stream is still opening).
+    pub handle: usize,
+    pub turns: i32,
+}
+
+pub type ShareSlot = Arc<Mutex<Option<SharedFrame>>>;
 
 /// A monitor that can not be copied is asked again only so often (100 ns).
 const RETRY: i64 = clock::SECOND / 4;
@@ -57,6 +70,7 @@ pub struct Screen {
     /// Who made the card: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel.
     pub maker_id: u32,
     video: Video,
+    monitor_id: String,
     output: IDXGIOutput,
     way: Option<Way>,
     copy: Option<IDXGIOutputDuplication>,
@@ -72,11 +86,34 @@ pub struct Screen {
     /// The one the way is set up for.
     shown: View,
     retry: i64,
+    /// Published by the second-monitor stream when this `Screen` owns it.
+    share_out: Option<ShareSlot>,
+    /// Read by the primary stream when `follow_mouse` lands on the second monitor.
+    share_in: Option<ShareSlot>,
+    opened_share: Option<(usize, ID3D11Texture2D)>,
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.share_out {
+            *lock(slot) = None;
+        }
+    }
 }
 
 impl Screen {
     /// `pointer`: whether the mouse is in the video.
     pub fn open(m: &Monitor, v: &Video, places: usize, pointer: bool) -> std::result::Result<Screen, Error> {
+        Self::open_shared(m, v, places, pointer, None, None)
+    }
+
+    pub fn open_shared(
+        m: &Monitor, v: &Video, places: usize, pointer: bool, share_out: Option<ShareSlot>, share_in: Option<ShareSlot>,
+    ) -> std::result::Result<Screen, Error> {
+        // Claim the monitor in `share_out` immediately so the primary stream yields its DXGI duplication if needed.
+        if let Some(slot) = &share_out {
+            *lock(slot) = Some(SharedFrame { monitor_id: m.id.clone(), handle: 0, turns: 0 });
+        }
         // SAFETY: plain COM calls; every object is released by its wrapper.
         unsafe {
             let (card, output) = output_of(m).ok_or_else(|| Error::Driver("no such monitor".into()))?;
@@ -97,9 +134,12 @@ impl Screen {
             let (card, maker_id) = (desc.AdapterLuid, desc.VendorId);
             let mut s = Screen {
                 pointer: if pointer { Some(Pointer::new(&device)?) } else { None },
-                device, context, drawing, maker, card, maker_id, output,
+                device, context, drawing, maker, card, maker_id,
+                monitor_id: m.id.clone(),
+                output,
                 video: v.clone(),
                 copy: None, places: vec![], way: None, last: None, with_pointer: None, turns: 0, view: View::All, shown: View::All, retry: 0,
+                share_out, share_in, opened_share: None,
             };
             for _ in 0..places {
                 let t = s.texture(D3D11_TEXTURE2D_DESC {
@@ -124,8 +164,9 @@ impl Screen {
         // SAFETY: as in `open`.
         let found = unsafe { output_of(m).and_then(|(card, output)| Some((card.GetDesc1().ok()?.AdapterLuid, output))) };
         let Some((_, output)) = found.filter(|(card, _)| *card == self.card) else { return false };
+        self.monitor_id = m.id.clone();
         self.output = output;
-        (self.copy, self.retry) = (None, 0);
+        (self.copy, self.retry, self.opened_share) = (None, 0, None);
         if let Some(p) = &mut self.pointer {
             p.leave();
         }
@@ -195,6 +236,32 @@ impl Screen {
 
     /// Take over what is new on the monitor. False if nothing is.
     fn look(&mut self) -> Result<bool> {
+        // If the second-monitor stream owns this monitor's DXGI duplication, read its shared GPU texture instead.
+        if let Some(slot) = &self.share_in {
+            let shared = lock(slot).clone().filter(|f| !f.monitor_id.is_empty() && f.monitor_id == self.monitor_id);
+            if let Some(f) = shared {
+                self.copy = None;
+                if f.handle == 0 {
+                    return Ok(false);
+                }
+                self.turns = f.turns;
+                // SAFETY: `f.handle` is a valid D3D11 shared handle from the same process.
+                unsafe {
+                    if self.opened_share.as_ref().is_none_or(|(h, _)| *h != f.handle) {
+                        let mut tex: Option<ID3D11Texture2D> = None;
+                        self.device.OpenSharedResource(HANDLE(f.handle as *mut _), &mut tex)?;
+                        self.opened_share = Some((f.handle, made_one(tex)?));
+                    }
+                    if let Some((_, tex)) = self.opened_share.clone() {
+                        self.keep(&tex)?;
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            } else {
+                self.opened_share = None;
+            }
+        }
         // SAFETY: as in `open`; the picture of the monitor is only used until ReleaseFrame.
         unsafe {
             if self.copy.is_none() {
@@ -247,7 +314,18 @@ impl Screen {
                 self.shown = View::All;
             }
             if let Some(w) = &self.way {
-                let sheets = (self.sheet(&w.shapes, d)?, self.sheet(&w.shapes, d)?);
+                let mut d_ptr = d;
+                if self.share_out.is_some() {
+                    d_ptr.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
+                }
+                let sheets = (self.sheet(&w.shapes, d)?, self.sheet(&w.shapes, d_ptr)?);
+                if let Some(slot) = &self.share_out {
+                    if let Ok(res) = sheets.1.texture.cast::<IDXGIResource>() {
+                        if let Ok(h) = res.GetSharedHandle() {
+                            *lock(slot) = Some(SharedFrame { monitor_id: self.monitor_id.clone(), handle: h.0 as usize, turns: self.turns });
+                        }
+                    }
+                }
                 (self.last, self.with_pointer) = (Some(sheets.0), Some(sheets.1));
             }
         }
@@ -273,9 +351,21 @@ impl Screen {
             self.drawing.ClearRenderTargetView(&with.on, &[0.0, 0.0, 0.0, 1.0]);
             return Some(&with.from);
         }
-        let Some(p) = self.pointer.as_ref().filter(|p| p.is_visible() && self.turns == 0) else { return Some(&last.from) };
+        // Reading from the second stream's shared texture: pointer is already drawn on it.
+        if self.opened_share.is_some() {
+            return Some(&last.from);
+        }
+        let draw_ptr = self.pointer.as_ref().filter(|p| p.is_visible() && self.turns == 0);
+        if draw_ptr.is_none() && self.share_out.is_none() {
+            return Some(&last.from);
+        }
         self.drawing.CopyResource(&with.texture, &last.texture);
-        p.draw(&self.drawing, &with.on);
+        if let Some(p) = draw_ptr {
+            p.draw(&self.drawing, &with.on);
+        }
+        if self.share_out.is_some() {
+            self.drawing.Flush();
+        }
         Some(&with.from)
     }
 

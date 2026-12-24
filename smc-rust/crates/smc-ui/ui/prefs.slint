@@ -9,7 +9,8 @@ export struct ReplayButton { id: int, on: bool, time: string, keys: string, prim
 export struct KeyRow { id: int, title: string, keys: string }
 export struct KeyGroup { title: string, rows: [KeyRow] }
 export struct Preset { name: string, spec: string, size: string, about: string, recommended: bool, used: bool }
-export struct Volume { name: string, percent: int, muted: bool }
+export struct Volume { name: string, percent: int, muted: bool, builtin: bool, glyph: string, has-icon: bool, icon: image, can-up: bool, can-down: bool }
+export struct AudioAppRow { exe: string, name: string, has-icon: bool, icon: image }
 export struct DriveRow { name: string, free: string, full: float, used: bool }
 export struct FolderRow { path: string, sub: string, picked: bool }
 
@@ -37,21 +38,28 @@ export global Prefs {
     in property <int> found-picked; callback pick-found(int); callback pick-all(bool); callback add-picked(); callback close-found();
     // switches; the number says which one
     in property <bool> noise; in property <bool> sort; in property <bool> notify; in property <bool> sound; in property <bool> track; in property <bool> preview; in property <bool> follow; in property <bool> hello; in property <int> print-key; in property <int> snip-key; callback pick-windows-key(bool, int); in property <[KeyRow]> picture-keys;
+    in property <bool> second-monitor; in property <string> second-time; in property <string> second-key;
+    callback set-second-time(string); callback quick-second-time(int);
     in property <bool> own-engine; in property <string> own-engine-note; in property <string> engine-advice;
     callback switch(int);
     in property <bool> startup; in property <bool> explorer; in property <bool> crashed;
     in property <string> version; in property <string> update-text; in property <string> update-ready; in property <bool> update-busy;
     callback look-for-update(); callback update-now(); callback whats-new(); callback open-crash();
     callback setup(); callback leave(); callback open-data(); callback pick-theme(int);
-    // capture page
+    // capture page & audio tracks
     in property <string> pc; in property <[Preset]> presets; in property <string> now; in property <string> replay;
     in property <[Volume]> volumes;
+    in property <bool> tracks-full;
+    in property <[AudioAppRow]> audio-apps;
+    in property <bool> audio-apps-loading;
     // "More options": the user's own quality; the numbers are positions in the lists of the page
     in property <bool> own-used; in property <string> own-size; in property <string> own-note; in-out property <int> own-file; in property <[string]> own-encoders;
     in-out property <int> own-height; in-out property <int> own-fps; in-out property <int> own-encoder; in-out property <int> own-sound;
     in-out property <string> own-bitrate;
     callback open-own(); callback own-changed(); callback use-own();
     callback pick-preset(int); callback volume(int, int); callback volume-done(); callback mute(int);
+    callback move-track(int, int); callback remove-track(int);
+    callback refresh-audio-apps(); callback add-app-track(int); callback add-manual-track(string);
 }
 
 component KeyField inherits HorizontalLayout {
@@ -145,11 +153,175 @@ component CaptureCard inherits Card {
         title: "Follow the mouse between screens"; checked: Prefs.follow; clicked => { Prefs.switch(8); }
         sub: Prefs.capture == 2 ? "Not used with Game Only: the game is recorded wherever the mouse is." : "With two screens or more: the one the mouse is on is recorded. Off: always the main one.";
     }
+    SwitchLine {
+        title: "Second screen replay"; checked: Prefs.second-monitor; clicked => { Prefs.switch(12); }
+        sub: Prefs.own-engine ? "Keep a separate replay buffer for your second monitor, saved with its own shortcut. Uses no resources when off." : "Requires SMC's own engine (turn it on below).";
+    }
+    if Prefs.second-monitor : Rectangle {
+        height: 46px; border-radius: 8px; background: Theme.bg-sidebar;
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 12px; spacing: 8px;
+            Label { width: 84px; text: "Screen 2"; font-size: 12px; vertical-alignment: center; }
+            Hint { text: "Save last"; vertical-alignment: center; }
+            VerticalLayout {
+                alignment: center;
+                Entry { width: 70px; centered: true; text: Prefs.second-time; gone => { Prefs.set-second-time(self.text); } accepted => { Prefs.set-second-time(self.text); } }
+            }
+            VerticalLayout { alignment: center; QuickMenu { picked(i) => { Prefs.quick-second-time(i); } } }
+            Hint { text: "min:sec"; font-size: 10px; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; KeyField { id: 25; keys: Prefs.second-key; field: 142px; } }
+        }
+    }
+}
+
+component AudioTracksCard inherits Card {
+    in property <bool> ready: true;
+    property <bool> adding: false;
+    property <string> typed;
+    title: "Audio tracks";
+    sub: "Each track is recorded separately, so you can mute or adjust any app later. Use the arrows to change track order.";
+    if !root.ready : Hint { text: "The capture engine is not running yet. Your changes are kept and used as soon as it is."; }
+    if !Prefs.own-engine : Hint { text: "Custom app tracks require SMC's own engine (enable it in Settings → Recording → Engine)."; }
+    for v[i] in Prefs.volumes : Rectangle {
+        height: 36px; border-radius: 7px; background: Theme.bg-sidebar;
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 2px;
+                    Rectangle {
+                        width: 20px; height: 22px; border-radius: 4px;
+                        background: v.can-up && up-t.has-hover ? Theme.bg-hover : transparent;
+                        Icon { text: "\u{E70E}"; font-size: 9px; color: v.can-up ? Theme.text-secondary : Theme.border; }
+                        up-t := TouchArea { enabled: v.can-up; mouse-cursor: v.can-up ? pointer : default; clicked => { Prefs.move-track(i, -1); } }
+                    }
+                    Rectangle {
+                        width: 20px; height: 22px; border-radius: 4px;
+                        background: v.can-down && dn-t.has-hover ? Theme.bg-hover : transparent;
+                        Icon { text: "\u{E70D}"; font-size: 9px; color: v.can-down ? Theme.text-secondary : Theme.border; }
+                        dn-t := TouchArea { enabled: v.can-down; mouse-cursor: v.can-down ? pointer : default; clicked => { Prefs.move-track(i, 1); } }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 20px; height: 20px;
+                    if v.has-icon : Image { width: 18px; height: 18px; source: v.icon; image-fit: contain; }
+                    if !v.has-icon : Icon { text: v.glyph; font-size: 13px; color: v.muted ? Theme.text-secondary : Theme.accent-ink; }
+                }
+            }
+            Label { width: 120px; text: v.name; font-size: 12px; vertical-alignment: center; overflow: elide; }
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1;
+                Slider { value: v.percent; most: 100; dim: v.muted; moved(x) => { Prefs.volume(i, round(x)); } done => { Prefs.volume-done(); } }
+            }
+            Hint { width: 38px; text: v.percent + "%"; vertical-alignment: center; horizontal-alignment: right; }
+            VerticalLayout {
+                alignment: center;
+                ToolButton { width: 68px; height: 24px; text: v.muted ? "Muted" : "On"; ink: v.muted ? Theme.danger : Theme.accent-ink; clicked => { Prefs.mute(i); } }
+            }
+            Rectangle {
+                width: 24px;
+                if !v.builtin : TouchArea {
+                    mouse-cursor: pointer; clicked => { Prefs.remove-track(i); }
+                    Icon { text: "\u{E74D}"; font-size: 12px; color: parent.has-hover ? Theme.danger : Theme.text-secondary; }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: start; spacing: 8px;
+        ToolButton {
+            height: 30px;
+            text: adding ? "Close picker" : "+  Add app track";
+            on: adding;
+            enabled: !Prefs.tracks-full || adding;
+            clicked => {
+                adding = !adding;
+                if (adding) { Prefs.refresh-audio-apps(); }
+            }
+        }
+        if Prefs.tracks-full : Hint { text: "Maximum 12 tracks reached"; vertical-alignment: center; }
+    }
+    if adding : Rectangle {
+        border-radius: 8px; border-width: 1px; border-color: Theme.border; background: Theme.bg-sidebar;
+        VerticalLayout {
+            padding: 10px; spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Apps playing sound right now"; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; }
+                ToolButton {
+                    height: 26px;
+                    text: Prefs.audio-apps-loading ? "Refreshing…" : "Refresh";
+                    enabled: !Prefs.audio-apps-loading;
+                    clicked => { Prefs.refresh-audio-apps(); }
+                }
+            }
+            if Prefs.audio-apps.length == 0 && !Prefs.audio-apps-loading : Hint {
+                text: "No other apps are playing sound right now. Play audio in an app and press Refresh, or type its .exe name below.";
+                wrap: word-wrap;
+            }
+            for a[i] in Prefs.audio-apps : Rectangle {
+                height: 34px; border-radius: 6px;
+                background: row-t.has-hover ? Theme.bg-hover : Theme.bg-base;
+                row-t := TouchArea {
+                    mouse-cursor: pointer;
+                    enabled: !Prefs.tracks-full;
+                    clicked => { Prefs.add-app-track(i); }
+                }
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 12px; spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 20px; height: 20px;
+                            if a.has-icon : Image { width: 18px; height: 18px; source: a.icon; image-fit: contain; }
+                            if !a.has-icon : Icon { text: "\u{E74C}"; font-size: 13px; color: Theme.text-secondary; }
+                        }
+                    }
+                    Label { text: a.name; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                    Hint { text: a.exe; font-size: 10px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Text { text: "+ Add"; font-size: 11px; font-weight: 700; color: Theme.accent-ink; vertical-alignment: center; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                Hint { text: "Or add by .exe:"; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    Entry {
+                        width: 180px; text <=> typed; placeholder: "e.g. spotify.exe";
+                        accepted => {
+                            if (typed != "" && !Prefs.tracks-full) {
+                                Prefs.add-manual-track(typed);
+                                typed = "";
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        height: 28px; text: "Add";
+                        enabled: typed != "" && !Prefs.tracks-full;
+                        clicked => {
+                            Prefs.add-manual-track(typed);
+                            typed = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 component RecordingTab inherits VerticalLayout {
     spacing: 12px;
     CaptureCard {}
+    AudioTracksCard {}
     Card {
         title: "Instant Replay: save the last…";
         stop: 2; sub: "Something great happened? Press the key of a button, and the last part of your play is a clip. Five buttons, each with a length and a key of its own; remove what you do not need.";
@@ -572,20 +744,7 @@ export component CapturePage inherits Rectangle {
                 ToolButton { height: 30px; text: "Edit buttons…"; clicked => { Prefs.open-tab(0); } }
             }
         }
-        Card {
-            title: "Audio levels"; sub: "These change how loud each track is in new recordings.";
-            if !root.ready : Hint { text: "The capture engine is not running yet. Your changes are kept and used as soon as it is."; }
-            for v[i] in Prefs.volumes : HorizontalLayout {
-                height: 24px; spacing: 12px;
-                Label { width: 110px; text: v.name; font-size: 12px; vertical-alignment: center; }
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 1;
-                    Slider { value: v.percent; most: 100; dim: v.muted; moved(x) => { Prefs.volume(i, round(x)); } done => { Prefs.volume-done(); } }
-                }
-                Hint { width: 40px; text: v.percent + "%"; vertical-alignment: center; horizontal-alignment: right; }
-                ToolButton { width: 74px; height: 24px; text: v.muted ? "Muted" : "On"; ink: v.muted ? Theme.danger : Theme.accent-ink; clicked => { Prefs.mute(i); } }
-            }
-        }
+        AudioTracksCard { ready: root.ready; }
         CaptureCard {}
     }
 }

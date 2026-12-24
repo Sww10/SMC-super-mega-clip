@@ -5,7 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use smc_core::config::{CaptureMode, Config, Custom, Encoder, Level, MicDevice, MicMode};
+use smc_core::config::{
+    default_audio_tracks, normalize_audio_tracks, AudioTrack, CaptureMode, Config, Custom, Encoder, Level, MicDevice,
+    MicMode, TrackKind,
+};
 use smc_core::hotkey::find_clash;
 use smc_core::replay::{self, Slot};
 use smc_json::{parse, to_string_pretty, Value};
@@ -48,6 +51,11 @@ pub struct Settings {
     pub hotkey_copy_clip: String,
     pub hotkey_mic_mute: String,
     pub hotkey_follow_mouse: String,
+    /// Dedicated second-monitor replay buffer toggle and save shortcut.
+    pub second_monitor_replay: bool,
+    pub second_monitor_seconds: i64,
+    pub hotkey_second_monitor_save: String,
+    pub hotkey_second_monitor_toggle: String,
     /// Screenshots: the whole screen, and a part the user chooses.
     pub hotkey_shot: String,
     pub hotkey_shot_area: String,
@@ -99,8 +107,10 @@ pub struct Settings {
     pub audio_mic_device: String,
     pub audio_game_exe: String,
     pub audio_exclude_exes: Vec<String>,
-    /// Of the four tracks: game, Discord, microphone, other programs. New in this version.
+    /// Of the four legacy tracks: game, Discord, microphone, other programs.
     pub audio_levels: [Level; 4],
+    /// Ordered recording audio tracks (built-in Mic/Game/Other + user-added app tracks).
+    pub audio_tracks: Vec<AudioTrack>,
     /// Where "Share" sends clips. New in this version, like the next one.
     pub share_service: String,
     /// Address of the user's own Discord channel. Whoever has it can post there.
@@ -185,6 +195,10 @@ impl Default for Settings {
             hotkey_copy_clip: String::new(),
             hotkey_mic_mute: String::new(),
             hotkey_follow_mouse: String::new(),
+            second_monitor_replay: false,
+            second_monitor_seconds: 60,
+            hotkey_second_monitor_save: String::new(),
+            hotkey_second_monitor_toggle: String::new(),
             hotkey_shot: "alt+x".into(),
             hotkey_shot_area: "alt+c".into(),
             hotkey_last_shot: String::new(),
@@ -232,6 +246,7 @@ impl Default for Settings {
             audio_game_exe: String::new(),
             audio_exclude_exes: vec![],
             audio_levels: [Level::default(); 4],
+            audio_tracks: default_audio_tracks(&[Level::default(); 4]),
             share_service: "gofile".into(),
             discord_webhook: String::new(),
             first_use: 0,
@@ -307,7 +322,9 @@ const KNOWN: &[&str] = &[
     "replay_seconds", "settings_version", "replay_slots", "mic_mode", "hotkey_mic_ptt",
     "hotkey_mic_mode", "library_folders", "library_scan_on_start", "open_files_with_smc",
     "hotkey_overlay", "hotkey_replay", "hotkey_record", "hotkey_replay_toggle", "hotkey_marker",
-    "hotkey_last_clip", "hotkey_copy_clip", "hotkey_mic_mute", "hotkey_follow_mouse", "hotkey_shot", "hotkey_shot_area",
+    "hotkey_last_clip", "hotkey_copy_clip", "hotkey_mic_mute", "hotkey_follow_mouse",
+    "second_monitor_replay", "second_monitor_seconds", "hotkey_second_monitor_save", "hotkey_second_monitor_toggle",
+    "hotkey_shot", "hotkey_shot_area",
     "hotkey_last_shot", "hotkey_draw_shot", "hotkey_to_phone", "game_hello", "copy_shots", "print_key", "snip_key", "find_pictures", "not_games", "are_games",
     "auto_sort_by_game", "toast_notifications", "quiet_sound", "ui_sounds", "hover_preview", "scrub_sound", "mpc_fullscreen",
     "follow_mouse_monitor", "track_pc_time", "clips_import_mode", "imported_clips", "added_pictures", "picture_folders",
@@ -315,7 +332,7 @@ const KNOWN: &[&str] = &[
     "gdrive_local_sync_dir", "update_manifest_url", "run_on_startup", "clips_per_page",
     "favorites", "auto_cleanup_gb", "track_labels", "theme_id", "mic_noise_suppression",
     "audio_mode", "audio_mic_device", "audio_game_exe", "audio_exclude_exes",
-    "audio_levels", "share_service", "discord_webhook", "first_use", "rated", "games_sorted_out", "own_engine", "shot_size",
+    "audio_levels", "audio_tracks", "share_service", "discord_webhook", "first_use", "rated", "games_sorted_out", "own_engine", "shot_size",
     "own_themes", "draw_colors", "lists", "delete_forever", "taken_themes", "voter", "phone_app", "phone_key", "phone_stays", "phone_allowed",
     "pinned_lists", "shared_themes", "app_limits", "rest_after", "last_report", "phone_other", "phone_clip",
 ];
@@ -357,6 +374,11 @@ impl Settings {
         rd_str(root, "hotkey_copy_clip", &mut s.hotkey_copy_clip);
         rd_str(root, "hotkey_mic_mute", &mut s.hotkey_mic_mute);
         rd_str(root, "hotkey_follow_mouse", &mut s.hotkey_follow_mouse);
+        rd_bool(root, "second_monitor_replay", &mut s.second_monitor_replay);
+        rd_i64(root, "second_monitor_seconds", &mut s.second_monitor_seconds);
+        s.second_monitor_seconds = s.second_monitor_seconds.clamp(5, 3600);
+        rd_str(root, "hotkey_second_monitor_save", &mut s.hotkey_second_monitor_save);
+        rd_str(root, "hotkey_second_monitor_toggle", &mut s.hotkey_second_monitor_toggle);
         rd_str(root, "hotkey_shot", &mut s.hotkey_shot);
         rd_str(root, "hotkey_shot_area", &mut s.hotkey_shot_area);
         rd_str(root, "hotkey_last_shot", &mut s.hotkey_last_shot);
@@ -454,6 +476,31 @@ impl Settings {
             let percent = v.get("percent").and_then(Value::as_i64).unwrap_or(100).clamp(0, 100) as u32;
             *to = Level { percent, muted: v.get("muted").and_then(Value::as_bool).unwrap_or(false) };
         }
+        s.audio_tracks = match root.get("audio_tracks").and_then(Value::as_arr) {
+            Some(arr) => {
+                let parsed: Vec<AudioTrack> = arr
+                    .iter()
+                    .filter_map(|v| {
+                        let kind = match v.get("kind").and_then(Value::as_str)? {
+                            "game" => TrackKind::Game,
+                            "mic" => TrackKind::Mic,
+                            "other" => TrackKind::Other,
+                            "app" => TrackKind::App {
+                                exe: v.get("exe").and_then(Value::as_str).unwrap_or("").to_string(),
+                                name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                                path: v.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+                            },
+                            _ => return None,
+                        };
+                        let percent = v.get("percent").and_then(Value::as_i64).unwrap_or(100).clamp(0, 100) as u32;
+                        let muted = v.get("muted").and_then(Value::as_bool).unwrap_or(false);
+                        Some(AudioTrack { kind, percent, muted })
+                    })
+                    .collect();
+                normalize_audio_tracks(parsed, &s.audio_levels)
+            }
+            None => default_audio_tracks(&s.audio_levels),
+        };
 
         if let Some(o) = root.get("track_labels").and_then(Value::as_obj) {
             s.track_labels = o
@@ -577,6 +624,10 @@ impl Settings {
             ("hotkey_copy_clip".into(), st(&self.hotkey_copy_clip)),
             ("hotkey_mic_mute".into(), st(&self.hotkey_mic_mute)),
             ("hotkey_follow_mouse".into(), st(&self.hotkey_follow_mouse)),
+            ("second_monitor_replay".into(), Value::Bool(self.second_monitor_replay)),
+            ("second_monitor_seconds".into(), Value::Int(self.second_monitor_seconds)),
+            ("hotkey_second_monitor_save".into(), st(&self.hotkey_second_monitor_save)),
+            ("hotkey_second_monitor_toggle".into(), st(&self.hotkey_second_monitor_toggle)),
             ("hotkey_shot".into(), st(&self.hotkey_shot)),
             ("hotkey_shot_area".into(), st(&self.hotkey_shot_area)),
             ("hotkey_last_shot".into(), st(&self.hotkey_last_shot)),
@@ -650,16 +701,57 @@ impl Settings {
             ("rated".into(), Value::Bool(self.rated)),
             (
                 "audio_levels".into(),
-                Value::Arr(self.audio_levels.iter().map(|l| {
+                Value::Arr(self.legacy_audio_levels().iter().map(|l| {
                     Value::Obj(vec![
                         ("percent".into(), Value::Int(l.percent.into())),
                         ("muted".into(), Value::Bool(l.muted)),
                     ])
                 }).collect()),
             ),
+            (
+                "audio_tracks".into(),
+                Value::Arr(self.audio_tracks.iter().map(|t| {
+                    let mut fields = match &t.kind {
+                        TrackKind::Game => vec![("kind".into(), st("game"))],
+                        TrackKind::Mic => vec![("kind".into(), st("mic"))],
+                        TrackKind::Other => vec![("kind".into(), st("other"))],
+                        TrackKind::App { exe, name, path } => vec![
+                            ("kind".into(), st("app")),
+                            ("exe".into(), st(exe)),
+                            ("name".into(), st(name)),
+                            ("path".into(), st(path)),
+                        ],
+                    };
+                    fields.push(("percent".into(), Value::Int(t.percent.min(100).into())));
+                    fields.push(("muted".into(), Value::Bool(t.muted)));
+                    Value::Obj(fields)
+                }).collect()),
+            ),
         ];
         o.extend(self.extra.iter().cloned());
         Value::Obj(o)
+    }
+
+    /// Current built-in levels mapped to the legacy 4-slot layout `[Game, Discord, Mic, Other]` for OBS/migration compatibility.
+    pub fn legacy_audio_levels(&self) -> [Level; 4] {
+        let mut out = self.audio_levels;
+        for t in &self.audio_tracks {
+            match t.kind {
+                TrackKind::Game => out[0] = t.level(),
+                TrackKind::Mic => out[2] = t.level(),
+                TrackKind::Other => out[3] = t.level(),
+                TrackKind::App { .. } => {}
+            }
+        }
+        out
+    }
+
+    pub fn mic_track(&self) -> Option<&AudioTrack> {
+        self.audio_tracks.iter().find(|t| t.kind == TrackKind::Mic)
+    }
+
+    pub fn mic_track_mut(&mut self) -> Option<&mut AudioTrack> {
+        self.audio_tracks.iter_mut().find(|t| t.kind == TrackKind::Mic)
     }
 
     /// The slice of settings the pure rules in `smc-core` care about.
@@ -916,5 +1008,37 @@ mod tests {
         assert_eq!(s.theme_id, "inferno");
         assert_eq!(s.capture_mode, "screen");
         assert_eq!(s.replay_seconds, 601); // longest enabled slot (600) + 1
+    }
+
+    #[test]
+    fn second_monitor_settings_round_trip() {
+        let mut s = Settings::default();
+        assert!(!s.second_monitor_replay);
+        assert_eq!(s.second_monitor_seconds, 60);
+        s.second_monitor_replay = true;
+        s.second_monitor_seconds = 90;
+        s.hotkey_second_monitor_save = "alt+2".into();
+        s.hotkey_second_monitor_toggle = "ctrl+alt+2".into();
+        let again = Settings::from_value(&parse(&to_string_pretty(&s.to_value())).unwrap());
+        assert_eq!(again, s);
+        assert!(again.extra.is_empty());
+        let clamped = Settings::from_value(&parse(r#"{"settings_version":2,"second_monitor_seconds":1}"#).unwrap());
+        assert_eq!(clamped.second_monitor_seconds, 5);
+    }
+
+    #[test]
+    fn audio_tracks_migrate_and_round_trip() {
+        let read = |t: &str| Settings::from_value(&parse(t).unwrap());
+        let legacy = read(r#"{"settings_version": 2, "audio_levels": [{"percent": 80, "muted": false}, {"percent": 50, "muted": true}, {"percent": 90, "muted": true}, {"percent": 60, "muted": false}]}"#);
+        assert_eq!(legacy.audio_tracks.len(), 3);
+        assert_eq!(legacy.audio_tracks[0], AudioTrack::builtin(TrackKind::Mic, Level { percent: 90, muted: true }));
+        assert_eq!(legacy.audio_tracks[1], AudioTrack::builtin(TrackKind::Game, Level { percent: 80, muted: false }));
+        assert_eq!(legacy.audio_tracks[2], AudioTrack::builtin(TrackKind::Other, Level { percent: 60, muted: false }));
+
+        let mut s = legacy;
+        s.audio_tracks.insert(1, AudioTrack::app("Spotify.exe", "Spotify".into(), r"C:\Apps\Spotify.exe".into()));
+        let again = Settings::from_value(&s.to_value());
+        assert_eq!(again.audio_tracks, s.audio_tracks);
+        assert_eq!(again.legacy_audio_levels()[2], Level { percent: 90, muted: true });
     }
 }

@@ -133,6 +133,15 @@ impl Worker {
         let engine = Engine::start(screen, video.clone(), hears.clone(), &dir, self.options.buffer_secs(), &ffmpeg)
             .map_err(|e| e.to_string())?;
         let (how, now) = (how(&video, engine.found()), Instant::now());
+        if self.options.second_monitor && self.replay_wanted {
+            if let Some(m2) = monitor::all().get(1).cloned() {
+                if let Err(e) = engine.start_second(m2.clone(), self::video(&self.options, &m2), self.options.second_monitor_secs) {
+                    self.problem(format!("Second screen replay could not start: {e}"));
+                }
+            } else {
+                self.problem("No second screen found");
+            }
+        }
         Ok(Own { engine, began: now, hears, recording: None, pressed: None, screens: Screens::default(), on, looked: now, how })
     }
 
@@ -141,7 +150,9 @@ impl Worker {
         let mut c = self.options.audio(self.playing.game());
         c.gains = levels.map(|l| l.percent.min(100) as f32 / 100.0);
         c.mutes = levels.map(|l| l.muted);
-        c.mutes[MIC_TRACK] |= self.options.push_to_talk.is_some() && !self.talking;
+        let ptt_muted = self.options.push_to_talk.is_some() && !self.talking;
+        c.mutes[MIC_TRACK] |= ptt_muted;
+        c.mic_ptt_muted = ptt_muted;
         c
     }
 
@@ -161,6 +172,10 @@ impl Worker {
         let Some(own) = &mut self.own else { return };
         if let Some(e) = own.engine.problem() {
             return self.own_lost(&e);
+        }
+        if let Some(e) = own.engine.second_problem() {
+            own.engine.stop_second();
+            (self.emit)(Event::Problem(format!("Second screen replay stopped ({e})")));
         }
         if !own.engine.runs() {
             if own.began.elapsed() > BEGINS_WITHIN {
@@ -214,6 +229,20 @@ impl Worker {
         let _ = self.jobs.send(Work { make: Some(make), job });
     }
 
+    pub(crate) fn own_save_second(&mut self) {
+        let secs = self.options.second_monitor_secs;
+        let Some(taken) = self.own.as_ref().map(|o| o.engine.take_second(secs)) else { return };
+        match taken {
+            Ok(t) => {
+                (self.emit)(Event::SavingSecond { secs });
+                let raw = self.own_name("Replay ");
+                let job = self.job(raw, "Screen 2".into(), vec![secs], Instant::now());
+                let _ = self.jobs.send(Work { make: Some(Make::Replay(t)), job });
+            }
+            Err(e) => self.problem(format!("Nothing saved: {e}")),
+        }
+    }
+
     /// The names OBS gives.
     fn own_name(&self, before: &str) -> PathBuf {
         let t = smc_win::screen::local(SystemTime::now());
@@ -261,6 +290,8 @@ impl Worker {
             if self.state.recording.is_none() {
                 self.own_save_what_waits();
                 self.own = None;
+            } else if let Some(o) = &self.own {
+                o.engine.stop_second();
             }
             self.set_state(|s| s.replay = false);
         } else if self.own.is_none() {
@@ -269,12 +300,31 @@ impl Worker {
                 Ok(o) => self.own = Some(o),
                 Err(e) => self.own_gives_up(e),
             }
+        } else {
+            self.own_configured();
         }
     }
 
     pub(crate) fn own_configured(&self) {
         if let Some(o) = &self.own {
             o.engine.keep(self.options.buffer_secs());
+            if self.options.second_monitor && self.replay_wanted {
+                let secs = self.options.second_monitor_secs;
+                match monitor::all().get(1).cloned() {
+                    Some(m2) if o.engine.second_monitor().as_ref() == Some(&m2) => o.engine.keep_second(secs),
+                    Some(m2) => {
+                        if let Err(e) = o.engine.start_second(m2.clone(), video(&self.options, &m2), secs) {
+                            self.problem(format!("Second screen replay could not start: {e}"));
+                        }
+                    }
+                    None => {
+                        o.engine.stop_second();
+                        self.problem("No second screen found");
+                    }
+                }
+            } else {
+                o.engine.stop_second();
+            }
         }
     }
 
