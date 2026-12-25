@@ -316,7 +316,8 @@ impl App {
             let result = smc_share::post(&with_buttons(&to), &text).map_err(|e| e.to_string());
             // The code is enough; the picture only makes it easier to choose.
             if result.is_ok() && sample.is_some_and(|s| s.save(&file).is_ok()) {
-                let _ = smc_share::upload(smc_share::Service::Discord, &to, &file, &name, |_| true);
+                let png_name = if name.to_ascii_lowercase().ends_with(".png") { name.clone() } else { format!("{name}.png") };
+                let _ = smc_share::upload(smc_share::Service::Discord, &to, &file, &png_name, |_| true);
                 let _ = std::fs::remove_file(&file);
             }
             on_ui(move |a| a.suggested(result, &id, &name));

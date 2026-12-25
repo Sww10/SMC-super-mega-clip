@@ -409,7 +409,8 @@ struct Capture {
 			if (avail >= prime) {
 				primed = true;
 			} else {
-				if (avail > 0 && now_ms - last_pkt_ms.load(std::memory_order_relaxed) > 40) {
+				uint64_t last = last_pkt_ms.load(std::memory_order_relaxed);
+				if (avail > 0 && now_ms >= last && now_ms - last > 40) {
 					size_t got = ring.Read(tmp, n);  // flush the tail of a finished sound
 					for (size_t i = 0; i < got; ++i)
 						mix[i] += tmp[i];
@@ -899,7 +900,7 @@ struct Engine {
 				}
 			// A program that turned out to be the game has its own track now and must not stay on both.
 			bool moved = banned && banned->count(it->second.d.pid);
-			if (!wanted && (moved || now - it->second.last_desired_ms > grace_ms)) {
+			if (!wanted && (moved || (now >= it->second.last_desired_ms && now - it->second.last_desired_ms > grace_ms))) {
 				if (it->second.cap)
 					gone.push_back(it->second.cap);
 				it = entries[t].erase(it);
@@ -933,7 +934,8 @@ struct Engine {
 				if (e.cap) {
 					int s = e.cap->state.load();
 					hr = e.cap->hr.load();
-					age = now - e.cap->last_pkt_ms.load();
+					uint64_t last = e.cap->last_pkt_ms.load(std::memory_order_relaxed);
+					age = now >= last ? now - last : 0;
 					if (s == 1) {
 						st = "ok";
 						ok++;
@@ -1057,8 +1059,11 @@ struct Engine {
 			ProcMap pm = SnapshotProcesses();
 			auto sessions = EnumSessions();
 			Plan plan = BuildPlan(cfg, pm, sessions, mic_id);
-			Reconcile(0, plan.track[0], now, 1500);
-			Reconcile(1, plan.track[1], now, 1500);
+			std::unordered_set<DWORD> in_other;
+			for (const auto &d : plan.track[3])
+				in_other.insert(d.pid);
+			Reconcile(0, plan.track[0], now, plan.track[0].empty() ? 1500 : 0, &in_other);
+			Reconcile(1, plan.track[1], now, 1500, &in_other);
 			Reconcile(2, plan.track[2], now, 500);
 			if (!mic_fallback && cfg.mic != L"default" && cfg.mic != L"off" && !cfg.mic.empty())
 				for (auto &kv : entries[2])

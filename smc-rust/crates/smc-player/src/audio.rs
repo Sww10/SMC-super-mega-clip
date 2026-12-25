@@ -68,10 +68,11 @@ impl Track {
 
     /// Append decoded sound as 48 kHz stereo. `late` is how long after the next wanted moment it starts.
     fn take(&mut self, data: &[f32], late: f64) {
+        const MAX_LATE_SECS: f64 = 10.0;
         let mut skip = 0;
         if self.fresh {
             if late > 0.0 {
-                self.ready.resize((late * RATE).round() as usize, [0.0; 2]);
+                self.ready.resize((late.min(MAX_LATE_SECS) * RATE).round() as usize, [0.0; 2]);
             } else {
                 skip = (-late * self.rate).round() as usize;
                 if skip >= data.len() / self.channels {
@@ -182,10 +183,22 @@ impl Tracks {
         let mut out = vec![[0f32; 2]; n];
         for (i, t) in self.all.iter_mut().enumerate() {
             while t.ready.len() < n && !t.over {
-                let Ok(Some((sample, time))) = reader::read(&self.reader, t.stream) else {
+                let Ok(Some((sample, time, changed))) = reader::read_sample(&self.reader, t.stream) else {
                     t.over = true;
                     break;
                 };
+                if changed {
+                    // SAFETY: plain media type query on an active stream.
+                    if let Ok(mt) = unsafe { self.reader.GetCurrentMediaType(t.stream) } {
+                        let number = |id| unsafe { mt.GetUINT32(id).ok() }.filter(|n| *n > 0);
+                        if let Some(rate) = number(&MF_MT_AUDIO_SAMPLES_PER_SECOND) {
+                            t.rate = f64::from(rate);
+                        }
+                        if let Some(ch) = number(&MF_MT_AUDIO_NUM_CHANNELS) {
+                            t.channels = ch as usize;
+                        }
+                    }
+                }
                 // SAFETY: the buffer is only read while locked; its length comes from Windows.
                 let taken = unsafe {
                     sample.ConvertToContiguousBuffer().and_then(|b| {
@@ -287,22 +300,27 @@ impl Speaker {
 
 /// Keep the speaker filled; returns the position that is heard now.
 fn feed(
-    t: &mut Tracks, out: &mut Speaker, stretch: &mut Stretch, speed: f64, tracks: &[Heard], volume: f32,
+    t: &mut Tracks, out: &mut Speaker, stretch: &mut Stretch, played: &mut f64, speed: f64, tracks: &[Heard],
+    volume: f32,
 ) -> Result<f64> {
-    let free = (out.size - out.waiting()?) as usize;
-    let data = if speed == 1.0 {
-        t.mix(free, tracks, volume)
-    } else {
-        // Stretching reads ahead, so the position is counted in what was written.
-        let written = t.at;
-        let mut data = vec![[0f32; 2]; free];
-        stretch.fill(&mut data, speed, |n| t.mix(n, tracks, volume));
-        t.at = written + free as f64 / RATE * speed;
-        data
-    };
-    out.write(&data)?;
+    let free = out.size.saturating_sub(out.waiting()?) as usize;
+    if free > 0 {
+        let data = if speed == 1.0 {
+            let d = t.mix(free, tracks, volume);
+            *played = t.at;
+            d
+        } else {
+            // Keep `t.at` strictly tracking the decoded media timeline so mute regions stay aligned
+            // even while WSOLA stretches and reads ahead; `played` tracks the speaker timeline.
+            let mut data = vec![[0f32; 2]; free];
+            stretch.fill(&mut data, speed, |n| t.mix(n, tracks, volume));
+            *played += free as f64 / RATE * speed;
+            data
+        };
+        out.write(&data)?;
+    }
     out.run(true)?;
-    Ok(t.at - f64::from(out.waiting()?) / RATE * speed)
+    Ok(*played - f64::from(out.waiting()?) / RATE * speed)
 }
 
 /// Let the moment `t` is at be heard, with soft edges. Ends early once there is a newer one.
@@ -324,8 +342,10 @@ fn taste(shared: &Shared, t: &mut Tracks, out: &mut Speaker, jump: u64, tracks: 
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let room = (out.size - out.waiting()?).min(720);
-    out.write(&t.mix(room as usize, tracks, 0.0))?; // fades within 10 ms
+    let room = out.size.saturating_sub(out.waiting()?).min(720);
+    if room > 0 {
+        out.write(&t.mix(room as usize, tracks, 0.0))?; // fades within 10 ms
+    }
     while out.waiting()? > 0 && start.elapsed() < TASTE.1 * 2 {
         std::thread::sleep(Duration::from_millis(3));
     }
@@ -338,6 +358,7 @@ pub fn run(shared: &Shared, file: &Path) {
     let mut speaker: Option<Speaker> = None;
     let mut retry = Instant::now();
     let mut stretch = Stretch::default();
+    let mut played = 0.0;
     let (mut jump, mut speed) = (0, 1.0);
     loop {
         let s = shared.lock();
@@ -353,6 +374,7 @@ pub fn run(shared: &Shared, file: &Path) {
             if let Some(t) = &mut tracks {
                 t.jump(to);
             }
+            played = to;
             stretch = Stretch::default();
             if speaker.as_mut().is_some_and(|s| s.empty().is_err()) {
                 speaker = None;
@@ -370,6 +392,7 @@ pub fn run(shared: &Shared, file: &Path) {
                 if let Some(out) = &mut speaker {
                     let good = taste(shared, t, out, jump, &heard_as, volume).and_then(|()| out.empty());
                     t.jump(to); // playing begins at the picture that is shown
+                    played = to;
                     if good.is_err() {
                         speaker = None;
                     }
@@ -402,12 +425,13 @@ pub fn run(shared: &Shared, file: &Path) {
             speaker = Speaker::open().ok();
             if let (Some(_), Some(t)) = (&speaker, &mut tracks) {
                 t.jump(now);
+                played = now;
                 stretch = Stretch::default();
             }
         }
         let mut heard = now;
         if let (Some(t), Some(out)) = (&mut tracks, &mut speaker) {
-            match feed(t, out, &mut stretch, speed, &heard_as, volume) {
+            match feed(t, out, &mut stretch, &mut played, speed, &heard_as, volume) {
                 Ok(at) => {
                     heard = at;
                     shared.change(|s| {
@@ -465,6 +489,10 @@ mod tests {
         let mut t = Track::new(1, 44_100.0, 1);
         (0..10).for_each(|_| t.take(&[0.5; 4_410], 0.0));
         assert!((47_990..=48_010).contains(&t.ready.len()), "{}", t.ready.len());
+        // corrupted huge late PTS is clamped instead of OOM-allocating
+        let mut t = Track::new(1, RATE, 2);
+        t.take(&[0.1, 0.2], 100_000.0);
+        assert_eq!(t.ready.len(), (10.0 * RATE) as usize + 1);
     }
 
     #[test]
@@ -491,5 +519,46 @@ mod tests {
             assert_eq!(loud, [false, true, false, false]);
             let _ = std::fs::remove_file(file);
         }
+    }
+
+    #[test]
+    fn mute_regions_do_not_drift_at_non_1x_speed() {
+        // Simulate feeding a 2-second clip muted on [0.6, 1.2] through Stretch at 0.5x, 1.5x, and 2.0x.
+        let file = std::env::temp_dir().join(format!("smc-stretch-mute-{}.mp4", std::process::id()));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2"])
+            .args(["-f", "lavfi", "-i", "sine=f=440:r=48000:d=2"])
+            .args(["-map", "0", "-map", "1", "-t", "2", "-c:a", "aac"])
+            .arg(&file)
+            .status();
+        let Ok(made) = made else { return eprintln!("skipped: no ffmpeg") };
+        assert!(made.success());
+        let _session = Session::start().unwrap();
+        let mut h = Heard::at(1.0);
+        h.mute(0.6, 1.2);
+        let tracks_cfg = [h];
+        for speed in [0.5, 1.5, 2.0] {
+            let mut t = Tracks::open(&file).unwrap();
+            let mut stretch = Stretch::default();
+            let mut played = 0.0;
+            let mut out = Vec::new();
+            let mut buf = vec![[0.0; 2]; 480];
+            while played < 1.8 {
+                stretch.fill(&mut buf, speed, |n| t.mix(n, &tracks_cfg, 1.0));
+                played += buf.len() as f64 / RATE * speed;
+                out.extend_from_slice(&buf);
+            }
+            // Output index corresponding to media time `m` is `m / speed * RATE`.
+            let peak_at = |media_t: f64| -> f32 {
+                let center = (media_t / speed * RATE) as usize;
+                let lo = center.saturating_sub(480);
+                let hi = (center + 480).min(out.len());
+                out[lo..hi].iter().fold(0f32, |m, p| m.max(p[0].abs()))
+            };
+            assert!(peak_at(0.3) > 0.05, "audible before mute at {speed}x: {}", peak_at(0.3));
+            assert!(peak_at(0.9) < 0.01, "silent in middle of mute at {speed}x: {}", peak_at(0.9));
+            assert!(peak_at(1.5) > 0.05, "audible after mute at {speed}x: {}", peak_at(1.5));
+        }
+        let _ = std::fs::remove_file(file);
     }
 }

@@ -241,6 +241,26 @@ impl Recording {
     }
 }
 
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.feeders.is_empty() && self.words.is_none() {
+            return;
+        }
+        // Stop feeders immediately and ensure the ffmpeg child and named-pipe thread never leak on early drop.
+        self.ends[0].store(0, Ordering::Relaxed);
+        self.ends[1].store(0, Ordering::Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drop(File::open(&self.pipe));
+        for f in self.feeders.drain(..) {
+            let _ = f.join();
+        }
+        if let Some(w) = self.words.take() {
+            let _ = w.join();
+        }
+    }
+}
+
 /// Our end of the line that carries the sound.
 struct Server(Owned<HANDLE>);
 

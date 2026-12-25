@@ -598,10 +598,15 @@ impl App {
             })
         });
         setup.on_replay_time(|i, q| {
+            let (Ok(si), Some(&secs)) = (usize::try_from(i), usize::try_from(q).ok().and_then(|q| prefs::QUICK.get(q))) else {
+                return;
+            };
             with_app(|a| {
                 let mut d = a.draft.borrow_mut();
-                d.slots[i as usize].seconds = prefs::QUICK[q as usize];
-                d.slots[i as usize].enabled = true;
+                if let Some(slot) = d.slots.get_mut(si) {
+                    slot.seconds = secs;
+                    slot.enabled = true;
+                }
                 a.show_replays(&d);
             })
         });
@@ -647,28 +652,10 @@ impl App {
 
         self.ui.on_go(|page| {
             with_app(|a| {
-                a.stop_recording();
-                a.close_studio();
-                a.show_usage();
-                if page == 2 {
-                    a.find_clouds();
+                if a.ui.global::<Player>().get_open() {
+                    return a.try_leave(player::LeaveAction::Go(page));
                 }
-                let watching = a.ui.global::<Player>().get_open();
-                if watching {
-                    a.stop_watching();
-                }
-                let (bin, bring) = (a.ui.global::<Deleted>().get_open(), a.ui.global::<Bring>().get_open());
-                if bin || bring {
-                    a.open_deleted(false);
-                    a.open_bring(false);
-                    if page == 0 {
-                        return; // back to the clips
-                    }
-                }
-                // From the player, "Gallery" leads back to the clips instead of closing the page.
-                if !(watching && page == 0 && a.ui.get_page() == 0) {
-                    a.go(page);
-                }
+                a.navigate_sidebar(page);
             })
         });
         self.ui.on_close_window(|| with_app(|a| a.close_window()));
@@ -688,6 +675,31 @@ impl App {
         self.connect_studio();
         self.connect_community();
         self.connect_phone();
+    }
+
+    pub(crate) fn navigate_sidebar(&self, page: i32) {
+        self.stop_recording();
+        self.close_studio();
+        self.show_usage();
+        if page == 2 {
+            self.find_clouds();
+        }
+        let watching = self.ui.global::<Player>().get_open();
+        if watching {
+            self.stop_watching();
+        }
+        let (bin, bring) = (self.ui.global::<Deleted>().get_open(), self.ui.global::<Bring>().get_open());
+        if bin || bring {
+            self.open_deleted(false);
+            self.open_bring(false);
+            if page == 0 {
+                return; // back to the clips
+            }
+        }
+        // From the player, "Gallery" leads back to the clips instead of closing the page.
+        if !(watching && page == 0 && self.ui.get_page() == 0) {
+            self.go(page);
+        }
     }
 
     fn open_in_explorer(&self, dir: &Path) {

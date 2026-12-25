@@ -77,6 +77,9 @@ pub fn plan(config: &ControlConfig, all: &Processes, playing: &[u32]) -> Plan {
 
     let mut tracks: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); config.tracks.len()];
     let mut claimed: HashSet<u32> = HashSet::new();
+    // Ancestors of any already-claimed process must also be excluded from custom tracks,
+    // because WASAPI process-tree loopback on a parent (e.g. steam.exe) would re-capture its child (game.exe).
+    let mut claimed_above: HashSet<u32> = HashSet::new();
 
     // Pass 1: Game track (auto-detected or user-pinned game).
     let game_exe = config.game_exe.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
@@ -91,10 +94,11 @@ pub fn plan(config: &ControlConfig, all: &Processes, playing: &[u32]) -> Plan {
         }
         for &pid in &tracks[i] {
             trees.add_below(pid, &mut claimed);
+            claimed_above.extend(trees.above(pid));
         }
     }
 
-    // Pass 2: User-added custom app tracks (never overlapping already-claimed trees).
+    // Pass 2: User-added custom app tracks (never overlapping descendants OR ancestors of claimed trees).
     for (i, t) in config.tracks.iter().enumerate() {
         let TrackKind::App { exe, .. } = &t.kind else { continue };
         let low = exe.to_lowercase();
@@ -102,9 +106,14 @@ pub fn plan(config: &ControlConfig, all: &Processes, playing: &[u32]) -> Plan {
             continue;
         }
         let mut found = trees.named(&[low.as_str()]);
-        found.retain(|pid| !claimed.contains(pid) && !trees.above(*pid).any(|a| claimed.contains(&a)));
+        found.retain(|pid| {
+            !claimed.contains(pid)
+                && !claimed_above.contains(pid)
+                && !trees.above(*pid).any(|a| claimed.contains(&a))
+        });
         for &pid in &found {
             trees.add_below(pid, &mut claimed);
+            claimed_above.extend(trees.above(pid));
         }
         tracks[i] = found;
     }
@@ -192,5 +201,30 @@ mod tests {
         let all = processes(&[(5, 6, "a.exe"), (6, 5, "a.exe")]);
         let p = plan(&ControlConfig::default(), &all, &[5, 6]);
         assert!(p.tracks[2].len() <= 2);
+    }
+
+    #[test]
+    fn launcher_custom_track_never_double_captures_child_game() {
+        let all = processes(&[
+            (1, 0, "explorer.exe"),
+            (10, 1, "steam.exe"),
+            (11, 10, "game.exe"),
+            (20, 1, "discord.exe"),
+        ]);
+        let config = ControlConfig {
+            game_exe: "game.exe".into(),
+            game_pid: 11,
+            tracks: vec![
+                AudioTrack::builtin(TrackKind::Game, Level::default()),
+                AudioTrack::app("steam.exe", "Steam".into(), String::new()),
+                AudioTrack::app("discord.exe", "Discord".into(), String::new()),
+                AudioTrack::builtin(TrackKind::Other, Level::default()),
+            ],
+            ..Default::default()
+        };
+        let p = plan(&config, &all, &[10, 11, 20]);
+        assert_eq!(p.tracks[0], set([11]));
+        assert!(p.tracks[1].is_empty(), "steam.exe is an ancestor of game.exe and must not duplicate it");
+        assert_eq!(p.tracks[2], set([20]));
     }
 }

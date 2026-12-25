@@ -3861,7 +3861,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smc-audio"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3869,15 +3869,15 @@ dependencies = [
 
 [[package]]
 name = "smc-core"
-version = "3.2.0"
+version = "3.2.2"
 
 [[package]]
 name = "smc-draw"
-version = "3.2.0"
+version = "3.2.2"
 
 [[package]]
 name = "smc-engine"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "nnnoiseless",
  "smc-audio",
@@ -3889,11 +3889,11 @@ dependencies = [
 
 [[package]]
 name = "smc-json"
-version = "3.2.0"
+version = "3.2.2"
 
 [[package]]
 name = "smc-media"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3901,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "smc-obs"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3911,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "smc-phone"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "qrcodegen",
  "smc-json",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "smc-player"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-core",
  "smc-media",
@@ -3928,7 +3928,7 @@ dependencies = [
 
 [[package]]
 name = "smc-recorder"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-audio",
  "smc-core",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "smc-share"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-json",
  "smc-win",
@@ -3950,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "smc-store"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-core",
  "smc-json",
@@ -3958,7 +3958,7 @@ dependencies = [
 
 [[package]]
 name = "smc-ui"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "slint",
  "slint-build",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "smc-win"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "smc-audio",
  "smc-core",

@@ -302,6 +302,9 @@ impl App {
     pub(crate) fn close_window(&self) {
         // Without an icon there would be no way back. During the first setup nothing records yet.
         if self.tray.borrow().is_none() || !self.settings.borrow().setup_completed {
+            if self.has_unsaved_edits() {
+                return self.try_leave(crate::player::LeaveAction::Quit);
+            }
             let _ = slint::quit_event_loop();
             return;
         }

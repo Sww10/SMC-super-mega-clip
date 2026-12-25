@@ -207,37 +207,40 @@ impl Encoder {
     fn one(&mut self) -> Result<Option<(Vec<u8>, bool)>, Error> {
         // SAFETY: the sample in the struct is taken out again and released by its wrapper.
         unsafe {
-            let info = self.it.GetOutputStreamInfo(0)?;
-            let own = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
-            let place = if own {
-                None
-            } else {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(1 << 22))?)?;
-                Some(s)
-            };
-            let mut o = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(place), ..Default::default() }];
-            let mut status = 0;
-            let done = self.it.ProcessOutput(0, &mut o, &mut status);
-            let sample = ManuallyDrop::take(&mut o[0].pSample);
-            ManuallyDrop::drop(&mut o[0].pEvents);
-            match done {
-                // It wants to say again how its result looks.
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let t = self.it.GetOutputAvailableType(0, 0)?;
-                    self.it.SetOutputType(0, &t, 0)?;
-                    return Ok(None);
+            for _ in 0..4 {
+                let info = self.it.GetOutputStreamInfo(0)?;
+                let own = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
+                let place = if own {
+                    None
+                } else {
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(1 << 22))?)?;
+                    Some(s)
+                };
+                let mut o = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(place), ..Default::default() }];
+                let mut status = 0;
+                let done = self.it.ProcessOutput(0, &mut o, &mut status);
+                let sample = ManuallyDrop::take(&mut o[0].pSample);
+                ManuallyDrop::drop(&mut o[0].pEvents);
+                match done {
+                    // It wants to say again how its result looks — update output type and immediately retry ProcessOutput.
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let t = self.it.GetOutputAvailableType(0, 0)?;
+                        self.it.SetOutputType(0, &t, 0)?;
+                        continue;
+                    }
+                    r => r?,
                 }
-                r => r?,
+                let sample = made_one(sample)?;
+                let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut data, mut n) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut n))?;
+                let bytes = std::slice::from_raw_parts(data, n as usize).to_vec();
+                buffer.Unlock()?;
+                return Ok(Some((bytes, key)));
             }
-            let sample = made_one(sample)?;
-            let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-            let buffer = sample.ConvertToContiguousBuffer()?;
-            let (mut data, mut n) = (std::ptr::null_mut(), 0);
-            buffer.Lock(&mut data, None, Some(&mut n))?;
-            let bytes = std::slice::from_raw_parts(data, n as usize).to_vec();
-            buffer.Unlock()?;
-            Ok(Some((bytes, key)))
+            Ok(None)
         }
     }
 

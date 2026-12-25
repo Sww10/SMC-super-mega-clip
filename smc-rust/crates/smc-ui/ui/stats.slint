@@ -239,7 +239,7 @@ component ReportView inherits Over {
             ToolButton { height: 36px; min-width: 36px; icon: "\u{E76B}"; enabled: Usage.older; clicked => { Usage.other-report(-1); } }
             ToolButton { height: 36px; min-width: 36px; icon: "\u{E76C}"; enabled: Usage.newer; clicked => { Usage.other-report(1); } }
             Rectangle { horizontal-stretch: 1; }
-            Button { text: "Copy as a picture"; primary: true; clicked => { Usage.copy-report(root.left, root.top, root.card-w, 578px); } }
+            Button { text: "Copy as a picture"; primary: true; clicked => { Usage.copy-report(root.left, root.top, root.card-w, root.card-h - 62px); } }
         }
     }
     Shut { x: root.card-w - 42px; y: 12px; ink: Theme.accent-text; clicked => { Usage.report-open = false; } }

@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -42,6 +42,8 @@ static WATCHED: Mutex<()> = Mutex::new(());
 static LATEST: AtomicU32 = AtomicU32::new(0);
 /// Grows when the app on the phone does not have to be looked for any longer.
 static LOOKING: AtomicU32 = AtomicU32::new(0);
+/// Monotonic counter so clipboard image pastes within the same second never collide.
+static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// So often SMC knocks while the app is not open yet.
 const AGAIN: Duration = Duration::from_millis(1500);
 /// The ways to the phone, as the window numbers them.
@@ -74,6 +76,8 @@ pub(crate) struct Phone {
     /// Where those in the feed come from.
     from: RefCell<HashMap<u32, PathBuf>>,
     pictures: RefCell<HashMap<u32, Image>>,
+    /// Feed item IDs whose thumbnail is currently decoding off the UI thread.
+    loading_thumbs: RefCell<HashSet<u32>>,
     /// The copies of clips the phone looked at, oldest first.
     copies: RefCell<VecDeque<(u32, PathBuf)>>,
 }
@@ -604,11 +608,12 @@ impl App {
         let sent = self.phone.sent.borrow();
         let mut pictures = self.phone.pictures.borrow_mut();
         pictures.retain(|id, _| feed.iter().any(|o| o.id == *id));
+        let mut loading = self.phone.loading_thumbs.borrow_mut();
+        loading.retain(|id| feed.iter().any(|o| o.id == *id));
+        let mut to_decode: Vec<(u32, PathBuf)> = vec![];
         ui.set_feed(model(feed.into_iter().map(|o| {
-            if let Some(t) = o.thumb.as_ref().filter(|_| !pictures.contains_key(&o.id)) {
-                // A photo of the phone can be huge; here it is small.
-                let small = smc_win::capture::Picture::open(t, (240, 240)).ok().map(|p| crate::pick::image(&p, 256));
-                pictures.insert(o.id, small.unwrap_or_default());
+            if let Some(t) = o.thumb.as_ref().filter(|_| !pictures.contains_key(&o.id) && loading.insert(o.id)) {
+                to_decode.push((o.id, t.clone()));
             }
             let picture = pictures.get(&o.id).cloned().unwrap_or_default();
             let part = sent.get(&o.id).copied().unwrap_or(0.0);
@@ -634,6 +639,21 @@ impl App {
                 picture,
             }
         })));
+        drop(loading);
+        drop(pictures);
+        if !to_decode.is_empty() {
+            std::thread::spawn(move || {
+                for (id, path) in to_decode {
+                    let decoded = smc_win::capture::Picture::open(&path, (240, 240)).ok();
+                    on_ui(move |a| {
+                        a.phone.loading_thumbs.borrow_mut().remove(&id);
+                        let img = decoded.map(|p| crate::pick::image(&p, 256)).unwrap_or_default();
+                        a.phone.pictures.borrow_mut().insert(id, img);
+                        a.show_link();
+                    });
+                }
+            });
+        }
     }
 
     fn feed_item(&self, id: i32) -> Option<Offer> {
@@ -659,7 +679,8 @@ impl App {
         let Some((data, kind)) = files::paste_picture() else { return false };
         let dir = self.data.join(FOLDER);
         let now = smc_win::screen::local(SystemTime::now());
-        let name = format!("Picture {:02}-{:02}-{:02}", now.hour, now.minute, now.second);
+        let seq = PASTE_SEQ.fetch_add(1, Relaxed);
+        let name = format!("Picture {:02}-{:02}-{:02}-{seq}", now.hour, now.minute, now.second);
         std::thread::spawn(move || {
             let (raw, png) = (dir.join(format!("{name}.{kind}")), dir.join(format!("{name}.png")));
             let done = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&raw, data)).is_ok()

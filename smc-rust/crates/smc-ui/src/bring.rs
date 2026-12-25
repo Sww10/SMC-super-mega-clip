@@ -196,7 +196,7 @@ impl App {
         ui.set_rows(model(rows));
         ui.set_count(clips.len() as i32);
         ui.set_chosen(chosen.len() as i32);
-        ui.set_chosen_size(size_text(chosen.iter().map(|i| clips[*i].bytes).sum()).into());
+        ui.set_chosen_size(size_text(chosen.iter().filter_map(|i| clips.get(*i)).map(|c| c.bytes).sum()).into());
         if !ui.get_looking() {
             ui.set_about(match places.len() {
                 0 => "SMC looked through all your drives".into(),
@@ -225,7 +225,8 @@ impl App {
             let s = &mut *self.settings.borrow_mut();
             s.library_folders.extend(dirs.iter().map(|d| d.to_string_lossy().into_owned()));
             s.imported_clips.extend(files);
-            s.library_folders.dedup();
+            dedup_paths_ci(&mut s.library_folders);
+            dedup_paths_ci(&mut s.imported_clips);
         }
         self.save();
         b.done.set(false);
@@ -296,4 +297,10 @@ impl App {
 /// Whether another found folder lies inside: the Gallery would show that one too.
 fn holds_more(dir: &Path, places: &[Place]) -> bool {
     places.iter().flat_map(|p| &p.folders).any(|o| o != dir && o.starts_with(dir))
+}
+
+/// Remove duplicate Windows paths case-insensitively while preserving order.
+fn dedup_paths_ci(list: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    list.retain(|p| seen.insert(p.trim_end_matches(['\\', '/']).to_ascii_lowercase()));
 }

@@ -98,6 +98,7 @@ export component AppWindow inherits Window {
     in-out property <int> menu-for: -1; property <length> menu-x; property <length> menu-y;
     property <bool> menu-lists; // only the lists are shown
     public function open-menu(id: int, x: length, y: length) { menu-lists = id == Library.the-chosen; menu-x = menu-lists ? 620px : x; menu-y = menu-lists ? root.height - 110px : y; menu-for = id; }
+    public function focus-keys() { keys.focus(); }
 
     title: "SMC"; icon: @image-url("../../../../assets/smc.ico"); no-frame: true; always-on-top: true; background: Theme.bg-base;
     preferred-width: 365px; preferred-height: 900px; min-width: 200px; min-height: 200px;

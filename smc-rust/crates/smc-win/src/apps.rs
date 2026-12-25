@@ -75,8 +75,11 @@ pub fn visible() -> Vec<AppWindow> {
         // SAFETY: `lp` is the list below, alive and unshared during EnumWindows.
         let list = &mut *(lp.0 as *mut Vec<HWND>);
         let r = rect(hwnd);
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
         if IsWindowVisible(hwnd).as_bool()
             && !IsIconic(hwnd).as_bool()
+            && cloaked == 0
             && r.right - r.left >= 640
             && r.bottom - r.top >= 420
         {

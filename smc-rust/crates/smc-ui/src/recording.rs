@@ -114,7 +114,14 @@ impl App {
             MENU_OPEN => self.show_window(),
             MENU_SAVE => self.with_recorder(Recorder::save),
             MENU_RECORD => self.with_recorder(Recorder::toggle_record),
-            _ => drop(slint::quit_event_loop()),
+            _ => {
+                if self.has_unsaved_edits() {
+                    self.show_window();
+                    self.try_leave(crate::player::LeaveAction::Quit);
+                } else {
+                    let _ = slint::quit_event_loop();
+                }
+            }
         }
     }
 
@@ -217,16 +224,20 @@ impl App {
                 self.tell(Kind::Info, if on { "Following the mouse" } else { "Main screen only" }, if on { "The screen the mouse is on is recorded" } else { "The mouse is not followed" });
             }
             Event::SwitchSecondMonitor => {
-                if !self.settings.borrow().own_engine {
-                    self.tell(Kind::Problem, "Second screen replay", "Enable SMC's own engine in Settings → Recording first");
+                if !self.settings.borrow().own_engine || !self.prefs.own.borrow().0 {
+                    self.tell(Kind::Problem, "Second screen replay", "SMC's own engine must be running in Settings → Recording");
                     return;
                 }
-                self.change(|s| s.second_monitor_replay = !s.second_monitor_replay);
-                let on = self.settings.borrow().second_monitor_replay;
+                let turning_on = !self.settings.borrow().second_monitor_replay;
+                if turning_on && smc_win::monitor::all().len() < 2 {
+                    self.tell(Kind::Problem, "Second screen replay", "No second screen found");
+                    return;
+                }
+                self.change(|s| s.second_monitor_replay = turning_on);
                 self.tell(
                     Kind::Info,
-                    if on { "Second screen replay on" } else { "Second screen replay off" },
-                    if on { "Your second monitor is now buffered in the background" } else { "Second monitor buffer stopped" },
+                    if turning_on { "Second screen replay on" } else { "Second screen replay off" },
+                    if turning_on { "Your second monitor is now buffered in the background" } else { "Second monitor buffer stopped" },
                 );
             }
             Event::Shoot { area, game } => self.shoot(area, game),

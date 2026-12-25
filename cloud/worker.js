@@ -132,7 +132,7 @@ async function letter(req, env, url) {
   const who = await person(req, env);
   await limit(env, "letter " + who, 10, HOUR);
   await limit(env, "letter all", 400, DAY);
-  const kind = KINDS[b.kind] ? b.kind : 2;
+  const kind = Number.isInteger(b.kind) && Object.hasOwn(KINDS, b.kind) ? b.kind : 2;
   const details = (Array.isArray(b.details) ? b.details : []).slice(0, 20)
     .map(d => [text(d?.[0], 40), text(d?.[1], 1500)]).filter(d => d[0] && d[1]);
   const contact = text(b.contact, 100), version = text(b.version, 30);
@@ -154,7 +154,7 @@ async function letter(req, env, url) {
 
 async function rating(req, env) {
   const b = await body(req);
-  if (!STARS[b.stars]) throw new No(400, "Not understood");
+  if (!Number.isInteger(b.stars) || !Object.hasOwn(STARS, b.stars)) throw new No(400, "Not understood");
   await limit(env, "rating " + await person(req, env), 3, DAY);
   await limit(env, "rating all", 300, DAY);
   const [title, color] = STARS[b.stars];
@@ -202,8 +202,10 @@ async function publish(req, env, url) {
     try { picture = Uint8Array.from(atob(b.picture), c => c.charCodeAt(0)); } catch { /* it goes without */ }
     if (picture && !(picture[0] === 0x89 && picture[1] === 0x50 && picture[2] === 0x4e && picture[3] === 0x47)) picture = null;
   }
-  await env.DB.prepare("INSERT INTO themes (id, code, colors, owner, at, state) VALUES (?1, ?2, ?3, ?4, ?5, 1) ON CONFLICT (id) DO UPDATE SET code = ?2, colors = ?3")
-    .bind(b.id, code, look_, b.voter, now()).run();
+  const saved = await env.DB.prepare(
+    "INSERT INTO themes (id, code, colors, owner, at, state) VALUES (?1, ?2, ?3, ?4, ?5, 1) ON CONFLICT (id) DO UPDATE SET code = ?2, colors = ?3 WHERE owner = ?4"
+  ).bind(b.id, code, look_, b.voter, now()).run();
+  if (!saved.meta.changes) throw new No(409, "Please try it once more");
   const t = now();
   const embed = {
     author: { name: old ? "ثيم في الكميونتي تغيّر" : "ثيم جديد في الكميونتي" }, title: `🎨  ${name}`, color: parseInt(colors.split("-")[8], 16),

@@ -51,6 +51,10 @@ pub struct Own {
     recording: Option<(Recording, PathBuf)>,
     /// Lengths asked for, and since when.
     pressed: Option<(Vec<u32>, Instant)>,
+    /// Debounce timer for second-screen replay saves.
+    second_pressed: Option<Instant>,
+    /// When to automatically retry starting the second-screen buffer after a disconnect/sleep error.
+    second_retry: Option<Instant>,
     screens: Screens,
     on: Monitor,
     looked: Instant,
@@ -133,16 +137,31 @@ impl Worker {
         let engine = Engine::start(screen, video.clone(), hears.clone(), &dir, self.options.buffer_secs(), &ffmpeg)
             .map_err(|e| e.to_string())?;
         let (how, now) = (how(&video, engine.found()), Instant::now());
+        let mut second_retry = None;
         if self.options.second_monitor && self.replay_wanted {
             if let Some(m2) = monitor::all().get(1).cloned() {
                 if let Err(e) = engine.start_second(m2.clone(), self::video(&self.options, &m2), self.options.second_monitor_secs) {
                     self.problem(format!("Second screen replay could not start: {e}"));
+                    second_retry = Some(Instant::now() + Duration::from_secs(10));
                 }
             } else {
                 self.problem("No second screen found");
+                second_retry = Some(Instant::now() + Duration::from_secs(10));
             }
         }
-        Ok(Own { engine, began: now, hears, recording: None, pressed: None, screens: Screens::default(), on, looked: now, how })
+        Ok(Own {
+            engine,
+            began: now,
+            hears,
+            recording: None,
+            pressed: None,
+            second_pressed: None,
+            second_retry,
+            screens: Screens::default(),
+            on,
+            looked: now,
+            how,
+        })
     }
 
     fn own_hears(&self) -> ControlConfig {
@@ -175,7 +194,23 @@ impl Worker {
         }
         if let Some(e) = own.engine.second_problem() {
             own.engine.stop_second();
-            (self.emit)(Event::Problem(format!("Second screen replay stopped ({e})")));
+            own.second_retry = Some(Instant::now() + Duration::from_secs(5));
+            (self.emit)(Event::Problem(format!("Second screen replay interrupted ({e}); retrying automatically")));
+        }
+        if self.options.second_monitor
+            && self.replay_wanted
+            && !own.engine.second_active()
+            && own.second_retry.is_some_and(|t| Instant::now() >= t)
+        {
+            if let Some(m2) = monitor::all().get(1).cloned() {
+                let v2 = video(&self.options, &m2);
+                match own.engine.start_second(m2, v2, self.options.second_monitor_secs) {
+                    Ok(()) => own.second_retry = None,
+                    Err(_) => own.second_retry = Some(Instant::now() + Duration::from_secs(10)),
+                }
+            } else {
+                own.second_retry = Some(Instant::now() + Duration::from_secs(10));
+            }
         }
         if !own.engine.runs() {
             if own.began.elapsed() > BEGINS_WITHIN {
@@ -197,11 +232,15 @@ impl Worker {
             own.engine.show(only_game(game, &own.on));
         }
         let due = own.pressed.take_if(|(_, t)| t.elapsed() >= TOGETHER);
+        let due_second = own.second_pressed.take_if(|t| t.elapsed() >= TOGETHER).is_some();
         let broke = own.recording.as_mut().is_some_and(|(r, _)| r.broke());
         let (replay, how) = (self.replay_wanted, own.how.clone());
         self.set_state(|s| (s.phase, s.replay, s.how) = (Phase::Ready, replay, how));
         if let Some((lengths, _)) = due {
             self.own_save(lengths);
+        }
+        if due_second {
+            self.own_save_second_now();
         }
         if broke {
             self.own_end_recording();
@@ -230,6 +269,15 @@ impl Worker {
     }
 
     pub(crate) fn own_save_second(&mut self) {
+        if let Some(own) = &mut self.own {
+            // Debounce rapid key presses just like primary replay buttons.
+            if own.second_pressed.is_none() {
+                own.second_pressed = Some(Instant::now());
+            }
+        }
+    }
+
+    fn own_save_second_now(&mut self) {
         let secs = self.options.second_monitor_secs;
         let Some(taken) = self.own.as_ref().map(|o| o.engine.take_second(secs)) else { return };
         match taken {
@@ -305,25 +353,34 @@ impl Worker {
         }
     }
 
-    pub(crate) fn own_configured(&self) {
-        if let Some(o) = &self.own {
+    pub(crate) fn own_configured(&mut self) {
+        if let Some(o) = &mut self.own {
             o.engine.keep(self.options.buffer_secs());
             if self.options.second_monitor && self.replay_wanted {
                 let secs = self.options.second_monitor_secs;
                 match monitor::all().get(1).cloned() {
-                    Some(m2) if o.engine.second_monitor().as_ref() == Some(&m2) => o.engine.keep_second(secs),
+                    Some(m2) if o.engine.second_monitor().as_ref() == Some(&m2) => {
+                        o.engine.keep_second(secs);
+                        o.second_retry = None;
+                    }
                     Some(m2) => {
-                        if let Err(e) = o.engine.start_second(m2.clone(), video(&self.options, &m2), secs) {
+                        let v2 = video(&self.options, &m2);
+                        if let Err(e) = o.engine.start_second(m2, v2, secs) {
+                            o.second_retry = Some(Instant::now() + Duration::from_secs(10));
                             self.problem(format!("Second screen replay could not start: {e}"));
+                        } else {
+                            o.second_retry = None;
                         }
                     }
                     None => {
                         o.engine.stop_second();
+                        o.second_retry = Some(Instant::now() + Duration::from_secs(10));
                         self.problem("No second screen found");
                     }
                 }
             } else {
                 o.engine.stop_second();
+                o.second_retry = None;
             }
         }
     }
@@ -331,6 +388,9 @@ impl Worker {
     fn own_save_what_waits(&mut self) {
         if let Some((lengths, _)) = self.own.as_mut().and_then(|o| o.pressed.take()) {
             self.own_save(lengths);
+        }
+        if self.own.as_mut().and_then(|o| o.second_pressed.take()).is_some() {
+            self.own_save_second_now();
         }
     }
 

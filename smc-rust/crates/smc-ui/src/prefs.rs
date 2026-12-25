@@ -132,7 +132,9 @@ fn set_shortcut(s: &mut Settings, id: i32, keys: &str) -> Result<(), String> {
 /// The five usual buttons, without the keys that do something else here.
 fn usual_for(s: &Settings) -> Vec<Slot> {
     let all = shortcuts(s);
-    let taken: Vec<(&str, &str)> = all.iter().filter(|k| k.0 < SLOT).map(|(_, what, k)| (what.as_str(), k.as_str())).collect();
+    let slot_ids = SLOT..SLOT + MAX_SLOTS as i32;
+    let taken: Vec<(&str, &str)> =
+        all.iter().filter(|k| !slot_ids.contains(&k.0)).map(|(_, what, k)| (what.as_str(), k.as_str())).collect();
     let mut v = replay::usual();
     v.iter_mut().filter(|x| find_clash(&taken, &x.hotkey).is_some()).for_each(|x| x.hotkey.clear());
     v
@@ -220,10 +222,18 @@ impl App {
         });
         ui.set_memory(if own {
             // Each stereo 48 kHz 16-bit PCM track takes ~11.5 MB/min on disk.
+            let video_per_min = f64::from(q.bitrate_kbps) * 60.0 / 8000.0;
             let audio_per_min = 11.52 * s.audio_tracks.len().max(1) as f64;
-            let mb = (f64::from(q.bitrate_kbps) * 60.0 / 8000.0 + audio_per_min) * f64::from(longest) / 60.0;
+            let mut mb = (video_per_min + audio_per_min) * f64::from(longest) / 60.0;
+            let second_note = if s.second_monitor_replay {
+                let sec_len = s.second_monitor_seconds.clamp(5, 3600) as u32;
+                mb += video_per_min * f64::from(sec_len) / 60.0;
+                format!(" + {} on the second screen", clock(sec_len))
+            } else {
+                String::new()
+            };
             format!(
-                "SMC keeps only what your longest button needs: the last {}, about {:.1} GB on the disk, none of it in memory. Turn that button off, and it keeps less at once.",
+                "SMC keeps only what your longest button needs: the last {}{second_note}, about {:.1} GB on the disk, none of it in memory. Turn that button off, and it keeps less at once.",
                 clock(longest),
                 mb / 1000.0
             )
@@ -549,12 +559,12 @@ impl App {
     fn own(&self) -> Option<Custom> {
         let ui = self.ui.global::<Prefs>();
         let own = Custom {
-            height: HEIGHTS[ui.get_own_height() as usize],
-            fps: FPS[ui.get_own_fps() as usize],
-            encoder: self.encoders()[ui.get_own_encoder() as usize],
+            height: usize::try_from(ui.get_own_height()).ok().and_then(|i| HEIGHTS.get(i).copied())?,
+            fps: usize::try_from(ui.get_own_fps()).ok().and_then(|i| FPS.get(i).copied())?,
+            encoder: usize::try_from(ui.get_own_encoder()).ok().and_then(|i| self.encoders().get(i).copied())?,
             mkv: ui.get_own_file() == 1,
             bitrate_kbps: ui.get_own_bitrate().trim().parse().ok()?,
-            audio_kbps: AUDIO_KBPS[ui.get_own_sound() as usize],
+            audio_kbps: usize::try_from(ui.get_own_sound()).ok().and_then(|i| AUDIO_KBPS.get(i).copied())?,
         };
         Some(own.sanitize())
     }
@@ -618,10 +628,15 @@ impl App {
 
     fn switch_slot(&self, i: usize) {
         let slots = self.slots();
-        if slots[i].enabled && slots.iter().filter(|x| x.enabled).count() == 1 {
+        let Some(slot) = slots.get(i) else { return };
+        if slot.enabled && slots.iter().filter(|x| x.enabled).count() == 1 {
             return self.toast(Kind::Info, "One button must stay on", "");
         }
-        self.change_slots(|v| v[i].enabled = !v[i].enabled);
+        self.change_slots(|v| {
+            if let Some(s) = v.get_mut(i) {
+                s.enabled = !s.enabled;
+            }
+        });
     }
 
     fn type_length(&self, i: usize, text: &str) {
@@ -631,7 +646,11 @@ impl App {
             return;
         }
         match parse_length(text) {
-            Some(secs) => self.change_slots(|v| v[i].seconds = secs),
+            Some(secs) => self.change_slots(|v| {
+                if let Some(s) = v.get_mut(i) {
+                    s.seconds = secs;
+                }
+            }),
             None => {
                 self.toast(Kind::Problem, "That is not a length", "Type minutes:seconds, from 0:05 to 60:00");
                 self.show_prefs(); // back to what it was
@@ -881,7 +900,7 @@ impl App {
 
     pub(crate) fn open_page(&self, page: i32) {
         if self.ui.global::<Player>().get_open() {
-            self.stop_watching();
+            return self.try_leave(crate::player::LeaveAction::OpenPage(page));
         }
         if self.ui.get_page() != page {
             self.go(page);
@@ -925,22 +944,25 @@ impl App {
         });
         p.on_open_capture(|| with_app(|a| a.open_page(CAPTURE_PAGE)));
         p.on_pick_windows_key(|snip, i| {
+            let Some(&key) = usize::try_from(i).ok().and_then(|i| WINDOWS_KEYS.get(i)) else { return };
             with_app(|a| {
-                a.change(|s| *(if snip { &mut s.snip_key } else { &mut s.print_key }) = WINDOWS_KEYS[i as usize].into());
+                a.change(|s| *(if snip { &mut s.snip_key } else { &mut s.print_key }) = key.into());
                 a.show_shot_keys();
             })
         });
         p.on_pick_capture(|i| {
+            let Some(&cap) = usize::try_from(i).ok().and_then(|i| CAPTURES.get(i)) else { return };
             with_app(|a| {
                 if a.may_restart() {
-                    a.change(|s| edit(s, |c| c.capture = CAPTURES[i as usize]));
+                    a.change(|s| edit(s, |c| c.capture = cap));
                 }
             })
         });
         p.on_pick_preset(|i| {
+            let Some(pr) = usize::try_from(i).ok().and_then(|i| PRESETS.get(i)) else { return };
             with_app(|a| {
                 if a.may_restart() {
-                    a.change(|s| s.quality_preset = PRESETS[i as usize].key.into());
+                    a.change(|s| s.quality_preset = pr.key.into());
                 }
             })
         });
@@ -949,28 +971,57 @@ impl App {
         p.on_open_own(|| with_app(App::open_own));
         p.on_own_changed(|| with_app(App::show_own_size));
         p.on_use_own(|| with_app(App::use_own));
-        p.on_switch_button(|id| with_app(|a| a.switch_slot((id - SLOT) as usize)));
-        p.on_set_time(|id, text| with_app(|a| a.type_length((id - SLOT) as usize, &text)));
-        p.on_quick_time(|id, i| with_app(|a| a.change_slots(|v| v[(id - SLOT) as usize].seconds = QUICK[i as usize])));
-        p.on_set_second_time(|text| with_app(|a| a.type_second_length(&text)));
-        p.on_quick_second_time(|i| with_app(|a| a.change(|s| s.second_monitor_seconds = i64::from(QUICK[i as usize]))));
-        p.on_make_primary(|id| {
+        p.on_switch_button(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| a.switch_slot(idx));
+        });
+        p.on_set_time(|id, text| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| a.type_length(idx, &text));
+        });
+        p.on_quick_time(|id, i| {
+            let (Ok(idx), Some(&secs)) = (usize::try_from(id - SLOT), usize::try_from(i).ok().and_then(|i| QUICK.get(i))) else {
+                return;
+            };
             with_app(|a| {
                 a.change_slots(|v| {
+                    if let Some(slot) = v.get_mut(idx) {
+                        slot.seconds = secs;
+                    }
+                })
+            })
+        });
+        p.on_set_second_time(|text| with_app(|a| a.type_second_length(&text)));
+        p.on_quick_second_time(|i| {
+            let Some(&secs) = usize::try_from(i).ok().and_then(|i| QUICK.get(i)) else { return };
+            with_app(|a| a.change(|s| s.second_monitor_seconds = i64::from(secs)));
+        });
+        p.on_make_primary(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| {
+                a.change_slots(|v| {
+                    if idx >= v.len() {
+                        return;
+                    }
                     for (i, x) in v.iter_mut().enumerate() {
-                        x.primary = i == (id - SLOT) as usize;
+                        x.primary = i == idx;
                         x.enabled |= x.primary;
                     }
                 })
             })
         });
         p.on_remove_button(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
             with_app(|a| {
                 a.stop_recording();
                 a.change_slots(|v| {
-                    v.remove((id - SLOT) as usize);
-                    if !v.iter().any(|x| x.enabled) {
-                        v[0].enabled = true;
+                    if idx < v.len() && v.len() > 1 {
+                        v.remove(idx);
+                        if !v.iter().any(|x| x.enabled) {
+                            if let Some(first) = v.first_mut() {
+                                first.enabled = true;
+                            }
+                        }
                     }
                 })
             })
@@ -1014,8 +1065,13 @@ impl App {
         p.on_browse(|| with_app(|a| a.pick_folder(App::save_clips_in)));
         p.on_add_folder(|| with_app(|a| a.pick_folder(|a, dir| a.add_folders(&[dir]))));
         p.on_remove_folder(|i| {
+            let Ok(idx) = usize::try_from(i) else { return };
             with_app(|a| {
-                a.change(|s| drop(s.library_folders.remove(i as usize)));
+                a.change(|s| {
+                    if idx < s.library_folders.len() {
+                        s.library_folders.remove(idx);
+                    }
+                });
                 a.find_clips();
             })
         });
@@ -1035,13 +1091,14 @@ impl App {
         });
         p.on_add_picked(|| with_app(App::add_found));
         p.on_pick_found(|i| {
+            let Ok(idx) = usize::try_from(i) else { return };
             with_app(|a| {
                 let ui = a.ui.global::<Prefs>();
                 let mut found = a.prefs.found.borrow_mut();
-                let f = &mut found[i as usize];
+                let Some(f) = found.get_mut(idx) else { return };
                 f.1 = !f.1;
-                if let Some(row) = ui.get_found().row_data(i as usize) {
-                    ui.get_found().set_row_data(i as usize, FolderRow { picked: f.1, ..row });
+                if let Some(row) = ui.get_found().row_data(idx) {
+                    ui.get_found().set_row_data(idx, FolderRow { picked: f.1, ..row });
                 }
                 ui.set_found_picked(found.iter().filter(|f| f.1).count() as i32);
             })
@@ -1145,5 +1202,18 @@ mod tests {
         s.mic_mode = "ptt".into();
         set_shortcut(&mut s, TALK, "").unwrap();
         assert_eq!((s.mic_mode.as_str(), s.hotkey_mic_ptt.as_str()), ("always", ""));
+    }
+
+    #[test]
+    fn usual_buttons_respect_high_id_shortcuts() {
+        let mut s = Settings::default();
+        // Free alt+1 from replay slot 0, assign it to SECOND_SAVE (id = 25 > SLOT).
+        set_shortcut(&mut s, SLOT, "").unwrap();
+        set_shortcut(&mut s, SECOND_SAVE, "alt+1").unwrap();
+        let restored = usual_for(&s);
+        assert!(
+            restored.iter().all(|slot| !slot.hotkey.eq_ignore_ascii_case("alt+1")),
+            "usual_for must not collide with shortcuts whose ID >= SLOT: {restored:?}"
+        );
     }
 }

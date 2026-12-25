@@ -44,9 +44,15 @@ fn track_filter(i: usize, t: &Heard, from: f64) -> String {
 /// All tracks into one. None if nothing would be heard.
 pub(crate) fn mix_filter(tracks: &[Heard], from: f64) -> Option<String> {
     let on: Vec<(usize, &Heard)> = tracks.iter().enumerate().filter(|t| t.1.gain > 0.01).collect();
-    let mut f: String = on.iter().map(|(i, t)| track_filter(*i, t, from) + ";").collect();
-    on.iter().for_each(|(i, _)| f += &format!("[a{i}]"));
-    (!on.is_empty()).then(|| f + &format!("amix=inputs={}:duration=longest:normalize=0[sound]", on.len()))
+    match on.as_slice() {
+        [] => None,
+        [(i, t)] => Some(format!("{};[a{i}]anull[sound]", track_filter(*i, t, from))),
+        _ => {
+            let mut f: String = on.iter().map(|(i, t)| track_filter(*i, t, from) + ";").collect();
+            on.iter().for_each(|(i, _)| f += &format!("[a{i}]"));
+            Some(f + &format!("amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50[sound]", on.len()))
+        }
+    }
 }
 
 /// Video and sound bit rates (kbit/s) that bring `duration` seconds under `megabytes`.
@@ -75,8 +81,13 @@ impl Tools {
     /// Save one part as it is, with every sound track. It begins at the key frame before `from`, so
     /// it can start a moment early; nothing that was marked is missing.
     pub fn save_part(&self, src: &Path, dst: &Path, (from, to): (f64, f64)) -> Result<(), MediaError> {
-        let tracks = self.probe(src)?.audio.len();
-        self.checked(dst, tracks, || self.trim_copy(src, dst, from, to - from))
+        let info = self.probe(src)?;
+        let mp4_ok = matches!(info.video_codec.as_str(), "h264" | "hevc" | "av1" | "mpeg4" | "mpeg2video");
+        let dst_mp4 = dst.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+        if !mp4_ok && dst_mp4 {
+            return self.save_edit(src, dst, &[(from, to)], &[]);
+        }
+        self.checked(dst, info.audio.len(), || self.trim_copy(src, dst, from, to - from))
     }
 
     /// The parts in one clip, with every sound track for itself and as it is heard (`tracks`).
@@ -91,8 +102,26 @@ impl Tools {
     }
 
     fn join(&self, src: &Path, dst: &Path, parts: &[(f64, f64)], sound: Sound) -> Result<(), MediaError> {
-        let audio = self.probe(src)?.audio;
-        let tracks = if matches!(sound, Sound::Mixed(_)) { 1 } else { audio.len() };
+        let info = self.probe(src)?;
+        let audio = info.audio;
+        // Pad short or empty track slices so default/unprobed tracks are never silently dropped.
+        let padded_mixed: Vec<Heard> = match sound {
+            Sound::Mixed(all) => {
+                let mut v = all.to_vec();
+                v.resize(audio.len(), Heard::default());
+                v
+            }
+            _ => vec![],
+        };
+        let mixed_silent = match sound {
+            Sound::Mixed(_) => audio.is_empty() || mix_filter(&padded_mixed, 0.0).is_none(),
+            _ => false,
+        };
+        let tracks = match sound {
+            Sound::Mixed(_) if mixed_silent => 0,
+            Sound::Mixed(_) => 1,
+            _ => audio.len(),
+        };
         let heard = |i: usize, all: &[Heard]| all.get(i).cloned().unwrap_or_default();
         // The picture can only begin at a key frame. Sound that is made anew must begin there too, or the
         // file would start silent.
@@ -101,55 +130,85 @@ impl Tools {
             true => self.keyframe_before(src, from).map_or(from, |k| k + 0.002),
             false => from,
         };
+        let mp4_ok = matches!(info.video_codec.as_str(), "h264" | "hevc" | "av1" | "mpeg4" | "mpeg2video");
+        let dst_mp4 = dst.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+        let part_ext = match sound {
+            Sound::AsRecorded => src.extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()).unwrap_or("mp4"),
+            Sound::Apart(_) if mp4_ok || !dst_mp4 => dst.extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()).unwrap_or("mp4"),
+            Sound::Mixed(_) if mp4_ok => "mp4",
+            Sound::Apart(_) | Sound::Mixed(_) => "mkv",
+        };
         let dir = std::env::temp_dir().join(format!("smc-join-{}-{:?}", std::process::id(), std::thread::current().id()));
         std::fs::create_dir_all(&dir)?;
         let made = (|| {
             let mut list = String::new();
             let mut files = vec![];
             for (i, (from, to)) in parts.iter().enumerate() {
-                let part = dir.join(format!("{i}.mp4"));
+                let part_name = format!("{i}.{part_ext}");
+                let part = dir.join(&part_name);
                 let from = &begin(*from);
-                let (f, names) = match sound {
-                    Sound::AsRecorded => (String::new(), vec![]),
-                    Sound::Apart(all) => {
-                        let each: Vec<String> = (0..tracks).map(|i| track_filter(i, &heard(i, all), *from)).collect();
-                        (each.join(";"), (0..tracks).map(|i| format!("[a{i}]")).collect())
-                    }
-                    Sound::Mixed(all) => {
-                        let silent = MediaError::BadOutput("all sound tracks are silent");
-                        (mix_filter(all, *from).ok_or(silent)?, vec!["[sound]".to_string()])
-                    }
-                };
-                if names.is_empty() {
-                    self.trim_copy(src, &part, *from, to - from)?;
-                } else {
+                if mixed_silent {
                     let (at, time) = (format!("{from:.3}"), format!("{:.3}", to - from));
-                    let args = ["-y", "-v", "error", "-ss", &at, "-i", &s(src), "-t", &time, "-filter_complex", &f, "-map", "0:v:0"];
-                    let mut args: Vec<String> = args.map(String::from).into();
-                    names.into_iter().for_each(|n| args.extend(["-map".into(), n]));
-                    // FFmpeg's usual AAC coder never ends when a mono track at 192k comes out of silence.
-                    let sound = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"];
-                    args.extend(["-c:v", "copy"].iter().chain(&sound).map(|a| a.to_string()));
-                    args.extend(["-avoid_negative_ts", "make_zero"].map(String::from));
+                    let mut args: Vec<String> = ["-y", "-v", "error", "-ss", &at, "-i", &s(src), "-t", &time, "-map", "0:v:0", "-an", "-c:v", "copy", "-avoid_negative_ts", "make_zero"]
+                        .map(String::from)
+                        .into();
                     args.extend(self.video_tag(src, &part));
                     args.push(s(&part));
                     self.run("ffmpeg", &args)?;
+                } else {
+                    let (f, names) = match sound {
+                        Sound::AsRecorded => (String::new(), vec![]),
+                        Sound::Apart(all) => {
+                            let each: Vec<String> = (0..tracks).map(|i| track_filter(i, &heard(i, all), *from)).collect();
+                            (each.join(";"), (0..tracks).map(|i| format!("[a{i}]")).collect())
+                        }
+                        Sound::Mixed(_) => {
+                            (mix_filter(&padded_mixed, *from).unwrap_or_default(), vec!["[sound]".to_string()])
+                        }
+                    };
+                    if names.is_empty() {
+                        self.trim_copy(src, &part, *from, to - from)?;
+                    } else {
+                        let (at, time) = (format!("{from:.3}"), format!("{:.3}", to - from));
+                        let args = ["-y", "-v", "error", "-ss", &at, "-i", &s(src), "-t", &time, "-filter_complex", &f, "-map", "0:v:0"];
+                        let mut args: Vec<String> = args.map(String::from).into();
+                        names.into_iter().for_each(|n| args.extend(["-map".into(), n]));
+                        // FFmpeg's usual AAC coder never ends when a mono track at 192k comes out of silence.
+                        let sound_args = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k", "-ac", "2"];
+                        args.extend(["-c:v", "copy"].iter().chain(&sound_args).map(|a| a.to_string()));
+                        args.extend(["-avoid_negative_ts", "make_zero"].map(String::from));
+                        args.extend(self.video_tag(src, &part));
+                        args.push(s(&part));
+                        self.run("ffmpeg", &args)?;
+                    }
                 }
-                list += &format!("file '{i}.mp4'\n");
+                list += &format!("file '{part_name}'\n");
                 files.push(part);
             }
             let names = dir.join("list.txt");
             std::fs::write(&names, list)?;
             self.checked(dst, tracks, || {
                 let mut args: Vec<String> =
-                    ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", &s(&names), "-map", "0", "-c", "copy"]
+                    ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", &s(&names), "-map", "0"]
                         .map(String::from)
                         .to_vec();
+                if !mp4_ok && dst_mp4 {
+                    args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"].map(String::from));
+                    if matches!(sound, Sound::AsRecorded) {
+                        args.extend(["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"].map(String::from));
+                    } else {
+                        args.extend(["-c:a", "copy"].map(String::from));
+                    }
+                } else {
+                    args.extend(["-c", "copy"].map(String::from));
+                }
                 // Joining forgets what the tracks are called.
                 for a in audio.iter().filter(|_| !matches!(sound, Sound::Mixed(_))) {
                     args.extend([format!("-metadata:s:a:{}", a.index), format!("title={}", a.title)]);
                 }
-                args.extend(self.video_tag(src, dst));
+                if mp4_ok || !dst_mp4 {
+                    args.extend(self.video_tag(src, dst));
+                }
                 args.extend(["-movflags".into(), "+faststart".into(), s(dst)]);
                 self.run("ffmpeg", &args).map(drop)
             })
@@ -160,26 +219,61 @@ impl Tools {
 
     /// A copy small enough for Discord. `progress` gets 0 to 1.
     pub fn shrink(
-        &self, src: &Path, dst: &Path, megabytes: f64, tracks: &[Heard], mut progress: impl FnMut(f64),
+        &self, src: &Path, dst: &Path, megabytes: f64, tracks: &[Heard], progress: impl FnMut(f64),
     ) -> Result<(), MediaError> {
-        let info = self.probe(src)?;
-        let (video, sound) = rates(megabytes, info.duration);
-        let all = vec![Heard::default(); info.audio.len()];
-        let filter = mix_filter(if tracks.len() == info.audio.len() { tracks } else { &all }, 0.0);
-        let mut args: Vec<String> =
-            ["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", &s(src)].map(String::from).to_vec();
-        if let Some(f) = &filter {
-            args.extend(["-filter_complex".into(), f.clone(), "-map".into(), "[sound]".into()]);
+        self.shrink_parts(src, dst, megabytes, &[], tracks, progress)
+    }
+
+    /// A copy of `parts` (or the whole clip if empty) small enough for Discord. `progress` gets 0 to 1.
+    pub fn shrink_parts(
+        &self, src: &Path, dst: &Path, megabytes: f64, parts: &[(f64, f64)], tracks: &[Heard], mut progress: impl FnMut(f64),
+    ) -> Result<(), MediaError> {
+        let mut temp_dir: Option<PathBuf> = None;
+        let (input, shrink_tracks) = if parts.is_empty() {
+            (src.to_path_buf(), tracks.to_vec())
+        } else {
+            let info = self.probe(src)?;
+            let mut padded = tracks.to_vec();
+            padded.resize(info.audio.len(), Heard::default());
+            let dir = std::env::temp_dir().join(format!("smc-shrink-{}-{:?}", std::process::id(), std::thread::current().id()));
+            std::fs::create_dir_all(&dir)?;
+            let cut = dir.join("cut.mp4");
+            let res = self.save_mix(src, &cut, parts, &padded);
+            if let Err(e) = res {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+            temp_dir = Some(dir);
+            (cut, vec![])
+        };
+        let done = (|| {
+            let info = self.probe(&input)?;
+            let (video, sound) = rates(megabytes, info.duration);
+            let all = vec![Heard::default(); info.audio.len()];
+            let filter = mix_filter(if shrink_tracks.len() == info.audio.len() { &shrink_tracks } else { &all }, 0.0);
+            let mut args: Vec<String> =
+                ["-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", &s(&input)].map(String::from).to_vec();
+            if let Some(f) = &filter {
+                args.extend(["-filter_complex".into(), f.clone(), "-map".into(), "[sound]".into()]);
+            }
+            let looks = if megabytes < 30.0 { "scale='min(1280,iw)':-2,fps=30" } else { "scale='min(1280,iw)':-2" };
+            args.extend(["-map", "0:v:0", "-vf", looks, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"].map(String::from));
+            args.extend(["-b:v".into(), format!("{video}k"), "-maxrate".into(), format!("{}k", video * 5 / 4)]);
+            args.extend(["-bufsize".into(), format!("{}k", video * 2)]);
+            if filter.is_some() {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{sound}k"), "-ac".into(), "2".into()]);
+            } else {
+                args.push("-an".into());
+            }
+            args.extend(["-movflags".into(), "+faststart".into(), s(dst)]);
+            self.checked(dst, usize::from(filter.is_some()), || {
+                self.watched(&args, info.duration, &mut progress)
+            })
+        })();
+        if let Some(dir) = temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
-        let looks = if megabytes < 30.0 { "scale='min(1280,iw)':-2,fps=30" } else { "scale='min(1280,iw)':-2" };
-        args.extend(["-map", "0:v:0", "-vf", looks, "-c:v", "libx264", "-preset", "veryfast"].map(String::from));
-        args.extend(["-b:v".into(), format!("{video}k"), "-maxrate".into(), format!("{}k", video * 5 / 4)]);
-        args.extend(["-bufsize".into(), format!("{}k", video * 2), "-c:a".into(), "aac".into()]);
-        args.extend(["-b:a".into(), format!("{sound}k"), "-ac".into(), "2".into()]);
-        args.extend(["-movflags".into(), "+faststart".into(), s(dst)]);
-        self.checked(dst, usize::from(filter.is_some()), || {
-            self.watched(&args, info.duration, &mut progress)
-        })
+        done
     }
 
     /// Run ffmpeg with `-progress pipe:1`; `progress` gets 0 to 1 of `duration`.
@@ -349,12 +443,12 @@ mod tests {
         assert_eq!(mix_filter(&tracks(&[0.0, 0.0]), 0.0), None);
         assert_eq!(
             mix_filter(&tracks(&[1.0, 0.0, 0.5]), 0.0).unwrap(),
-            "[0:a:0]volume=1.00[a0];[0:a:2]volume=0.50[a2];[a0][a2]amix=inputs=2:duration=longest:normalize=0[sound]"
+            "[0:a:0]volume=1.00[a0];[0:a:2]volume=0.50[a2];[a0][a2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50[sound]"
         );
         let mut quiet = tracks(&[1.0]);
         [(1.0, 2.0), (4.0, 6.0), (8.0, 9.0)].iter().for_each(|m| quiet[0].mute(m.0, m.1));
         let f = mix_filter(&quiet, 5.0).unwrap(); // a part of the clip counts its own seconds
-        assert!(f.contains(",volume=0:enable='between(t,0.000,1.000)+between(t,3.000,4.000)'[a0]"), "{f}");
+        assert!(f.contains(",volume=0:enable='between(t,0.000,1.000)+between(t,3.000,4.000)'[a0];[a0]anull[sound]"), "{f}");
         let (v, a) = rates(9.2, 60.0);
         assert!(f64::from(v + a) * 60.0 / 8192.0 <= 9.2 && a == 96);
         let raw: Vec<u8> = (0..1000).flat_map(|i| [if i < 500 { 0i16 } else { 8000 }, 0]).flat_map(i16::to_le_bytes).collect();
@@ -395,7 +489,14 @@ mod tests {
         let mut w = vec![];
         t.waves(&mix, 1, 4.0, 40, |l| w = l[0].clone()).unwrap();
         assert!(w[5] > 0.5 && w[12..28].iter().all(|v| *v < 0.05) && w[34] > 0.5, "{w:?}");
-        assert!(t.save_mix(&src, &d.join("silent.mp4"), &[(0.0, 4.0)], &[Heard::at(0.0), Heard::at(0.0)]).is_err());
+        // All tracks muted produces a valid silent video (0 audio tracks) instead of failing.
+        let silent = d.join("silent.mp4");
+        t.save_mix(&src, &silent, &[(0.0, 4.0)], &[Heard::at(0.0), Heard::at(0.0)]).unwrap();
+        assert_eq!(t.probe(&silent).unwrap().audio.len(), 0);
+        // Empty tracks slice (e.g. clicking Export before probing finished) pads to default and keeps audio.
+        let padded = d.join("padded.mp4");
+        t.save_mix(&src, &padded, &[(0.0, 4.0)], &[]).unwrap();
+        assert_eq!(t.probe(&padded).unwrap().audio.len(), 1);
 
         // Between two key frames: the sound begins with the picture.
         let late = d.join("late.mp4");
@@ -418,6 +519,11 @@ mod tests {
         let (small, mut last) = (d.join("small.mp4"), 0.0);
         t.shrink(&src, &small, 1.0, &[], |p| last = p).unwrap();
         assert!(std::fs::metadata(&small).unwrap().len() < 1024 * 1024 && last > 0.0);
+        // Shrinking with active cuts exports only the cut duration.
+        let small_cut = d.join("small_cut.mp4");
+        t.shrink_parts(&src, &small_cut, 1.0, &[(2.0, 5.0)], &vec![Heard::default(); 2], |_| ()).unwrap();
+        let sc = t.probe(&small_cut).unwrap();
+        assert!(sc.audio.len() == 1 && (2.5..=4.2).contains(&sc.duration), "{sc:?}");
 
         t.photo(&src, &d.join("p.png"), 11.9).unwrap();
         assert!(t.photo(&src, &d.join("q.png"), 99.0).is_err());
@@ -427,6 +533,20 @@ mod tests {
         let mut w = vec![];
         t.waves(&src, 2, 12.0, 100, |l| w = l).unwrap();
         assert!(w.len() == 3 && w.iter().all(|l| l.len() == 100 && l[50] > 0.5));
+        // Non-MP4 source codec (wmv2/wmav2 in MKV) exports cleanly to MP4 for both save_mix and save_part.
+        let mkv_src = d.join("legacy.mkv");
+        let mkv_args = [
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-f", "lavfi", "-i",
+            "sine=440:r=48000:d=4", "-map", "0", "-map", "1", "-c:v", "wmv2", "-c:a", "wmav2", &s(&mkv_src),
+        ];
+        t.run("ffmpeg", &mkv_args.map(String::from)).unwrap();
+        let mkv_mix = d.join("legacy_mix.mp4");
+        t.save_mix(&mkv_src, &mkv_mix, &[(0.5, 3.0)], &[]).unwrap();
+        assert_eq!(t.probe(&mkv_mix).unwrap().audio.len(), 1);
+        let mkv_part = d.join("legacy_part.mp4");
+        t.save_part(&mkv_src, &mkv_part, (0.5, 3.0)).unwrap();
+        assert_eq!(t.probe(&mkv_part).unwrap().audio.len(), 1);
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
