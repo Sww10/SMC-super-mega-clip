@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/smc.png" width="128" alt="SMC"></p>
+<p align="center"><img src="docs/icon.png" width="128" alt="SMC"></p>
 
 <h1 align="center">SMC: Super Mega Clip</h1>
 
@@ -11,9 +11,9 @@ Free, open source, for Windows. No account, no ads, no watermark.</p>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-16a34a?style=for-the-badge" alt="License: GPL-3.0"></a>
 </p>
 
-<p align="center"><a href="README.ar.md"><b>العربية</b></a> · <a href="https://github.com/Sww10/SMC-super-mega-clip/releases">What is new</a> · <a href="https://github.com/Sww10/SMC-super-mega-clip/issues">Report a problem</a> · <a href="https://creators.sa/engosama">Support SMC ♥</a></p>
+<p align="center"><a href="https://sww10.github.io/SMC-super-mega-clip/"><b>Website</b></a> · <a href="README.ar.md"><b>العربية</b></a> · <a href="https://github.com/Sww10/SMC-super-mega-clip/releases">What is new</a> · <a href="https://github.com/Sww10/SMC-super-mega-clip/issues">Report a problem</a> · <a href="https://creators.sa/engosama">Support SMC ♥</a></p>
 
-<p align="center"><img src="assets/readme/gallery.jpg" width="900" alt="The gallery of SMC with clips sorted by day"></p>
+<p align="center"><img src="docs/new-gallery.jpg" width="900" alt="The gallery in the new look of SMC 3.3"><br><sub>The new look of 3.3, with sample clips</sub></p>
 
 ## The idea
 
@@ -29,6 +29,20 @@ Then comes the part other tools leave to you: SMC sorts the clip under its game,
 | 📸 **Screenshots** | Print Screen, choose a part, draw on it, paste it |
 | 📱 **Your phone** | Clips, pictures, texts and files in both directions over your own Wi-Fi |
 | 🎨 **Your look** | Make a theme, or take one that others published |
+
+## Coming in 3.3 (being tested now)
+
+<p align="center"><img src="docs/new-player.jpg" width="820" alt="A clip in the player of SMC 3.3, with words, a song and a blur on their own lanes"></p>
+
+- **A new look** for the whole app and for the overlay in your game, made of glass.
+- **Quick editing in the player:** a song, words in many fonts and colors, blur, zoom, slow motion, a picture or your voice, each on a lane of its own.
+- **Export for TikTok, Shorts and Reels:** stronger colors, 4K, upright or on its side, and a line to compare before and after.
+- **Quick cut:** one key opens the newest clip, ready to cut and send.
+- **Play with friends:** a room for your group, and one clip from everybody's angle.
+- **Record a part of the screen**, and read QR codes from it.
+- **Streaming** with scenes, sources and alerts.
+
+The download is 3.2 until the test is over. This version speaks English only; the other languages come back when every word is translated.
 
 ## New in 3.2
 
