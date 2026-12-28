@@ -8,10 +8,16 @@ Your recordings stay on your PC until you share them yourself. SMC shows no ads 
 ## What stays on your PC
 Clips, pictures, settings, and screen time figures.
 
+## What SMC asks the internet for by itself
+- Whether there is a new version (GitHub).
+- The list of community themes, and answers to reports you sent (SMC's own small server).
+
 ## What leaves your PC, and only when you use it
-- **Sharing a clip:** the clip goes to the service you choose.
+- **Sharing a clip:** the clip goes to the service you choose. To your phone it stays inside your own network.
+- **Cloud copy, if you turn it on:** new clips are copied to your own Google Drive, OneDrive or Dropbox folder.
 - **Reports and ideas you send:** what you wrote and the details shown to you before sending.
-- **Playing or streaming with friends, and shared themes:** what the feature needs to connect you or show the theme.
+- **A theme you publish or rate:** the theme with the name you give it, or the rating with a random number.
+- **Playing or streaming with others:** what the feature needs to connect you.
 
 ## TikTok
 If you connect a TikTok account:
