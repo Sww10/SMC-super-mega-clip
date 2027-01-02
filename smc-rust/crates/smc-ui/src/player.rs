@@ -4,11 +4,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, TimerMode};
-use smc_core::cuts::{clock, Cuts, Edge};
+use smc_core::cuts::{clock, Cuts, DeleteOutcome, Edge, Skip, SHORTEST};
 use smc_core::sound::Heard;
 use smc_json::{parse, to_string_pretty, Value};
 use smc_media::edit::free_name;
@@ -63,11 +65,43 @@ enum Say {
     Working,
 }
 
+/// Snapshot of edits on the open clip, to detect unsaved work before closing.
+#[derive(Clone, Debug, PartialEq)]
+struct EditSnapshot {
+    cuts: Vec<(f64, f64)>,
+    deleted: Vec<(f64, f64)>,
+    cutting: Option<f64>,
+    tracks: Vec<(Heard, bool)>,
+}
+
+impl EditSnapshot {
+    fn has_edits(&self) -> bool {
+        !self.cuts.is_empty()
+            || !self.deleted.is_empty()
+            || self.cutting.is_some()
+            || self.tracks.iter().any(|(h, off)| *off || !h.is_plain())
+    }
+}
+
+/// Where the user wanted to go when the unsaved-edits dialog interrupted leaving the Player.
+#[derive(Clone, Debug)]
+pub(crate) enum LeaveAction {
+    Back,
+    Neighbour(i32),
+    Go(i32),
+    OpenPage(i32),
+    OpenClip(PathBuf),
+    OpenLatest(Clip),
+    Quit,
+}
+
 pub(crate) struct Viewer {
     clip: RefCell<Option<Clip>>,
     engine: RefCell<Option<Engine>>,
     /// Counts opened clips; pictures and waves of an earlier one are dropped.
     number: Cell<u64>,
+    /// Cancels background `look_into` ffmpeg probing/waves when the clip closes, deletes, or gets replaced.
+    look_cancel: RefCell<Option<Arc<AtomicBool>>>,
     /// Where the clip was when the window was closed.
     resume: Cell<f64>,
     tick: slint::Timer,
@@ -77,6 +111,8 @@ pub(crate) struct Viewer {
     cuts: RefCell<Cuts>,
     drag: Cell<Drag>,
     tracks: RefCell<Vec<Track>>,
+    /// The edit snapshot that was last exported cleanly on this clip.
+    exported: RefCell<Option<EditSnapshot>>,
     /// Full screen: where the mouse was, when it moved, and whether the buttons are shown.
     mouse: Cell<(i32, i32)>,
     moved: Cell<Option<Instant>>,
@@ -96,6 +132,7 @@ impl Viewer {
             clip: RefCell::default(),
             engine: RefCell::default(),
             number: Cell::default(),
+            look_cancel: RefCell::default(),
             resume: Cell::default(),
             tick: slint::Timer::default(),
             place: Cell::default(),
@@ -104,6 +141,7 @@ impl Viewer {
             cuts: RefCell::default(),
             drag: Cell::new(Drag::Nothing),
             tracks: RefCell::default(),
+            exported: RefCell::default(),
             mouse: Cell::default(),
             moved: Cell::default(),
             bar: Cell::new(true),
@@ -230,12 +268,75 @@ impl App {
         if !self.ui.window().is_visible() {
             self.show_window();
         }
+        if self.watched_clip().as_deref() == Some(path) {
+            return;
+        }
+        self.try_leave(LeaveAction::OpenClip(path.to_path_buf()));
+    }
+
+    fn open_made_now(&self, path: &Path) {
         let known = self.all_clips().into_iter().find(|c| c.path == path);
         let Some(clip) = known else {
             self.open_file(path, false);
             return;
         };
         self.watch(clip);
+    }
+
+    fn current_snapshot(&self) -> EditSnapshot {
+        let cuts = self.viewer.cuts.borrow();
+        let tracks = self.viewer.tracks.borrow();
+        EditSnapshot {
+            cuts: cuts.parts().to_vec(),
+            deleted: cuts.deleted().to_vec(),
+            cutting: cuts.open(),
+            tracks: tracks.iter().map(|t| (t.heard.clone(), t.off)).collect(),
+        }
+    }
+
+    pub(crate) fn has_unsaved_edits(&self) -> bool {
+        if !self.p().get_open() {
+            return false;
+        }
+        let snap = self.current_snapshot();
+        snap.has_edits() && self.viewer.exported.borrow().as_ref() != Some(&snap)
+    }
+
+    fn sync_dirty(&self) {
+        let dirty = self.has_unsaved_edits();
+        self.p().set_dirty(dirty);
+    }
+
+    /// Leave the currently open clip, asking Export / Discard / Cancel if there are unexported edits.
+    pub(crate) fn try_leave(&self, action: LeaveAction) {
+        if !self.has_unsaved_edits() {
+            return self.perform_leave(action);
+        }
+        if self.p().get_busy() {
+            return self.say(Say::Working, "Wait for the current export to finish");
+        }
+        self.with_engine(|e| e.play(false));
+        self.ask_unsaved(action);
+    }
+
+    pub(crate) fn perform_leave(&self, action: LeaveAction) {
+        match action {
+            LeaveAction::Back => self.stop_watching(),
+            LeaveAction::Neighbour(by) => self.go_neighbour(by),
+            LeaveAction::Go(page) => self.navigate_sidebar(page),
+            LeaveAction::OpenPage(page) => {
+                self.stop_watching();
+                if self.ui.get_page() != page {
+                    self.go(page);
+                }
+            }
+            LeaveAction::OpenClip(path) => self.open_made_now(&path),
+            LeaveAction::OpenLatest(clip) => self.watch(clip),
+            LeaveAction::Quit => {
+                self.stop_watching();
+                let _ = slint::quit_event_loop();
+            }
+        }
     }
 
     /// The game of the clip that is open.
@@ -247,11 +348,18 @@ impl App {
         self.viewer.clip.borrow().as_ref().filter(|_| self.p().get_open()).map(|c| c.path.clone())
     }
 
+    fn cancel_look(&self) {
+        if let Some(flag) = self.viewer.look_cancel.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Show a clip in the player page and start it.
     pub(crate) fn watch(&self, clip: Clip) {
         self.end_preview();
         self.remember_last(&clip.path);
         let v = &self.viewer;
+        self.cancel_look();
         self.stop_engine();
         let number = v.number.get() + 1;
         v.number.set(number);
@@ -259,6 +367,7 @@ impl App {
         v.resume.set(at);
         v.cuts.borrow_mut().clear();
         v.tracks.borrow_mut().clear();
+        v.exported.replace(None);
         v.view.set(View::default());
         v.speed.set(1);
         let p = self.p();
@@ -273,8 +382,11 @@ impl App {
         p.set_wave(model(vec![0.0; BARS]));
         p.set_tracks(model([]));
         p.set_mutes(model([]));
+        p.set_deleted(model([]));
         p.set_status("".into());
         p.set_replace(false);
+        p.set_mix_save(true);
+        p.set_dirty(false);
         p.set_discord(false);
         p.set_sharing(false);
         let path = clip.path.clone();
@@ -284,16 +396,22 @@ impl App {
         if self.ui.get_page() != 0 {
             self.go(0);
         }
+        self.ui.invoke_focus_keys();
         self.start_engine(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        v.look_cancel.replace(Some(cancel.clone()));
         let data = self.data.clone();
-        std::thread::spawn(move || look_into(&path, number, &data));
+        std::thread::spawn(move || look_into(&path, number, &data, &cancel));
     }
 
     /// Back to the gallery.
     pub(crate) fn stop_watching(&self) {
+        self.cancel_look();
         self.stop_engine();
         self.viewer.number.set(self.viewer.number.get() + 1);
         self.viewer.clip.take();
+        self.viewer.exported.replace(None);
+        self.p().set_dirty(false);
         self.p().set_open(false);
         self.p().set_film(model([]));
         self.set_mode(0);
@@ -314,6 +432,7 @@ impl App {
     pub(crate) fn wake_player(&self) {
         if self.p().get_open() && self.viewer.engine.borrow().is_none() {
             self.start_engine(false);
+            self.ui.invoke_focus_keys();
         }
     }
 
@@ -406,7 +525,21 @@ impl App {
             self.mind_bar_window();
         }
         self.with_engine(|e| {
-            let (at, long) = (e.position(), e.duration());
+            let (mut at, long) = (e.position(), e.duration());
+            if e.playing() && self.viewer.drag.get() == Drag::Nothing && long > 0.0 {
+                match self.viewer.cuts.borrow().skip_target(at, long) {
+                    Skip::Jump(to) => {
+                        e.seek(to);
+                        at = to;
+                    }
+                    Skip::Stop(to) => {
+                        e.play(false);
+                        e.seek(to);
+                        at = to;
+                    }
+                    Skip::Stay => {}
+                }
+            }
             p.set_position(at as f32);
             p.set_playing(e.playing());
             if long > 0.0 {
@@ -443,13 +576,13 @@ impl App {
             if v.tap.running() {
                 v.tap.stop();
             } else {
-                self.with_engine(|e| e.play(!e.playing())); // a slow one: take back what the first click did
+                self.toggle_play(); // a slow one: take back what the first click did
             }
             let mode = self.p().get_mode();
             return self.set_mode(if mode == 0 { 1 } else { 0 });
         }
         v.tapped.set(Some(Instant::now()));
-        v.tap.start(TimerMode::SingleShot, TAP, || with_app(|a| a.with_engine(|e| e.play(!e.playing()))));
+        v.tap.start(TimerMode::SingleShot, TAP, || with_app(App::toggle_play));
     }
 
     fn heard(&self) -> Vec<Heard> {
@@ -500,22 +633,29 @@ impl App {
     }
 
     fn show_cuts(&self) {
-        let (p, c) = (self.p(), self.viewer.cuts.borrow());
-        p.set_cuts(model(c.parts().iter().enumerate().map(|(i, (a, b))| CutMark {
-            from: *a as f32,
-            to: *b as f32,
-            text: format!("#{}  {} → {}  ({})", i + 1, time(*a), time(*b), time(b - a)).into(),
-            selected: c.selected() == Some(i),
-        })));
-        p.set_cutting(c.open().is_some());
-        p.set_cut_from(c.open().unwrap_or_default() as f32);
-        p.set_cut_from_text(time(c.open().unwrap_or_default()).into());
-        let n = c.parts().len();
-        p.set_save_text(if n == 0 { "Save cuts".into() } else { format!("Save cuts ({n})").into() });
-        let clip = self.viewer.clip.borrow();
-        let marks = clip.as_ref().map(|c| self.viewer.marks.borrow().of(&c.path)).unwrap_or_default();
-        p.set_mark_names(model(marks.iter().map(|m| SharedString::from(time(*m)))));
-        p.set_marks(model(marks.into_iter().map(|m| m as f32)));
+        {
+            let (p, c) = (self.p(), self.viewer.cuts.borrow());
+            p.set_cuts(model(c.parts().iter().enumerate().map(|(i, (a, b))| CutMark {
+                from: *a as f32,
+                to: *b as f32,
+                text: format!("#{}  {} → {}  ({})", i + 1, time(*a), time(*b), time(b - a)).into(),
+                selected: c.selected() == Some(i),
+            })));
+            p.set_deleted(model(c.deleted().iter().map(|(a, b)| CutMark {
+                from: *a as f32,
+                to: *b as f32,
+                text: format!("Deleted {} → {} ({})", time(*a), time(*b), time(b - a)).into(),
+                selected: false,
+            })));
+            p.set_cutting(c.open().is_some());
+            p.set_cut_from(c.open().unwrap_or_default() as f32);
+            p.set_cut_from_text(time(c.open().unwrap_or_default()).into());
+            let clip = self.viewer.clip.borrow();
+            let marks = clip.as_ref().map(|c| self.viewer.marks.borrow().of(&c.path)).unwrap_or_default();
+            p.set_mark_names(model(marks.iter().map(|m| SharedString::from(time(*m)))));
+            p.set_marks(model(marks.into_iter().map(|m| m as f32)));
+        }
+        self.sync_dirty();
     }
 
     fn change_marks(&self, f: impl FnOnce(&mut Vec<f64>)) {
@@ -548,12 +688,22 @@ impl App {
         }
     }
 
-    /// The clip before or after this one in the list.
+    /// The clip before or after this one in the list (guards unsaved edits first).
     fn neighbour(&self, by: i32) {
+        if self.find_neighbour(by).is_none() {
+            return self.say(Say::Plain, if by < 0 { "This is the newest clip" } else { "This is the oldest clip" });
+        }
+        self.try_leave(LeaveAction::Neighbour(by));
+    }
+
+    fn find_neighbour(&self, by: i32) -> Option<Clip> {
         let clips = self.all_clips();
         let at = self.viewer.clip.borrow().as_ref().and_then(|c| clips.iter().position(|x| x.path == c.path));
-        let next = at.and_then(|i| i.checked_add_signed(by as isize)).and_then(|i| clips.get(i).cloned());
-        match next {
+        at.and_then(|i| i.checked_add_signed(by as isize)).and_then(|i| clips.get(i).cloned())
+    }
+
+    fn go_neighbour(&self, by: i32) {
+        match self.find_neighbour(by) {
             Some(c) => self.watch(c),
             None => self.say(Say::Plain, if by < 0 { "This is the newest clip" } else { "This is the oldest clip" }),
         }
@@ -580,6 +730,9 @@ impl App {
             self.viewer.drag.set(Drag::Edge(i, edge));
             self.viewer.cuts.borrow_mut().select(i);
             return self.show_cuts();
+        }
+        if self.viewer.cuts.borrow_mut().select_at(t) {
+            self.show_cuts();
         }
         self.with_engine(|e| {
             self.viewer.drag.set(Drag::Time(e.playing()));
@@ -638,69 +791,122 @@ impl App {
         });
     }
 
-    fn save_cuts(&self) {
-        let parts = self.viewer.cuts.borrow().parts().to_vec();
+    /// Export ONE video containing all video cuts, deleted sections, audio edits, and mixed (or separate) tracks.
+    /// If `then` is set (from the unsaved-edits dialog), runs that navigation once export succeeds.
+    pub(crate) fn export(&self, then: Option<LeaveAction>) {
+        if self.viewer.cuts.borrow().open().is_some() {
+            if then.is_some() {
+                self.viewer.cuts.borrow_mut().cancel();
+                self.show_cuts();
+            } else {
+                self.say(Say::Problem, "Press End cut or Delete first");
+                return self.toast(Kind::Info, "Unfinished cut", "Press End cut to finish or Delete to cut out that range");
+            }
+        }
+        let parts = self.parts();
         if parts.is_empty() {
-            return self.say(Say::Problem, "Press Start cut, then End cut");
+            self.say(Say::Problem, "Nothing left to export");
+            return self.toast(Kind::Problem, "Nothing left to export", "Clear a deleted section first");
         }
-        let replace = self.p().get_replace();
-        if replace && parts.len() > 1 {
-            return self.say(Say::Problem, "Replace works with one cut only");
-        }
-        let n = parts.len();
         let tracks = self.heard();
+        let mixed = self.p().get_mix_save();
+        let replace = self.p().get_replace();
+        let snap = self.current_snapshot();
+        let clip_num = self.viewer.number.get();
+        let simple_cut = self.viewer.cuts.borrow().deleted().is_empty() && parts.len() == 1 && !self.viewer.cuts.borrow().parts().is_empty();
         self.work(
-            &format!("Saving {n} cut{}…", if n == 1 { "" } else { "s" }),
+            "Exporting…",
             move |t, c| {
-                let mut made = vec![];
-                for (i, part) in parts.into_iter().enumerate() {
-                    let to = free_name(&c.path, &format!("cut_{}", i + 1), "mp4");
-                    if tracks.iter().all(Heard::is_plain) {
-                        t.save_part(&c.path, &to, part)?;
-                    } else {
-                        t.save_edit(&c.path, &to, &[part], &tracks)?;
-                    }
-                    made.push(to);
+                let tag = if mixed { "export" } else { "edit" };
+                let to = free_name(&c.path, tag, "mp4");
+                if mixed {
+                    t.save_mix(&c.path, &to, &parts, &tracks)?;
+                } else if simple_cut && tracks.iter().all(Heard::is_plain) {
+                    t.save_part(&c.path, &to, parts[0])?;
+                } else {
+                    t.save_edit(&c.path, &to, &parts, &tracks)?;
                 }
-                Ok(made)
+                Ok(to)
             },
-            move |a, c, made| {
-                if replace {
-                    return a.replace_clip(c, &made[0]);
+            move |a, c, to| {
+                if a.viewer.number.get() == clip_num {
+                    a.viewer.exported.replace(Some(snap));
+                    a.sync_dirty();
                 }
-                let title = if made.len() == 1 { "Cut saved".into() } else { format!("{} cuts saved", made.len()) };
-                a.toast_with(Kind::Done, &title, &name(&made[0]), Some(Press::Open(made[0].clone())));
-                a.find_clips();
+                if replace {
+                    a.replace_clip(c, &to, then.is_none());
+                } else {
+                    let title = if mixed {
+                        "Exported (ready for Discord / WhatsApp)"
+                    } else {
+                        "Exported (separate tracks)"
+                    };
+                    a.toast_with(Kind::Done, title, &name(&to), Some(Press::Open(to.clone())));
+                    a.find_clips();
+                }
+                if let Some(action) = then {
+                    a.perform_leave(action);
+                }
             },
         );
     }
 
-    /// The cut takes the place of the clip, which goes to the Recycle Bin.
-    fn replace_clip(&self, old: &Clip, cut: &Path) {
+    /// The exported clip takes the place of the original, which goes to the Recycle Bin.
+    fn replace_clip(&self, old: &Clip, cut: &Path, reopen: bool) {
         let shown = self.viewer.clip.borrow().as_ref().is_some_and(|c| c.path == old.path);
         if shown {
+            self.cancel_look();
             self.stop_engine(); // the file must be free
         }
         self.places.borrow_mut().forget(&old.path); // the times are others now
         let to = old.path.with_extension("mp4");
         let mut now = old.clone();
-        let done = files::recycle(&[&old.path]).map_err(|e| e.to_string()).and_then(|()| {
-            now.path = cut.to_path_buf(); // from here on only the cut is left
-            if to.exists() {
-                return Err("a clip with that name exists".to_string());
+        let done = if to != old.path && to.exists() {
+            now.path = cut.to_path_buf();
+            Err("a clip with that name exists".to_string())
+        } else {
+            let mut recycled = Err(String::new());
+            for attempt in 0..5 {
+                match files::recycle(&[&old.path]) {
+                    Ok(()) => {
+                        recycled = Ok(());
+                        break;
+                    }
+                    Err(e) => {
+                        recycled = Err(e.to_string());
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(45));
+                        }
+                    }
+                }
             }
-            std::fs::rename(cut, &to).map_err(|e| e.to_string())?;
-            now.path.clone_from(&to);
-            Ok(())
-        });
+            recycled.and_then(|()| {
+                now.path = cut.to_path_buf(); // from here on only the cut is left
+                std::fs::rename(cut, &to).map_err(|e| e.to_string())?;
+                now.path.clone_from(&to);
+                Ok(())
+            })
+        };
         match &done {
             Ok(()) => {
                 let _ = self.viewer.marks.borrow_mut().set(&old.path, vec![]); // the times are others now
+                if to != old.path {
+                    self.move_in_lists(&old.path, Some(&to));
+                    let (from_s, to_s) = (old.path.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+                    {
+                        let mut s = self.settings.borrow_mut();
+                        let s = &mut *s;
+                        for f in s.favorites.iter_mut().chain(&mut s.imported_clips).filter(|f| **f == from_s) {
+                            f.clone_from(&to_s);
+                        }
+                    }
+                    self.save();
+                }
                 self.toast(Kind::Done, "Clip replaced", "The old one is in the Recycle Bin");
             }
             Err(e) => self.toast(Kind::Problem, &format!("Saved as {}", name(cut)), &format!("Not replaced: {e}")),
         }
-        if shown {
+        if shown && reopen {
             now.name = now.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             now.bytes = std::fs::metadata(&now.path).map_or(0, |m| m.len());
             self.watch(now);
@@ -709,32 +915,30 @@ impl App {
         self.find_clips();
     }
 
-    /// The cuts, or the whole clip if there are none.
+    /// The kept video segments after applying cuts and subtracting deleted sections.
     fn parts(&self) -> Vec<(f64, f64)> {
-        let parts = self.viewer.cuts.borrow().parts().to_vec();
-        if parts.is_empty() { vec![(0.0, f64::from(self.p().get_duration()))] } else { parts }
+        self.viewer.cuts.borrow().effective_parts(f64::from(self.p().get_duration()))
     }
 
-    /// One clip of the cuts and the sound as it is heard now; every track stays for itself.
-    fn save_joined(&self, merge: bool) {
-        let (parts, tracks) = (self.parts(), self.heard());
-        self.work(
-            if merge { "Merging…" } else { "Saving your edit…" },
-            move |t, c| {
-                let to = free_name(&c.path, if merge { "merged" } else { "edit" }, "mp4");
-                t.save_edit(&c.path, &to, &parts, &tracks)?;
-                Ok(to)
-            },
-            move |a, _, to| {
-                a.toast_with(Kind::Done, if merge { "Cuts merged" } else { "Edit saved, tracks kept apart" }, &name(&to), Some(Press::Open(to.clone())));
-                a.find_clips();
-            },
-        );
+    /// Cuts to pass to Copy / Share / Shrink / Phone / Cloud: empty means the untouched whole clip.
+    fn active_cuts(&self) -> Result<Vec<(f64, f64)>, &'static str> {
+        let c = self.viewer.cuts.borrow();
+        if c.parts().is_empty() && c.deleted().is_empty() {
+            return Ok(vec![]);
+        }
+        let parts = c.effective_parts(f64::from(self.p().get_duration()));
+        if parts.is_empty() {
+            return Err("Nothing left after deletions — clear a deleted section first");
+        }
+        Ok(parts)
     }
 
     /// To the clipboard: what is heard and cut now, with one sound track, which every player plays.
     fn copy(&self) {
-        let cuts = self.viewer.cuts.borrow().parts().to_vec();
+        let cuts = match self.active_cuts() {
+            Ok(c) => c,
+            Err(why) => return self.toast(Kind::Problem, "Nothing to copy", why),
+        };
         let (tracks, dir) = (self.heard(), self.data.join(COPIES));
         let text = match cuts.len() {
             0 => "All sounds are in it. Press Ctrl+V anywhere".to_string(),
@@ -749,17 +953,31 @@ impl App {
     }
 
     fn shrink(&self, which: usize) {
-        let (megabytes, tag) = DISCORD[which];
+        let Some(&(megabytes, tag)) = DISCORD.get(which) else { return };
+        let cuts = match self.active_cuts() {
+            Ok(c) => c,
+            Err(why) => return self.toast(Kind::Problem, "Nothing to shrink", why),
+        };
         let tracks = self.heard();
         let dir = self.data.join("discord");
         self.work(
             "Shrinking for Discord…",
             move |t, c| {
                 std::fs::create_dir_all(&dir)?;
+                // Keep only the last few shrunk copies so temp exports never fill the disk.
+                let mut old: Vec<_> = std::fs::read_dir(&dir)?
+                    .flatten()
+                    .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+                    .collect();
+                old.sort();
+                old.iter().rev().skip(3).for_each(|(_, f)| drop(std::fs::remove_file(f)));
                 let stem = c.path.file_stem().unwrap_or_default().to_string_lossy();
-                let to = dir.join(format!("{stem}_{tag}.mp4"));
+                let mut to = dir.join(format!("{stem}_{tag}.mp4"));
+                if to.exists() && std::fs::remove_file(&to).is_err() {
+                    to = free_name(&to, "copy", "mp4");
+                }
                 let mut told = 0;
-                t.shrink(&c.path, &to, megabytes, &tracks, |part| {
+                t.shrink_parts(&c.path, &to, megabytes, &cuts, &tracks, |part| {
                     let percent = (part * 100.0) as i32;
                     if percent > told {
                         told = percent;
@@ -814,7 +1032,7 @@ impl App {
             k => k,
         };
         match k {
-            " " | "k" => self.with_engine(|e| e.play(!e.playing())),
+            " " | "k" => self.toggle_play(),
             "left" => self.skip(-5.0),
             "right" => self.skip(5.0),
             "[" => self.with_engine(|e| e.step(-1)),
@@ -851,15 +1069,66 @@ impl App {
         self.say_result(r);
     }
 
-    fn delete_cut(&self) {
-        let selected = self.viewer.cuts.borrow().selected();
-        match selected {
-            Some(i) => {
-                self.viewer.cuts.borrow_mut().remove(i);
-                self.show_cuts();
+    fn toggle_play(&self) {
+        let mut all_deleted = false;
+        self.with_engine(|e| {
+            if e.playing() {
+                e.play(false);
+                return;
             }
-            None => self.say(Say::Plain, "Click a cut below the timeline first"),
+            let (at, long) = (e.position(), e.duration());
+            let cuts = self.viewer.cuts.borrow();
+            if long > 0.0 {
+                if !cuts.deleted().is_empty() && cuts.effective_parts(long).is_empty() {
+                    all_deleted = true;
+                    return;
+                }
+                if at <= 0.05 || at >= long - 0.05 {
+                    let first = cuts.first_playable(long);
+                    if first > 0.05 {
+                        e.seek(first);
+                    }
+                } else if let Skip::Jump(to) = cuts.skip_target(at, long) {
+                    e.seek(to);
+                } else if let Skip::Stop(_) = cuts.skip_target(at, long) {
+                    e.seek(cuts.first_playable(long));
+                }
+            }
+            e.play(true);
+        });
+        if all_deleted {
+            self.say(Say::Plain, "Whole clip is deleted — restore a section to play");
         }
+    }
+
+    fn delete_cut(&self) {
+        let now = self.now();
+        let long = f64::from(self.p().get_duration());
+        let outcome = self.viewer.cuts.borrow_mut().delete_target(now);
+        match outcome {
+            DeleteOutcome::Cancelled => {
+                self.say(Say::Plain, "Cut cancelled");
+            }
+            DeleteOutcome::Deleted(a, b) => {
+                self.say(Say::Good, &format!("Deleted {} → {} (skipped in preview)", time(a), time(b)));
+                // Immediately jump past the deleted section so it disappears right in front of the user.
+                if now >= a - 0.05 && now <= b + 0.05 {
+                    self.with_engine(|e| {
+                        if long > 0.0 && b < long - SHORTEST {
+                            e.seek(b);
+                        } else {
+                            e.play(false);
+                            e.seek(a);
+                        }
+                    });
+                }
+            }
+            DeleteOutcome::Nothing => {
+                self.say(Say::Plain, "Press Start cut first, then Delete");
+            }
+        }
+        self.show_cuts();
+        self.ui.invoke_focus_keys();
     }
 
     fn mark(&self) {
@@ -899,6 +1168,7 @@ impl App {
         })));
         drop(tracks);
         self.set_sound();
+        self.sync_dirty();
     }
 
     fn change_track(&self, i: usize, f: impl FnOnce(&mut Track)) {
@@ -936,9 +1206,9 @@ impl App {
 
     pub(crate) fn connect_player(&self) {
         let p = self.p();
-        p.on_back(|| with_app(App::stop_watching));
+        p.on_back(|| with_app(|a| a.try_leave(LeaveAction::Back)));
         p.on_neighbour(|by| with_app(|a| a.neighbour(by)));
-        p.on_switch_play(|| with_app(|a| a.with_engine(|e| e.play(!e.playing()))));
+        p.on_switch_play(|| with_app(App::toggle_play));
         p.on_skip(|by| with_app(|a| a.skip(f64::from(by))));
         p.on_next_speed(|| {
             with_app(|a| {
@@ -994,15 +1264,39 @@ impl App {
         p.on_share(|service| {
             with_app(|a| {
                 let Some(clip) = a.viewer.clip.borrow().clone() else { return };
+                let cuts = match a.active_cuts() {
+                    Ok(c) => c,
+                    Err(why) => return a.toast(Kind::Problem, "Nothing to share", why),
+                };
                 a.p().set_sharing(false);
-                a.share_clip(&clip, service, a.heard());
+                a.share_clip(&clip, service, cuts, a.heard());
             })
         });
         p.on_to_phone(|| {
             with_app(|a| {
                 let Some(clip) = a.viewer.clip.borrow().clone() else { return };
                 a.with_engine(|e| e.play(false));
-                a.clips_to_phone(&[clip]);
+                let cuts = match a.active_cuts() {
+                    Ok(c) => c,
+                    Err(why) => return a.toast(Kind::Problem, "Nothing to send", why),
+                };
+                let tracks = a.heard();
+                let edited = !cuts.is_empty() || tracks.iter().any(|t| !t.is_plain());
+                if !edited {
+                    return a.clips_to_phone(&[clip]);
+                }
+                let cut_duration: Option<f64> = (!cuts.is_empty()).then(|| cuts.iter().map(|(a, b)| (b - a).max(0.0)).sum());
+                let dir = a.data.join(COPIES);
+                a.work(
+                    "Preparing edited clip for phone…",
+                    move |t, c| mixed_copy(t, &c.path, &dir, &cuts, &tracks),
+                    move |a, c, to| {
+                        let bytes = std::fs::metadata(&to).map_or(c.bytes, |m| m.len());
+                        let duration = cut_duration.unwrap_or(c.duration);
+                        let edited_clip = Clip { path: to, bytes, duration, ..c.clone() };
+                        a.clips_to_phone(&[edited_clip]);
+                    },
+                );
             })
         });
         p.on_delete_clip(|| {
@@ -1016,7 +1310,24 @@ impl App {
             with_app(|a| {
                 let Some(clip) = a.viewer.clip.borrow().clone() else { return };
                 a.p().set_sharing(false);
-                a.copy_clip_to_cloud(&clip);
+                let cuts = match a.active_cuts() {
+                    Ok(c) => c,
+                    Err(why) => return a.toast(Kind::Problem, "Nothing to copy", why),
+                };
+                let tracks = a.heard();
+                let edited = !cuts.is_empty() || tracks.len() > 1 || tracks.iter().any(|t| !t.is_plain());
+                if !edited {
+                    return a.copy_clip_to_cloud(&clip);
+                }
+                let dir = a.data.join(COPIES);
+                a.work(
+                    "Preparing clip for cloud…",
+                    move |t, c| mixed_copy(t, &c.path, &dir, &cuts, &tracks),
+                    |a, c, to| {
+                        let edited_clip = Clip { path: to, ..c.clone() };
+                        a.copy_clip_to_cloud(&edited_clip);
+                    },
+                );
             })
         });
         p.on_shrink(|i| with_app(|a| a.shrink(i as usize)));
@@ -1050,9 +1361,7 @@ impl App {
             })
         });
         p.on_mark(|| with_app(App::mark));
-        p.on_save(|| with_app(App::save_cuts));
-        p.on_merge(|| with_app(|a| a.save_joined(true)));
-        p.on_save_edit(|| with_app(|a| a.save_joined(false)));
+        p.on_export(|| with_app(|a| a.export(None)));
         p.on_pick_cut(|i| {
             with_app(|a| {
                 a.viewer.cuts.borrow_mut().select(i as usize);
@@ -1067,6 +1376,13 @@ impl App {
                 a.show_cuts();
             })
         });
+        p.on_restore_deleted(|i| {
+            with_app(|a| {
+                a.viewer.cuts.borrow_mut().restore_deleted(i as usize);
+                a.say(Say::Plain, "Deleted section restored");
+                a.show_cuts();
+            })
+        });
         p.on_pick_mark(|i| {
             with_app(|a| {
                 let at = a.p().get_marks().row_data(i as usize).unwrap_or_default();
@@ -1074,7 +1390,9 @@ impl App {
             })
         });
         p.on_remove_mark(|i| with_app(|a| a.change_marks(|m| {
-                m.remove(i as usize);
+                if (i as usize) < m.len() {
+                    m.remove(i as usize);
+                }
             })));
         p.on_press(|t, finger, ruler| with_app(|a| a.press(t.into(), finger.into(), ruler)));
         p.on_drag(|t, _| with_app(|a| a.drag_to(t.into())));
@@ -1097,7 +1415,7 @@ impl App {
 }
 
 /// Pictures, waves and names of the tracks, in the background.
-fn look_into(path: &Path, number: u64, data: &Path) {
+fn look_into(path: &Path, number: u64, data: &Path, cancel: &AtomicBool) {
     let show = |f: Box<dyn FnOnce(&App) + Send>| {
         on_ui(move |a| {
             if a.viewer.number.get() == number {
@@ -1105,10 +1423,16 @@ fn look_into(path: &Path, number: u64, data: &Path) {
             }
         })
     };
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(t) = tools() else {
         return show(Box::new(|a| a.say(Say::Problem, "ffmpeg is missing: clips play but can not be cut")));
     };
     let Ok(info) = t.probe(path) else { return };
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let tracks = info.audio.len();
     let names: Vec<SharedString> = info.audio.iter().enumerate().map(|(i, a)| match a.title.trim() {
         "" if tracks == 1 => "Sound".into(),
@@ -1123,27 +1447,45 @@ fn look_into(path: &Path, number: u64, data: &Path) {
     }));
     let dir = data.join("timeline");
     if let Some(known) = timeline::load(&dir, path) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         known.film.into_iter().enumerate().for_each(|(i, p)| show(Box::new(move |a| a.show_picture(i, &p))));
         return show(Box::new(move |a| a.show_waves(known.waves)));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
     }
     let mut made = Timeline { film: vec![vec![]; PICTURES], waves: vec![] };
     let film = &mut made.film;
     let waves = &mut made.waves;
     let good = std::thread::scope(|s| {
         let sound = s.spawn(|| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
             let all = t.waves(path, tracks, info.duration, BARS, |w| {
-                waves.clone_from(&w);
-                show(Box::new(move |a| a.show_waves(w)));
+                if !cancel.load(Ordering::Relaxed) {
+                    waves.clone_from(&w);
+                    show(Box::new(move |a| a.show_waves(w)));
+                }
             });
             all.is_ok()
         });
-        let pictures = t.film(path, info.duration, PICTURES as u32, SIDE, |i, p| {
-            film[i].clone_from(&p);
-            show(Box::new(move |a| a.show_picture(i, &p)));
-        });
-        sound.join().unwrap_or(false) && pictures.is_ok()
+        let pictures = if cancel.load(Ordering::Relaxed) {
+            false
+        } else {
+            t.film(path, info.duration, PICTURES as u32, SIDE, |i, p| {
+                if !cancel.load(Ordering::Relaxed) {
+                    film[i].clone_from(&p);
+                    show(Box::new(move |a| a.show_picture(i, &p)));
+                }
+            })
+            .is_ok()
+        };
+        sound.join().unwrap_or(false) && pictures
     });
-    if good && made.film.iter().all(|p| !p.is_empty()) {
+    if !cancel.load(Ordering::Relaxed) && good && made.film.iter().all(|p| !p.is_empty()) {
         timeline::save(&dir, path, &made);
     }
 }

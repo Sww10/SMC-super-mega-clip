@@ -8,7 +8,7 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 impl Rgb {
     pub fn parse(hex: &str) -> Option<Rgb> {
         let h = hex.strip_prefix('#')?;
-        if h.len() != 6 {
+        if !h.is_ascii() || h.len() != 6 {
             return None;
         }
         let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
@@ -612,5 +612,8 @@ mod tests {
         assert_eq!(Rgb::parse("#19E6FF").unwrap().hex(), "#19E6FF");
         assert!(Rgb::parse("19E6FF").is_none());
         assert!(Rgb::parse("#19E6F").is_none());
+        // Multi-byte UTF-8 strings with byte length 6 must return None instead of panicking.
+        assert!(Rgb::parse("#a😀b").is_none());
+        assert!(Rgb::parse("#لون").is_none());
     }
 }

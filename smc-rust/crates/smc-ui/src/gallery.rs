@@ -100,6 +100,8 @@ pub(crate) enum Question {
     TakeBack(Sent),
     /// A theme of the user, by the name the server gave it.
     Unpublish(String),
+    /// Leaving a clip in the Player that has unexported edits.
+    Unsaved(crate::player::LeaveAction),
 }
 
 impl Gallery {
@@ -139,14 +141,16 @@ fn month_of(c: &Clip) -> (u16, u16) {
 
 /// "December 2026"
 fn month_name((year, month): (u16, u16)) -> String {
-    format!("{} {year}", MONTHS[month as usize - 1])
+    let m = MONTHS.get(month.saturating_sub(1) as usize).copied().unwrap_or("January");
+    format!("{m} {year}")
 }
 
 /// "Dec 12 · 04:07 AM"
 pub(crate) fn when(t: SystemTime) -> String {
     let l = screen::local(t);
     let (half, hour) = (if l.hour < 12 { "AM" } else { "PM" }, (l.hour + 11) % 12 + 1);
-    format!("{} {:02} · {hour:02}:{:02} {half}", &MONTHS[l.month as usize - 1][..3], l.day, l.minute)
+    let m = MONTHS.get(l.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+    format!("{} {:02} · {hour:02}:{:02} {half}", &m[..3], l.day, l.minute)
 }
 
 /// Cut a page of clips into rows. `month` is the title above the first clip of a month.
@@ -454,6 +458,7 @@ impl App {
     fn open_clip(&self, id: i32) {
         let Some(c) = self.clip(id) else { return };
         if !self.gallery.selecting.get() {
+            self.end_preview();
             return self.watch(c);
         }
         let mut selected = self.gallery.selected.borrow_mut();
@@ -539,7 +544,7 @@ impl App {
         let ask = self.ui.global::<Ask>();
         ask.set_danger(danger);
         ask.set_wants_text(matches!(what, Question::Rename(_) | Question::List(..)));
-        if !matches!(what, Question::Delete(_)) {
+        if !matches!(what, Question::Delete(_) | Question::Unsaved(_)) {
             ask.set_other("".into());
             ask.set_tick("".into());
         }
@@ -548,7 +553,19 @@ impl App {
         ask.set_open(true);
     }
 
+    pub(crate) fn ask_unsaved(&self, action: crate::player::LeaveAction) {
+        let ask = self.ui.global::<Ask>();
+        ask.set_title("Unsaved edits".into());
+        ask.set_text("You have unsaved edits on this clip.".into());
+        ask.set_detail("Export your video cuts and audio edits into one video, or discard them?".into());
+        ask.set_action("Export".into());
+        ask.set_other("Discard".into());
+        ask.set_tick("".into());
+        self.ask(Question::Unsaved(action), false);
+    }
+
     pub(crate) fn ask_delete(&self, paths: Vec<PathBuf>) {
+        self.end_preview();
         let forever = self.settings.borrow().delete_forever;
         self.ui.global::<Ask>().set_ticked(forever);
         self.word_delete(&paths, forever);
@@ -586,7 +603,18 @@ impl App {
     fn delete_files(&self, paths: &[PathBuf], forever: bool) -> Vec<PathBuf> {
         let gone: Vec<PathBuf> = paths
             .iter()
-            .filter(|p| if forever { std::fs::remove_file(p).is_ok() } else { files::recycle(&[p]).is_ok() } || !p.exists())
+            .filter(|p| {
+                for attempt in 0..5 {
+                    let ok = if forever { std::fs::remove_file(p).is_ok() } else { files::recycle(&[p]).is_ok() };
+                    if ok || !p.exists() {
+                        return true;
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(35));
+                    }
+                }
+                !p.exists()
+            })
             .cloned()
             .collect();
         if forever {
@@ -623,6 +651,7 @@ impl App {
 
     fn ask_rename(&self, id: i32) {
         let Some(c) = self.clip(id) else { return };
+        self.end_preview();
         let ask = self.ui.global::<Ask>();
         ask.set_title("Rename clip".into());
         ask.set_text("".into());
@@ -635,6 +664,20 @@ impl App {
     /// The button of the question was pressed. `harsh`: the second one, which takes it all the way.
     fn answer(&self, harsh: bool) {
         let ask = self.ui.global::<Ask>();
+        let unsaved = match &*self.gallery.question.borrow() {
+            Some(Question::Unsaved(action)) => Some(action.clone()),
+            _ => None,
+        };
+        if let Some(action) = unsaved {
+            self.gallery.question.replace(None);
+            ask.set_open(false);
+            if harsh {
+                self.perform_leave(action);
+            } else {
+                self.export(Some(action));
+            }
+            return;
+        }
         match &*self.gallery.question.borrow() {
             Some(Question::Delete(paths)) => {
                 let always = ask.get_ticked();
@@ -706,7 +749,7 @@ impl App {
                 ask.set_open(false);
                 return self.leave();
             }
-            None => {}
+            Some(Question::Unsaved(_)) | None => {}
         }
         self.save();
         ask.set_open(false);
@@ -726,8 +769,9 @@ impl App {
             with_app(|a| {
                 let clip = a.gallery.clips.borrow().get(a.gallery.latest.get()).cloned();
                 match clip {
-                    Some(c) => a.watch(c),
-                    None => a.go(0),
+                    Some(c) if a.watched_clip().as_deref() == Some(c.path.as_path()) => {}
+                    Some(c) => a.try_leave(crate::player::LeaveAction::OpenLatest(c)),
+                    None => a.try_leave(crate::player::LeaveAction::Go(0)),
                 }
             })
         });
@@ -758,11 +802,19 @@ impl App {
             })
         });
         l.on_pick_group(|i| {
-            let g = [Group::All, Group::Today, Group::Favorites, Group::Edited][i as usize];
+            let Some(&g) = usize::try_from(i)
+                .ok()
+                .and_then(|i| [Group::All, Group::Today, Group::Favorites, Group::Edited].get(i))
+            else {
+                return;
+            };
             with_app(|a| a.change_filter(|f| f.group = g));
         });
         l.on_pick_sort(|i| {
-            let s = [Sort::Newest, Sort::Largest, Sort::Longest][i as usize];
+            let Some(&s) = usize::try_from(i).ok().and_then(|i| [Sort::Newest, Sort::Largest, Sort::Longest].get(i))
+            else {
+                return;
+            };
             with_app(|a| a.change_filter(|f| f.sort = s));
         });
         l.on_turn(|by| {
@@ -772,8 +824,9 @@ impl App {
             })
         });
         l.on_pick_per_page(|i| {
+            let Some(&n) = usize::try_from(i).ok().and_then(|i| PER_PAGE.get(i)) else { return };
             with_app(|a| {
-                a.settings.borrow_mut().clips_per_page = PER_PAGE[i as usize];
+                a.settings.borrow_mut().clips_per_page = n;
                 a.save();
                 a.change_filter(|_| ());
             })
@@ -796,7 +849,7 @@ impl App {
         l.on_share(|id| {
             with_app(|a| {
                 if let Some(c) = a.clip(id) {
-                    a.share_clip(&c, -1, vec![]);
+                    a.share_clip(&c, -1, vec![], vec![]);
                 }
             })
         });
@@ -831,6 +884,7 @@ impl App {
         l.on_rename(|id| with_app(|a| a.ask_rename(id)));
         l.on_menu(|id, x, y| {
             with_app(|a| {
+                a.end_preview();
                 let question = a.clip(id).map(|c| App::game_question(&c)).unwrap_or_default();
                 a.ui.global::<Library>().set_game_question(question.into());
                 a.show_in_lists(id);

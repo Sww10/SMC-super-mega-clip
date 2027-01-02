@@ -1,33 +1,34 @@
 //! The Settings page and the Capture page. Every change is saved and given to the recorder at once.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use slint::{ComponentHandle, Model, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use smc_audio::control::merged_excludes;
 use smc_audio::mic;
-use smc_core::config::{preset, Config, Custom, Encoder, MicMode, AUDIO_KBPS, CUSTOM, FPS, HEIGHTS, PRESETS};
+use smc_core::config::{
+    normalize_exe, preset, AudioTrack, Config, Custom, Encoder, MicMode, TrackKind, AUDIO_KBPS, CUSTOM, FPS,
+    HEIGHTS, MAX_AUDIO_TRACKS, PRESETS,
+};
 use smc_core::hotkey::find_clash;
 use smc_core::replay::{self, buffer_seconds, label, BUFFER_LIMIT, parse_length, Slot, MAX_SLOTS};
 use smc_media::folders::{find, Found};
 use smc_media::library::{self, size_text};
 use smc_media::programs::belongs_to_program;
-use smc_recorder::options::MIC_TRACK;
 use smc_store::{Settings, WINDOWS_KEYS};
+use smc_win::apps::{self, AudioApp};
 use smc_win::pc::Card;
 use smc_win::pc::{drives, Drive};
 
 use crate::draft::{check_folder, default_clips_dir, not_the_drive, shown, CAPTURES};
 use crate::system::{in_explorer_menu, starts_with_windows};
-use crate::{model, on_ui, with_app, App, DriveRow, FolderRow, KeyGroup, KeyRow, Kind, Player, Prefs, Preset, ReplayButton, Volume};
+use crate::{model, on_ui, with_app, App, AudioAppRow, DriveRow, FolderRow, KeyGroup, KeyRow, Kind, Player, Prefs, Preset, ReplayButton, Volume};
 
 const CAPTURE_PAGE: i32 = 1;
 const SETTINGS_PAGE: i32 = 4;
 pub(crate) const QUICK: [u32; 11] = [15, 30, 60, 90, 120, 180, 300, 420, 600, 900, 1200];
-/// In the order of `Settings::audio_levels`.
-const TRACKS: [&str; 4] = ["Game", "Discord", "Microphone", "Other apps"];
-/// In the order the page shows them.
-const TRACK_ORDER: [usize; 4] = [MIC_TRACK, 0, 1, 3];
 /// In the order of `PRESETS`.
 const ABOUT: [&str; 4] = [
     "720p 30fps. Smallest files, lowest load. For older PCs.",
@@ -53,6 +54,8 @@ const SHOT_AREA: i32 = 21;
 const LAST_SHOT: i32 = 22;
 const DRAW_SHOT: i32 = 23;
 const TO_PHONE: i32 = 24;
+const SECOND_SAVE: i32 = 25;
+const SECOND_TOGGLE: i32 = 26;
 
 /// Every shortcut: which one, what it does (for "already used for ..."), its keys.
 fn shortcuts(s: &Settings) -> Vec<(i32, String, String)> {
@@ -72,6 +75,8 @@ fn shortcuts(s: &Settings) -> Vec<(i32, String, String)> {
         (LAST_SHOT, "opening the last picture", &s.hotkey_last_shot),
         (DRAW_SHOT, "drawing on the last picture", &s.hotkey_draw_shot),
         (TO_PHONE, "sending to the phone", &s.hotkey_to_phone),
+        (SECOND_SAVE, "saving the second screen replay", &s.hotkey_second_monitor_save),
+        (SECOND_TOGGLE, "second screen replay on / off", &s.hotkey_second_monitor_toggle),
     ]
     .map(|(id, what, keys)| (id, what.to_string(), keys.clone()))
     .into();
@@ -107,6 +112,8 @@ fn set_shortcut(s: &mut Settings, id: i32, keys: &str) -> Result<(), String> {
         LAST_SHOT => s.hotkey_last_shot = keys,
         DRAW_SHOT => s.hotkey_draw_shot = keys,
         TO_PHONE => s.hotkey_to_phone = keys,
+        SECOND_SAVE => s.hotkey_second_monitor_save = keys,
+        SECOND_TOGGLE => s.hotkey_second_monitor_toggle = keys,
         TALK => edit(s, |c| {
             if keys.is_empty() {
                 c.mic_mode = MicMode::Always;
@@ -125,7 +132,9 @@ fn set_shortcut(s: &mut Settings, id: i32, keys: &str) -> Result<(), String> {
 /// The five usual buttons, without the keys that do something else here.
 fn usual_for(s: &Settings) -> Vec<Slot> {
     let all = shortcuts(s);
-    let taken: Vec<(&str, &str)> = all.iter().filter(|k| k.0 < SLOT).map(|(_, what, k)| (what.as_str(), k.as_str())).collect();
+    let slot_ids = SLOT..SLOT + MAX_SLOTS as i32;
+    let taken: Vec<(&str, &str)> =
+        all.iter().filter(|k| !slot_ids.contains(&k.0)).map(|(_, what, k)| (what.as_str(), k.as_str())).collect();
     let mut v = replay::usual();
     v.iter_mut().filter(|x| find_clash(&taken, &x.hotkey).is_some()).for_each(|x| x.hotkey.clear());
     v
@@ -147,6 +156,10 @@ pub(crate) struct Page {
     drives: RefCell<Vec<Drive>>,
     /// Rows are changed in place, so that a slider is not replaced while it is dragged.
     volumes: Rc<VecModel<Volume>>,
+    /// Active audio-producing apps shown in the "+ Add app track" picker.
+    audio_apps: RefCell<Vec<AudioApp>>,
+    /// Cached Slint images extracted from executable icons (keyed by exe path).
+    app_icons: RefCell<HashMap<String, Option<Image>>>,
     /// What the search found, and whether the user ticked it.
     found: RefCell<Vec<(Found, bool)>>,
     /// Push-to-talk was chosen before it had a key.
@@ -154,6 +167,28 @@ pub(crate) struct Page {
     pub talking: Cell<bool>,
     /// Whether our own engine records, and what it makes; or why not although the user wishes for it.
     pub own: RefCell<(bool, String)>,
+}
+
+fn load_icon(path: &str) -> Option<Image> {
+    if path.is_empty() {
+        return None;
+    }
+    let (side, data) = apps::icon(path)?;
+    let mut p = SharedPixelBuffer::<Rgba8Pixel>::new(side, side);
+    if p.make_mut_bytes().len() != data.len() {
+        return None;
+    }
+    p.make_mut_bytes().copy_from_slice(&data);
+    Some(Image::from_rgba8(p))
+}
+
+fn track_glyph(kind: &TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Mic => "\u{E720}",
+        TrackKind::Game => "\u{E7FC}",
+        TrackKind::Other => "\u{E767}",
+        TrackKind::App { .. } => "\u{E74C}",
+    }
 }
 
 impl App {
@@ -186,10 +221,19 @@ impl App {
             _ => format!("OBS records for now: {engine}.").into(),
         });
         ui.set_memory(if own {
-            // There the sound waits as it is: four tracks, 46 MB a minute.
-            let mb = (f64::from(q.bitrate_kbps) * 60.0 / 8000.0 + 46.0) * f64::from(longest) / 60.0;
+            // Each stereo 48 kHz 16-bit PCM track takes ~11.5 MB/min on disk.
+            let video_per_min = f64::from(q.bitrate_kbps) * 60.0 / 8000.0;
+            let audio_per_min = 11.52 * s.audio_tracks.len().max(1) as f64;
+            let mut mb = (video_per_min + audio_per_min) * f64::from(longest) / 60.0;
+            let second_note = if s.second_monitor_replay {
+                let sec_len = s.second_monitor_seconds.clamp(5, 3600) as u32;
+                mb += video_per_min * f64::from(sec_len) / 60.0;
+                format!(" + {} on the second screen", clock(sec_len))
+            } else {
+                String::new()
+            };
             format!(
-                "SMC keeps only what your longest button needs: the last {}, about {:.1} GB on the disk, none of it in memory. Turn that button off, and it keeps less at once.",
+                "SMC keeps only what your longest button needs: the last {}{second_note}, about {:.1} GB on the disk, none of it in memory. Turn that button off, and it keeps less at once.",
                 clock(longest),
                 mb / 1000.0
             )
@@ -213,7 +257,11 @@ impl App {
         ];
         ui.set_picture_keys(model(pictures()));
         ui.set_shortcuts(model([
-            group("Instant Replay", saves.chain([row(REPLAY_SWITCH, "Replay on / off", &s.hotkey_replay_toggle)]).collect()),
+            group("Instant Replay", saves.chain([
+                row(REPLAY_SWITCH, "Replay on / off", &s.hotkey_replay_toggle),
+                row(SECOND_SAVE, "Save second screen replay", &s.hotkey_second_monitor_save),
+                row(SECOND_TOGGLE, "Second screen replay on / off", &s.hotkey_second_monitor_toggle),
+            ]).collect()),
             group("Recording", vec![
                 row(RECORD, "Start / stop recording", &s.hotkey_record),
                 row(MARK, "Mark this moment with a ★", &s.hotkey_marker),
@@ -233,6 +281,9 @@ impl App {
             ]),
         ]));
         ui.set_follow(s.follow_mouse_monitor);
+        ui.set_second_monitor(s.second_monitor_replay);
+        ui.set_second_time(clock(s.second_monitor_seconds.clamp(5, 3600) as u32).into());
+        ui.set_second_key(shown(&s.hotkey_second_monitor_save).into());
         ui.set_quality(
             format!("{}  ·  {}p at {} fps  ·  about {:.0} MB per minute", q.label, q.height, q.fps, q.mb_per_minute()).into(),
         );
@@ -245,9 +296,10 @@ impl App {
         ]));
         let talking = push && self.prefs.talking.get();
         ui.set_talking(talking);
+        let mic_muted = s.mic_track().is_some_and(|t| t.muted);
         ui.set_talk_text(
-            match (s.audio_levels[MIC_TRACK].muted, push, talking) {
-                (true, ..) => "Your microphone is muted on the Capture page.",
+            match (mic_muted, push, talking) {
+                (true, ..) => "Your microphone is muted in Audio tracks.",
                 (_, false, _) => "Your microphone is always recorded.",
                 (.., true) => "Talking",
                 _ => "Silent. Hold the key to be recorded.",
@@ -278,6 +330,8 @@ impl App {
         ui.set_preview(s.hover_preview);
         ui.set_track(s.track_pc_time);
         ui.set_startup(starts_with_windows());
+        ui.set_run_as_admin(s.run_as_admin);
+        ui.set_is_admin(smc_win::admin::is_elevated());
         ui.set_explorer(in_explorer_menu());
         ui.set_crashed(self.crash_note().is_some());
 
@@ -299,18 +353,189 @@ impl App {
             k => format!("{} ({k})", clock(x.seconds)),
         });
         ui.set_replay(format!("Buttons: {}", on.collect::<Vec<_>>().join("   ·   ")).into());
-        for (row, track) in TRACK_ORDER.into_iter().enumerate() {
-            let l = s.audio_levels[track];
-            let v = Volume { name: TRACKS[track].into(), percent: l.percent as i32, muted: l.muted };
+        ui.set_tracks_full(s.audio_tracks.len() >= MAX_AUDIO_TRACKS);
+        let total = s.audio_tracks.len();
+        for (row, track) in s.audio_tracks.iter().enumerate() {
+            let icon = match &track.kind {
+                TrackKind::App { path, .. } => self.app_icon(path),
+                _ => None,
+            };
+            let v = Volume {
+                name: track.kind.label().into(),
+                percent: track.percent.min(100) as i32,
+                muted: track.muted,
+                builtin: track.kind.is_builtin(),
+                glyph: track_glyph(&track.kind).into(),
+                has_icon: icon.is_some(),
+                icon: icon.unwrap_or_default(),
+                can_up: row > 0,
+                can_down: row + 1 < total,
+            };
             if row == self.prefs.volumes.row_count() {
                 self.prefs.volumes.push(v);
             } else if self.prefs.volumes.row_data(row).as_ref() != Some(&v) {
                 self.prefs.volumes.set_row_data(row, v);
             }
         }
+        while self.prefs.volumes.row_count() > total {
+            self.prefs.volumes.remove(self.prefs.volumes.row_count() - 1);
+        }
         drop(s);
         self.show_mics();
         self.show_shot_keys();
+    }
+
+    fn app_icon(&self, path: &str) -> Option<Image> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut cache = self.prefs.app_icons.borrow_mut();
+        if let Some(cached) = cache.get(path) {
+            return cached.clone();
+        }
+        let img = load_icon(path);
+        cache.insert(path.to_string(), img.clone());
+        img
+    }
+
+    fn refresh_audio_apps(&self) {
+        let ui = self.ui.global::<Prefs>();
+        ui.set_audio_apps_loading(true);
+        let excludes = merged_excludes(&self.settings.borrow().audio_exclude_exes);
+        std::thread::spawn(move || {
+            let found = apps::active_audio_apps(&excludes);
+            on_ui(move |a| {
+                a.ui.global::<Prefs>().set_audio_apps_loading(false);
+                // Backfill icon paths for any manually typed app tracks that are now running.
+                let mut backfilled = false;
+                {
+                    let mut s = a.settings.borrow_mut();
+                    for t in &mut s.audio_tracks {
+                        if let TrackKind::App { exe, path, .. } = &mut t.kind {
+                            if path.is_empty() {
+                                if let Some(seen) = found.iter().find(|x| x.exe == *exe) {
+                                    *path = seen.path.clone();
+                                    backfilled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if backfilled {
+                    a.save();
+                    a.show_prefs();
+                }
+                a.prefs.audio_apps.replace(found);
+                a.show_audio_apps();
+            });
+        });
+    }
+
+    fn show_audio_apps(&self) {
+        let existing: Vec<String> = self
+            .settings
+            .borrow()
+            .audio_tracks
+            .iter()
+            .filter_map(|t| t.kind.app_exe().map(str::to_string))
+            .collect();
+        let filtered: Vec<AudioApp> = self
+            .prefs
+            .audio_apps
+            .borrow()
+            .iter()
+            .filter(|app| !existing.contains(&app.exe))
+            .cloned()
+            .collect();
+        let rows: Vec<AudioAppRow> = filtered
+            .iter()
+            .map(|app| {
+                let icon = self.app_icon(&app.path);
+                AudioAppRow {
+                    exe: app.exe.as_str().into(),
+                    name: app.name.as_str().into(),
+                    has_icon: icon.is_some(),
+                    icon: icon.unwrap_or_default(),
+                }
+            })
+            .collect();
+        self.prefs.audio_apps.replace(filtered);
+        self.ui.global::<Prefs>().set_audio_apps(model(rows));
+    }
+
+    fn insert_app_track(&self, track: AudioTrack) {
+        let Some(exe) = track.kind.app_exe().map(str::to_string) else { return };
+        if exe.is_empty() || exe == "smc.exe" {
+            return self.toast(Kind::Problem, "Invalid app name", "Type a program name like spotify.exe");
+        }
+        {
+            let s = self.settings.borrow();
+            if s.audio_tracks.len() >= MAX_AUDIO_TRACKS {
+                return self.toast(Kind::Info, "Maximum tracks reached", "Remove a custom track before adding another");
+            }
+            if s.audio_tracks.iter().any(|t| t.kind.app_exe() == Some(exe.as_str())) {
+                return self.toast(Kind::Info, "Already a track", &format!("{} already has its own track", track.kind.label()));
+            }
+        }
+        if !self.may_restart() {
+            return;
+        }
+        self.change(|s| {
+            // Insert before "Other apps" when it's at the end so catch-all stays naturally last.
+            let pos = s
+                .audio_tracks
+                .iter()
+                .position(|t| t.kind == TrackKind::Other)
+                .unwrap_or(s.audio_tracks.len());
+            s.audio_tracks.insert(pos, track);
+        });
+        self.show_audio_apps();
+    }
+
+    fn add_app_track(&self, row: usize) {
+        let Some(app) = self.prefs.audio_apps.borrow().get(row).cloned() else { return };
+        self.insert_app_track(AudioTrack::app(&app.exe, app.name, app.path));
+    }
+
+    fn add_manual_track(&self, raw: &str) {
+        let exe = normalize_exe(raw);
+        if exe.is_empty() {
+            return;
+        }
+        let known = self.prefs.audio_apps.borrow().iter().find(|a| a.exe == exe).cloned();
+        let (name, path) = match known {
+            Some(a) => (a.name, a.path),
+            None => (smc_core::stats::app_name(&exe), String::new()),
+        };
+        self.insert_app_track(AudioTrack::app(&exe, name, path));
+    }
+
+    fn move_track(&self, row: usize, delta: i32) {
+        let len = self.settings.borrow().audio_tracks.len();
+        let Some(target) = row.checked_add_signed(delta as isize) else { return };
+        if row >= len || target >= len || !self.may_restart() {
+            return;
+        }
+        self.change(|s| s.audio_tracks.swap(row, target));
+    }
+
+    fn remove_track(&self, row: usize) {
+        {
+            let s = self.settings.borrow();
+            let Some(t) = s.audio_tracks.get(row) else { return };
+            if t.kind.is_builtin() {
+                return;
+            }
+        }
+        if !self.may_restart() {
+            return;
+        }
+        self.change(|s| {
+            if row < s.audio_tracks.len() && !s.audio_tracks[row].kind.is_builtin() {
+                s.audio_tracks.remove(row);
+            }
+        });
+        self.refresh_audio_apps();
     }
 
     /// Open "More options" with the quality that is in use.
@@ -336,12 +561,12 @@ impl App {
     fn own(&self) -> Option<Custom> {
         let ui = self.ui.global::<Prefs>();
         let own = Custom {
-            height: HEIGHTS[ui.get_own_height() as usize],
-            fps: FPS[ui.get_own_fps() as usize],
-            encoder: self.encoders()[ui.get_own_encoder() as usize],
+            height: usize::try_from(ui.get_own_height()).ok().and_then(|i| HEIGHTS.get(i).copied())?,
+            fps: usize::try_from(ui.get_own_fps()).ok().and_then(|i| FPS.get(i).copied())?,
+            encoder: usize::try_from(ui.get_own_encoder()).ok().and_then(|i| self.encoders().get(i).copied())?,
             mkv: ui.get_own_file() == 1,
             bitrate_kbps: ui.get_own_bitrate().trim().parse().ok()?,
-            audio_kbps: AUDIO_KBPS[ui.get_own_sound() as usize],
+            audio_kbps: usize::try_from(ui.get_own_sound()).ok().and_then(|i| AUDIO_KBPS.get(i).copied())?,
         };
         Some(own.sanitize())
     }
@@ -387,7 +612,7 @@ impl App {
     }
 
     /// Some settings restart the recorder, which would end a recording.
-    fn may_restart(&self) -> bool {
+    pub(crate) fn may_restart(&self) -> bool {
         let free = self.recording_since.get().is_none();
         if !free {
             self.toast(Kind::Info, "Stop the recording first", "This setting restarts the recorder");
@@ -405,10 +630,15 @@ impl App {
 
     fn switch_slot(&self, i: usize) {
         let slots = self.slots();
-        if slots[i].enabled && slots.iter().filter(|x| x.enabled).count() == 1 {
+        let Some(slot) = slots.get(i) else { return };
+        if slot.enabled && slots.iter().filter(|x| x.enabled).count() == 1 {
             return self.toast(Kind::Info, "One button must stay on", "");
         }
-        self.change_slots(|v| v[i].enabled = !v[i].enabled);
+        self.change_slots(|v| {
+            if let Some(s) = v.get_mut(i) {
+                s.enabled = !s.enabled;
+            }
+        });
     }
 
     fn type_length(&self, i: usize, text: &str) {
@@ -418,10 +648,28 @@ impl App {
             return;
         }
         match parse_length(text) {
-            Some(secs) => self.change_slots(|v| v[i].seconds = secs),
+            Some(secs) => self.change_slots(|v| {
+                if let Some(s) = v.get_mut(i) {
+                    s.seconds = secs;
+                }
+            }),
             None => {
                 self.toast(Kind::Problem, "That is not a length", "Type minutes:seconds, from 0:05 to 60:00");
                 self.show_prefs(); // back to what it was
+            }
+        }
+    }
+
+    fn type_second_length(&self, text: &str) {
+        let cur = self.settings.borrow().second_monitor_seconds.clamp(5, 3600) as u32;
+        if text == clock(cur) {
+            return;
+        }
+        match parse_length(text) {
+            Some(secs) => self.change(|s| s.second_monitor_seconds = i64::from(secs)),
+            None => {
+                self.toast(Kind::Problem, "That is not a length", "Type minutes:seconds, from 0:05 to 60:00");
+                self.show_prefs();
             }
         }
     }
@@ -654,7 +902,7 @@ impl App {
 
     pub(crate) fn open_page(&self, page: i32) {
         if self.ui.global::<Player>().get_open() {
-            self.stop_watching();
+            return self.try_leave(crate::player::LeaveAction::OpenPage(page));
         }
         if self.ui.get_page() != page {
             self.go(page);
@@ -698,22 +946,25 @@ impl App {
         });
         p.on_open_capture(|| with_app(|a| a.open_page(CAPTURE_PAGE)));
         p.on_pick_windows_key(|snip, i| {
+            let Some(&key) = usize::try_from(i).ok().and_then(|i| WINDOWS_KEYS.get(i)) else { return };
             with_app(|a| {
-                a.change(|s| *(if snip { &mut s.snip_key } else { &mut s.print_key }) = WINDOWS_KEYS[i as usize].into());
+                a.change(|s| *(if snip { &mut s.snip_key } else { &mut s.print_key }) = key.into());
                 a.show_shot_keys();
             })
         });
         p.on_pick_capture(|i| {
+            let Some(&cap) = usize::try_from(i).ok().and_then(|i| CAPTURES.get(i)) else { return };
             with_app(|a| {
                 if a.may_restart() {
-                    a.change(|s| edit(s, |c| c.capture = CAPTURES[i as usize]));
+                    a.change(|s| edit(s, |c| c.capture = cap));
                 }
             })
         });
         p.on_pick_preset(|i| {
+            let Some(pr) = usize::try_from(i).ok().and_then(|i| PRESETS.get(i)) else { return };
             with_app(|a| {
                 if a.may_restart() {
-                    a.change(|s| s.quality_preset = PRESETS[i as usize].key.into());
+                    a.change(|s| s.quality_preset = pr.key.into());
                 }
             })
         });
@@ -722,26 +973,57 @@ impl App {
         p.on_open_own(|| with_app(App::open_own));
         p.on_own_changed(|| with_app(App::show_own_size));
         p.on_use_own(|| with_app(App::use_own));
-        p.on_switch_button(|id| with_app(|a| a.switch_slot((id - SLOT) as usize)));
-        p.on_set_time(|id, text| with_app(|a| a.type_length((id - SLOT) as usize, &text)));
-        p.on_quick_time(|id, i| with_app(|a| a.change_slots(|v| v[(id - SLOT) as usize].seconds = QUICK[i as usize])));
-        p.on_make_primary(|id| {
+        p.on_switch_button(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| a.switch_slot(idx));
+        });
+        p.on_set_time(|id, text| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| a.type_length(idx, &text));
+        });
+        p.on_quick_time(|id, i| {
+            let (Ok(idx), Some(&secs)) = (usize::try_from(id - SLOT), usize::try_from(i).ok().and_then(|i| QUICK.get(i))) else {
+                return;
+            };
             with_app(|a| {
                 a.change_slots(|v| {
+                    if let Some(slot) = v.get_mut(idx) {
+                        slot.seconds = secs;
+                    }
+                })
+            })
+        });
+        p.on_set_second_time(|text| with_app(|a| a.type_second_length(&text)));
+        p.on_quick_second_time(|i| {
+            let Some(&secs) = usize::try_from(i).ok().and_then(|i| QUICK.get(i)) else { return };
+            with_app(|a| a.change(|s| s.second_monitor_seconds = i64::from(secs)));
+        });
+        p.on_make_primary(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
+            with_app(|a| {
+                a.change_slots(|v| {
+                    if idx >= v.len() {
+                        return;
+                    }
                     for (i, x) in v.iter_mut().enumerate() {
-                        x.primary = i == (id - SLOT) as usize;
+                        x.primary = i == idx;
                         x.enabled |= x.primary;
                     }
                 })
             })
         });
         p.on_remove_button(|id| {
+            let Ok(idx) = usize::try_from(id - SLOT) else { return };
             with_app(|a| {
                 a.stop_recording();
                 a.change_slots(|v| {
-                    v.remove((id - SLOT) as usize);
-                    if !v.iter().any(|x| x.enabled) {
-                        v[0].enabled = true;
+                    if idx < v.len() && v.len() > 1 {
+                        v.remove(idx);
+                        if !v.iter().any(|x| x.enabled) {
+                            if let Some(first) = v.first_mut() {
+                                first.enabled = true;
+                            }
+                        }
                     }
                 })
             })
@@ -785,8 +1067,13 @@ impl App {
         p.on_browse(|| with_app(|a| a.pick_folder(App::save_clips_in)));
         p.on_add_folder(|| with_app(|a| a.pick_folder(|a, dir| a.add_folders(&[dir]))));
         p.on_remove_folder(|i| {
+            let Ok(idx) = usize::try_from(i) else { return };
             with_app(|a| {
-                a.change(|s| drop(s.library_folders.remove(i as usize)));
+                a.change(|s| {
+                    if idx < s.library_folders.len() {
+                        s.library_folders.remove(idx);
+                    }
+                });
                 a.find_clips();
             })
         });
@@ -806,19 +1093,25 @@ impl App {
         });
         p.on_add_picked(|| with_app(App::add_found));
         p.on_pick_found(|i| {
+            let Ok(idx) = usize::try_from(i) else { return };
             with_app(|a| {
                 let ui = a.ui.global::<Prefs>();
                 let mut found = a.prefs.found.borrow_mut();
-                let f = &mut found[i as usize];
+                let Some(f) = found.get_mut(idx) else { return };
                 f.1 = !f.1;
-                if let Some(row) = ui.get_found().row_data(i as usize) {
-                    ui.get_found().set_row_data(i as usize, FolderRow { picked: f.1, ..row });
+                if let Some(row) = ui.get_found().row_data(idx) {
+                    ui.get_found().set_row_data(idx, FolderRow { picked: f.1, ..row });
                 }
                 ui.set_found_picked(found.iter().filter(|f| f.1).count() as i32);
             })
         });
         p.on_switch(|which| {
             with_app(|a| {
+                if which == 13 {
+                    let on = !a.settings.borrow().run_as_admin;
+                    a.set_run_as_admin(on);
+                    return;
+                }
                 if matches!(which, 0 | 9) && !a.may_restart() {
                     return;
                 }
@@ -839,6 +1132,7 @@ impl App {
                         9 => &mut s.own_engine,
                         10 => &mut s.game_hello,
                         11 => &mut s.copy_shots,
+                        12 => &mut s.second_monitor_replay,
                         5 => return s.run_on_startup = starts_with_windows(),
                         6 => return s.open_files_with_smc = in_explorer_menu(),
                         _ => &mut s.track_pc_time,
@@ -850,7 +1144,11 @@ impl App {
         });
         p.on_volume(|row, percent| {
             with_app(|a| {
-                a.settings.borrow_mut().audio_levels[TRACK_ORDER[row as usize]].percent = percent.clamp(0, 100) as u32;
+                let mut s = a.settings.borrow_mut();
+                if let Some(t) = s.audio_tracks.get_mut(row as usize) {
+                    t.percent = percent.clamp(0, 100) as u32;
+                }
+                drop(s);
                 a.show_prefs();
             })
         });
@@ -858,12 +1156,19 @@ impl App {
         p.on_mute(|row| {
             with_app(|a| {
                 a.change(|s| {
-                    let l = &mut s.audio_levels[TRACK_ORDER[row as usize]];
-                    l.muted = !l.muted;
+                    if let Some(t) = s.audio_tracks.get_mut(row as usize) {
+                        t.muted = !t.muted;
+                    }
                 })
             })
         });
+        p.on_move_track(|row, delta| with_app(|a| a.move_track(row as usize, delta)));
+        p.on_remove_track(|row| with_app(|a| a.remove_track(row as usize)));
+        p.on_refresh_audio_apps(|| with_app(App::refresh_audio_apps));
+        p.on_add_app_track(|row| with_app(|a| a.add_app_track(row as usize)));
+        p.on_add_manual_track(|text| with_app(|a| a.add_manual_track(&text)));
         p.on_leave(|| with_app(App::ask_leave));
+        p.on_restart_as_admin(|| with_app(App::restart_as_admin));
         p.on_setup(|| with_app(App::open_setup));
         p.on_open_data(|| with_app(|a| a.open_in_explorer(&a.data)));
         p.on_pick_theme(|i| {
@@ -892,6 +1197,10 @@ mod tests {
         set_shortcut(&mut s, OPEN, "f9").unwrap();
         set_shortcut(&mut s, OPEN, "").unwrap();
         assert_eq!(s.hotkey_overlay, "alt+z", "SMC must stay reachable");
+        set_shortcut(&mut s, SECOND_SAVE, "f8").unwrap();
+        assert_eq!(set_shortcut(&mut s, SECOND_TOGGLE, "f8").unwrap_err(), "F8 is already used for saving the second screen replay");
+        set_shortcut(&mut s, SECOND_TOGGLE, "ctrl+f8").unwrap();
+        assert_eq!((s.hotkey_second_monitor_save.as_str(), s.hotkey_second_monitor_toggle.as_str()), ("f8", "ctrl+f8"));
     }
 
     #[test]
@@ -901,5 +1210,18 @@ mod tests {
         s.mic_mode = "ptt".into();
         set_shortcut(&mut s, TALK, "").unwrap();
         assert_eq!((s.mic_mode.as_str(), s.hotkey_mic_ptt.as_str()), ("always", ""));
+    }
+
+    #[test]
+    fn usual_buttons_respect_high_id_shortcuts() {
+        let mut s = Settings::default();
+        // Free alt+1 from replay slot 0, assign it to SECOND_SAVE (id = 25 > SLOT).
+        set_shortcut(&mut s, SLOT, "").unwrap();
+        set_shortcut(&mut s, SECOND_SAVE, "alt+1").unwrap();
+        let restored = usual_for(&s);
+        assert!(
+            restored.iter().all(|slot| !slot.hotkey.eq_ignore_ascii_case("alt+1")),
+            "usual_for must not collide with shortcuts whose ID >= SLOT: {restored:?}"
+        );
     }
 }

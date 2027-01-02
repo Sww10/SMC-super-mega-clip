@@ -203,6 +203,20 @@ fn understand(service: Service, webhook: &str, bin: &str, text: &str) -> Option<
     }
 }
 
+/// MIME type inferred from filename extension for multipart uploads.
+fn mime_for(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "video/mp4",
+    }
+}
+
 /// The text before and after the file in a web form.
 fn form(boundary: &str, fields: &[(&str, &str)], field: &str, name: &str) -> (Vec<u8>, Vec<u8>) {
     let mut t = String::new();
@@ -210,8 +224,9 @@ fn form(boundary: &str, fields: &[(&str, &str)], field: &str, name: &str) -> (Ve
         t += &format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n");
     }
     let name: String = name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect();
+    let mime = mime_for(&name);
     t += &format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: video/mp4\r\n\r\n"
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n"
     );
     (t.into_bytes(), format!("\r\n--{boundary}--\r\n").into_bytes())
 }
@@ -262,7 +277,9 @@ mod tests {
     fn names_can_not_break_out_of_the_form() {
         let (before, after) = form("B", &[("reqtype", "fileupload")], "file", "لعبة\"\r\nX: 1.mp4");
         let before = String::from_utf8(before).unwrap();
-        assert!(before.contains("filename=\"لعبةX: 1.mp4\"\r\nContent-Type"), "{before}");
+        assert!(before.contains("filename=\"لعبةX: 1.mp4\"\r\nContent-Type: video/mp4"), "{before}");
+        let (png_before, _) = form("B", &[], "files[0]", "theme.png");
+        assert!(String::from_utf8(png_before).unwrap().contains("Content-Type: image/png"));
         assert!(before.starts_with("--B\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n--B\r\n"));
         assert_eq!(after, b"\r\n--B--\r\n");
         assert_eq!(percent("a ب/.mp4"), "a%20%D8%A8%2F.mp4");

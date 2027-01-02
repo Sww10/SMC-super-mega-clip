@@ -26,6 +26,8 @@ struct Job {
     clip: PathBuf,
     name: String,
     service: Service,
+    /// Timeline cuts, or empty for the whole clip.
+    cuts: Vec<(f64, f64)>,
     /// How each sound track is heard; the others stay as they are.
     tracks: Vec<Heard>,
 }
@@ -77,18 +79,37 @@ fn prepare(
     tracks.resize(info.audio.len(), Heard::default());
     let bytes = std::fs::metadata(&job.clip).map_err(|e| e.to_string())?.len();
     let small = DISCORD_BYTES as f64 * DISCORD_MEGABYTES / 10.0;
-    let shrink = job.service == Service::Discord && bytes as f64 > small;
-    if !shrink && tracks.len() < 2 && tracks.iter().all(|t| *t == Heard::default()) {
+    let cut_secs: f64 = job.cuts.iter().map(|(a, b)| (b - a).max(0.0)).sum();
+    let est_bytes = if job.cuts.is_empty() || info.duration <= 0.1 {
+        bytes as f64
+    } else {
+        (bytes as f64) * (cut_secs / info.duration).clamp(0.0, 1.0) * 1.15
+    };
+    let shrink = job.service == Service::Discord && est_bytes > small;
+    if !shrink && job.cuts.is_empty() && tracks.len() < 2 && tracks.iter().all(|t| *t == Heard::default()) {
         return Ok(None);
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let to = dir.join("clip.mp4");
+    let whole = [(0.0, info.duration)];
+    let parts = if job.cuts.is_empty() { &whole[..] } else { &job.cuts[..] };
     let made = if shrink {
         say("Shrinking for Discord", 0.0);
-        tools.shrink(&job.clip, &to, DISCORD_MEGABYTES, &tracks, |p| say("Shrinking for Discord", p as f32))
+        tools.shrink_parts(&job.clip, &to, DISCORD_MEGABYTES, &job.cuts, &tracks, |p| say("Shrinking for Discord", p as f32))
     } else {
         say("Mixing the sound", 0.0);
-        tools.save_mix(&job.clip, &to, &[(0.0, info.duration)], &tracks)
+        tools.save_mix(&job.clip, &to, parts, &tracks).and_then(|()| {
+            // If a high-bitrate short cut still exceeded Discord's limit, shrink it now.
+            let out_bytes = std::fs::metadata(&to).map_or(0, |m| m.len());
+            if job.service == Service::Discord && out_bytes > DISCORD_BYTES {
+                let shrunk = dir.join("clip_small.mp4");
+                say("Shrinking for Discord", 0.0);
+                tools.shrink(&to, &shrunk, DISCORD_MEGABYTES, &[], |p| say("Shrinking for Discord", p as f32))?;
+                let _ = std::fs::remove_file(&to);
+                std::fs::rename(&shrunk, &to)?;
+            }
+            Ok(())
+        })
     };
     made.map_err(|e| e.to_string())?;
     if stop.load(Ordering::Relaxed) {
@@ -173,13 +194,13 @@ impl App {
     // ---------------------------------------------------------------------- links
 
     /// `service`: its number, or -1 for the one the user likes best.
-    pub(crate) fn share_clip(&self, clip: &Clip, service: i32, tracks: Vec<Heard>) {
+    pub(crate) fn share_clip(&self, clip: &Clip, service: i32, cuts: Vec<(f64, f64)>, tracks: Vec<Heard>) {
         let service = Service::ALL.get(service as usize).copied().unwrap_or_else(|| self.share_service());
         if service == Service::Discord && !is_webhook(&self.settings.borrow().discord_webhook) {
             return self.toast(Kind::Info, "Which Discord channel?", "Paste its webhook on the page Share & Cloud");
         }
         let file = clip.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let job = Job { clip: clip.path.clone(), name: file, service, tracks };
+        let job = Job { clip: clip.path.clone(), name: file, service, cuts, tracks };
         let text = if self.share.running.borrow().is_some() { "It is next in line" } else { "It goes on when you close this window" };
         self.toast(Kind::Info, &format!("Sending to {}", service.name()), text);
         self.share.waiting.borrow_mut().push_back(job);
@@ -215,13 +236,18 @@ impl App {
                     None => None,
                 };
                 let file = made.as_deref().unwrap_or(&job.clip);
+                let upload_name = if made.is_some() {
+                    Path::new(&job.name).with_extension("mp4").to_string_lossy().into_owned()
+                } else {
+                    job.name.clone()
+                };
                 let bytes = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
                 if job.service == Service::Discord && bytes > DISCORD_BYTES {
                     return Err("The clip is too long for Discord. Cut it, or send it to GoFile".into());
                 }
                 let what = format!("{} · {}", job.service.name(), size_text(bytes));
                 // The whole clip is a lot longer on its way than the answer, so it has no own step.
-                smc_share::upload(job.service, &webhook, file, &job.name, |p| {
+                smc_share::upload(job.service, &webhook, file, &upload_name, |p| {
                     say(&what, p);
                     !stop.load(Ordering::Relaxed)
                 })

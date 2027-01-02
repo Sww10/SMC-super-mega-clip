@@ -17,8 +17,12 @@ pub const SYSTEM: [&str; 8] = [
 ];
 
 const NAMES: &[(&str, &str)] = &[
-    ("discord", "Discord"), ("discordptb", "Discord"), ("discordcanary", "Discord"), ("chrome", "Google Chrome"),
-    ("msedge", "Microsoft Edge"), ("firefox", "Firefox"), ("brave", "Brave"), ("opera", "Opera"),
+    ("discord", "Discord"), ("discordptb", "Discord"), ("discordcanary", "Discord"), ("discorddevelopment", "Discord"),
+    ("spotify", "Spotify"), ("telegram", "Telegram"), ("slack", "Slack"), ("teams", "Microsoft Teams"),
+    ("ms-teams", "Microsoft Teams"), ("zoom", "Zoom"), ("ts3client_win64", "TeamSpeak"), ("itunes", "iTunes"),
+    ("applemusic", "Apple Music"), ("tidal", "TIDAL"), ("foobar2000", "foobar2000"), ("musicbee", "MusicBee"),
+    ("potplayermini64", "PotPlayer"), ("mpv", "mpv"), ("vivaldi", "Vivaldi"), ("zen", "Zen Browser"), ("arc", "Arc"),
+    ("chrome", "Google Chrome"), ("msedge", "Microsoft Edge"), ("firefox", "Firefox"), ("brave", "Brave"), ("opera", "Opera"),
     ("robloxstudiobeta", "Roblox Studio"), ("steam", "Steam"), ("steamwebhelper", "Steam"),
     ("epicgameslauncher", "Epic Games"), ("explorer", "File Explorer"), ("lockapp", "Lock screen"),
     ("searchhost", "Windows Search"), ("searchapp", "Windows Search"), ("startmenuexperiencehost", "Start menu"),

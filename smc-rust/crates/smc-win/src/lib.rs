@@ -7,6 +7,7 @@
 //! On other systems the crate is empty, so the rest of the workspace still builds there.
 #![cfg(windows)]
 
+pub mod admin;
 pub mod apps;
 pub mod autostart;
 pub mod bin;

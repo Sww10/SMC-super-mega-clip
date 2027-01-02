@@ -54,6 +54,8 @@ impl Draft {
             ("copying the last clip", &s.hotkey_copy_clip),
             ("muting the microphone", &s.hotkey_mic_mute),
             ("following the mouse", &s.hotkey_follow_mouse),
+            ("saving the second screen replay", &s.hotkey_second_monitor_save),
+            ("second screen replay on / off", &s.hotkey_second_monitor_toggle),
         ]
         .map(|(what, keys)| (what.to_string(), keys.clone()))
         .into();

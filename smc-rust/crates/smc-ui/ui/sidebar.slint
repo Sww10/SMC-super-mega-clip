@@ -121,8 +121,8 @@ export component Sidebar inherits Rectangle {
         Divider { gap: 8px; }
         MenuRow { icon: "\u{E9E9}"; nth: 4; title: "Capture, Audio & Quality"; sub: quality; active: page == 1; clicked => { root.go(1); } TourSpot { at: 6; } }
         MenuRow { icon: "\u{E753}"; nth: 5; title: "Share & Cloud"; sub: Sharing.busy ? "● " + Sharing.step + " · " + round(Sharing.part * 100) + "%" : Sharing.summary;
-            sub-color: Sharing.busy ? Theme.accent-ink : Theme.text-secondary; active: page == 2; clicked => { root.go(2); } TourSpot { at: 8; } }
-        MenuRow { icon: "\u{E8EA}"; nth: 6; title: "Phone link"; sub: Phone.here ? "●  Your phone is here" : "Clips, texts and files, both ways"; sub-color: Phone.here ? Theme.accent-ink : Theme.text-secondary; active: page == 8; clicked => { root.go(8); } }
+            sub-color: Sharing.busy ? Theme.accent-ink : Theme.text-secondary; active: page == 2; clicked => { root.go(2); } }
+        MenuRow { icon: "\u{E8EA}"; nth: 6; title: "Phone link"; sub: Phone.here ? "●  Your phone is here" : "Clips, texts and files, both ways"; sub-color: Phone.here ? Theme.accent-ink : Theme.text-secondary; active: page == 8; clicked => { root.go(8); } TourSpot { at: 8; } }
         MenuRow { icon: "\u{E9D2}"; nth: 7; title: "Screen time"; sub: Usage.today; active: page == 3; clicked => { root.go(3); } }
         MenuRow { icon: "\u{E790}"; nth: 8; title: "Community themes"; sub: "Looks made by people like you"; active: page == 7; clicked => { Community.show(); } TourSpot { at: 10; } }
         if Feedback.unread > 0 : MenuRow {

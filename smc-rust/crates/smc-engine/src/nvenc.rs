@@ -187,7 +187,12 @@ impl Encoder {
             p.outputBitstream = out;
             p.pictureStruct = _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME;
             p.inputTimeStamp = number;
-            call!(self, nvEncEncodePicture(&mut p))
+            let encoded = call!(self, nvEncEncodePicture(&mut p));
+            if encoded.is_err() {
+                let _ = call!(self, nvEncUnmapInputResource(m.mappedResource));
+                self.places[place].mapped = null_mut();
+            }
+            encoded
         }
     }
 

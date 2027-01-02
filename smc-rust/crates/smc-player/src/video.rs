@@ -44,6 +44,7 @@ const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 /// Jumps this short go forward picture by picture instead of through the last key frame.
 const NEAR: f64 = 0.5;
 
+#[derive(PartialEq)]
 struct Format {
     /// With the padding the decoder needs.
     whole: (u32, u32),
@@ -359,13 +360,17 @@ impl Source {
         }
     }
 
-    fn read(&mut self) -> Result<Option<(Picture, f64)>> {
+    fn read(&mut self) -> Result<(Option<(Picture, f64)>, bool)> {
         let problem = match &mut self.decoder {
-            Decoder::Pipe(p) => return Ok(p.read().map(|(d, at)| (Picture::Plain(d), at))),
-            Decoder::Windows(r, _) => match reader::read(r, VIDEO) {
-                Ok(p) => {
+            Decoder::Pipe(p) => return Ok((p.read().map(|(d, at)| (Picture::Plain(d), at)), false)),
+            Decoder::Windows(r, _) => match reader::read_sample(r, VIDEO) {
+                Ok(Some((s, at, changed))) => {
                     self.spare = None;
-                    return Ok(p.map(|(s, at)| (Picture::Windows(s), at)));
+                    return Ok((Some((Picture::Windows(s), at)), changed));
+                }
+                Ok(None) => {
+                    self.spare = None;
+                    return Ok((None, false));
                 }
                 Err(e) => e,
             },
@@ -374,7 +379,8 @@ impl Source {
         let pipe = self.spare.take().and_then(|(t, f)| Pipe::open(&t, &f)).ok_or(problem)?;
         self.decoder = Decoder::Pipe(Box::new(pipe));
         self.jump(self.to)?;
-        self.read()
+        let (pic, _) = self.read()?;
+        Ok((pic, true))
     }
 }
 
@@ -431,9 +437,17 @@ pub fn run(shared: &Shared, file: &Path, window: isize, tools: Option<Tools>) ->
             // Read on until the picture that is visible at that moment.
             loop {
                 if next.is_none() && !over {
-                    next = source.read()?;
+                    let (pic, _) = source.read()?;
+                    next = pic;
                     over = next.is_none();
-                    f = source.format()?; // known for sure only once something was decoded
+                    let nf = source.format()?; // known for sure only once something was decoded
+                    if nf != f {
+                        f = nf;
+                        screen.tool = None;
+                        shared.change(|s| {
+                            s.picture = ((f.seen.right - f.seen.left) as u32, (f.seen.bottom - f.seen.top) as u32);
+                        });
+                    }
                 }
                 let due = next.as_ref().is_some_and(|n| n.1 <= to + 0.0005);
                 if due || (now.is_none() && next.is_some()) || (!near && next.is_some() && jump != id) {
@@ -472,8 +486,19 @@ pub fn run(shared: &Shared, file: &Path, window: isize, tools: Option<Tools>) ->
             // Late pictures are skipped, so the picture never falls behind the sound.
             loop {
                 if next.is_none() && !over {
-                    next = source.read()?;
+                    let (pic, changed) = source.read()?;
+                    next = pic;
                     over = next.is_none();
+                    if changed {
+                        let nf = source.format()?;
+                        if nf != f {
+                            f = nf;
+                            screen.tool = None;
+                            shared.change(|s| {
+                                s.picture = ((f.seen.right - f.seen.left) as u32, (f.seen.bottom - f.seen.top) as u32);
+                            });
+                        }
+                    }
                 }
                 if next.as_ref().is_some_and(|n| n.1 <= position + 0.001) {
                     now = next.take();

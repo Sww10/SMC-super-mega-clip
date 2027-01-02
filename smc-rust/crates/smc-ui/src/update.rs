@@ -177,12 +177,21 @@ impl App {
         self.show_update("Downloading…");
         let (from, dir) = (self.settings.borrow().update_manifest_url.clone(), self.update_dir());
         std::thread::spawn(move || {
-            let mut last = 0;
+            let mut last = u64::MAX;
             let result = fetch(&r, &from, &dir, |done, total| {
-                let percent = done * 100 / total.max(1);
-                if percent != last {
-                    last = percent;
-                    on_ui(move |a| a.show_update(&format!("Downloading… {percent}%")));
+                if let Some(pct) = done.saturating_mul(100).checked_div(total) {
+                    let percent = pct.min(100);
+                    if percent != last {
+                        last = percent;
+                        on_ui(move |a| a.show_update(&format!("Downloading… {percent}%")));
+                    }
+                } else {
+                    let tenths_mb = done / 104_858;
+                    if tenths_mb != last {
+                        last = tenths_mb;
+                        let mb = done as f64 / 1_048_576.0;
+                        on_ui(move |a| a.show_update(&format!("Downloading… {mb:.1} MB")));
+                    }
                 }
                 true
             });

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use smc_core::config::MicDevice;
+use smc_core::config::{default_audio_tracks, AudioTrack, Level, MicDevice, TrackKind};
 use smc_json::{parse, Value};
 
 /// Audio routers / mixers re-play the mic (and everything else) through their own sessions;
@@ -37,9 +37,13 @@ pub struct ControlConfig {
     pub other_enabled: bool,
     pub exclude_exes: Vec<String>,
     pub discord_exes: Vec<String>,
-    /// Track 1..=4 gains, 0..=4.
+    /// Track 1..=4 gains, 0..=4 (legacy OBS plugin format).
     pub gains: [f32; 4],
     pub mutes: [bool; 4],
+    /// Ordered dynamic audio tracks used by SMC's own engine.
+    pub tracks: Vec<AudioTrack>,
+    /// True while Push-to-Talk is enabled and the key is not held.
+    pub mic_ptt_muted: bool,
 }
 
 impl Default for ControlConfig {
@@ -54,7 +58,26 @@ impl Default for ControlConfig {
             discord_exes: vec![],
             gains: [1.0; 4],
             mutes: [false; 4],
+            tracks: default_audio_tracks(&[Level::default(); 4]),
+            mic_ptt_muted: false,
         }
+    }
+}
+
+impl ControlConfig {
+    /// Effective linear gain (0.0..=1.0) for dynamic track `i`.
+    pub fn track_gain(&self, i: usize) -> f32 {
+        let Some(t) = self.tracks.get(i) else { return 0.0 };
+        if t.muted || (t.kind == TrackKind::Mic && self.mic_ptt_muted) {
+            0.0
+        } else {
+            t.percent.min(100) as f32 / 100.0
+        }
+    }
+
+    /// Track metadata titles in recording order.
+    pub fn track_titles(&self) -> Vec<String> {
+        self.tracks.iter().map(|t| t.kind.file_title().to_string()).collect()
     }
 }
 

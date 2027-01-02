@@ -30,7 +30,7 @@ use clip::Job;
 pub use options::Options;
 use options::{
     INPUTS, KEY_COPY_CLIP, KEY_FOLLOW, KEY_LAST_CLIP, KEY_MARK, KEY_MIC_MODE, KEY_MIC_MUTE, KEY_OPEN, KEY_RECORD,
-    KEY_DRAW_SHOT, KEY_LAST_SHOT, KEY_REPLAY_SWITCH, KEY_SHOT, KEY_SHOT_AREA, KEY_TO_PHONE, MIC_TRACK,
+    KEY_DRAW_SHOT, KEY_LAST_SHOT, KEY_REPLAY_SWITCH, KEY_SECOND_SAVE, KEY_SECOND_TOGGLE, KEY_SHOT, KEY_SHOT_AREA, KEY_TO_PHONE, MIC_TRACK,
 };
 use playing::Playing;
 use screens::Screens;
@@ -85,6 +85,8 @@ pub enum Event {
     State(State),
     /// A replay button was pressed and OBS is writing the file.
     Saving { secs: u32 },
+    /// The second-monitor replay shortcut was pressed.
+    SavingSecond { secs: u32 },
     RecordingStarted,
     /// `marks`: the moments in each clip that were marked while it was recorded.
     Saved { clips: Vec<PathBuf>, game: String, replay_secs: Option<u32>, marks: Vec<(PathBuf, Vec<f64>)> },
@@ -100,6 +102,7 @@ pub enum Event {
     CopyLast,
     MuteMic,
     SwitchFollow,
+    SwitchSecondMonitor,
     OpenLastShot,
     DrawOnLastShot,
     /// The newest clip or picture.
@@ -111,6 +114,7 @@ pub enum Event {
 enum Cmd {
     Save,
     SaveLast(u32),
+    SaveSecond,
     Record,
     Configure(Box<Options>),
     /// Release the shortcuts while the user records a new one.
@@ -149,6 +153,10 @@ impl Recorder {
     }
     pub fn save_last(&self, secs: u32) {
         self.send(Cmd::SaveLast(secs));
+    }
+    /// Save the replay of the second monitor.
+    pub fn save_second(&self) {
+        self.send(Cmd::SaveSecond);
     }
     /// Start or stop a normal recording.
     pub fn toggle_record(&self) {
@@ -316,6 +324,7 @@ impl Worker {
                 match c {
                     Cmd::Save => self.save(self.options.main_secs()),
                     Cmd::SaveLast(secs) => self.save(secs),
+                    Cmd::SaveSecond => self.save_second(),
                     Cmd::Record => self.toggle_record(),
                     Cmd::Configure(o) => self.configure(*o),
                     Cmd::PauseKeys(p) => {
@@ -342,6 +351,8 @@ impl Worker {
                     KEY_COPY_CLIP => (self.emit)(Event::CopyLast),
                     KEY_MIC_MUTE => (self.emit)(Event::MuteMic),
                     KEY_FOLLOW => (self.emit)(Event::SwitchFollow),
+                    KEY_SECOND_SAVE => self.save_second(),
+                    KEY_SECOND_TOGGLE => (self.emit)(Event::SwitchSecondMonitor),
                     KEY_LAST_SHOT => (self.emit)(Event::OpenLastShot),
                     KEY_DRAW_SHOT => (self.emit)(Event::DrawOnLastShot),
                     KEY_TO_PHONE => (self.emit)(Event::LastToPhone),
@@ -655,6 +666,20 @@ impl Worker {
                 self.replays.press(secs);
             }
             (self.emit)(Event::Saving { secs });
+        }
+    }
+
+    fn save_second(&mut self) {
+        if self.state.phase != Phase::Ready {
+            self.problem("Nothing saved: the recorder is not ready yet");
+        } else if !self.state.own {
+            self.problem("Second screen replay requires SMC's own engine (enable it in Settings → Recording)");
+        } else if !self.state.replay {
+            self.problem("Nothing saved: instant replay is off");
+        } else if !self.options.second_monitor {
+            self.problem("Nothing saved: second screen replay is off");
+        } else {
+            self.own_save_second();
         }
     }
 

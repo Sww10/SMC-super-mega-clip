@@ -66,6 +66,7 @@ fn nonce() -> String {
 pub struct WebSocket {
     stream: TcpStream,
     buf: Vec<u8>,
+    partial: Vec<u8>,
     mask_seed: u64,
     /// Why the server closed the connection, once it has.
     pub close_code: Option<u16>,
@@ -109,7 +110,13 @@ impl WebSocket {
         if !ok {
             return Err(WsError::Handshake("bad Sec-WebSocket-Accept".into()));
         }
-        Ok(WebSocket { stream, buf: Vec::new(), mask_seed: nonce().len() as u64 ^ 0x9E37_79B9_7F4A_7C15, close_code: None })
+        Ok(WebSocket {
+            stream,
+            buf: Vec::new(),
+            partial: Vec::new(),
+            mask_seed: nonce().len() as u64 ^ 0x9E37_79B9_7F4A_7C15,
+            close_code: None,
+        })
     }
 
     pub fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
@@ -166,7 +173,6 @@ impl WebSocket {
 
     /// Next complete text message. Answers pings, stops on close.
     pub fn recv_text(&mut self) -> Result<String, WsError> {
-        let mut message: Vec<u8> = Vec::new();
         loop {
             // parse a frame header without consuming until the whole frame is buffered
             self.fill(2)?;
@@ -189,6 +195,7 @@ impl WebSocket {
                 n => (n as usize, 2),
             };
             if len > MAX_MESSAGE {
+                self.partial.clear();
                 return Err(WsError::Protocol("frame too large"));
             }
             let total = head + if masked { 4 } else { 0 } + len;
@@ -201,23 +208,32 @@ impl WebSocket {
             self.buf.drain(..total);
             match opcode {
                 0x0 | 0x1 => {
-                    message.extend_from_slice(&payload);
-                    if message.len() > MAX_MESSAGE {
+                    if opcode == 0x1 {
+                        self.partial.clear();
+                    }
+                    self.partial.extend_from_slice(&payload);
+                    if self.partial.len() > MAX_MESSAGE {
+                        self.partial.clear();
                         return Err(WsError::Protocol("message too large"));
                     }
                     if fin {
+                        let message = std::mem::take(&mut self.partial);
                         return String::from_utf8(message).map_err(|_| WsError::Protocol("invalid UTF-8"));
                     }
                 }
                 0x9 => self.send_frame(0xA, &payload)?, // ping -> pong
                 0xA => {}
                 0x8 => {
+                    self.partial.clear();
                     self.close_code = payload.first_chunk().map(|b| u16::from_be_bytes(*b));
                     // OBS waits for this answer before it can quit
                     let _ = self.send_frame(0x8, &payload);
                     return Err(WsError::Closed);
                 }
-                _ => return Err(WsError::Protocol("unsupported opcode")),
+                _ => {
+                    self.partial.clear();
+                    return Err(WsError::Protocol("unsupported opcode"));
+                }
             }
         }
     }
@@ -230,5 +246,43 @@ mod tests {
     #[test]
     fn rfc6455_accept_example() {
         assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn fragmented_message_survives_read_timeout() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            let key = text
+                .lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key")).map(|(_, v)| v.trim()))
+                .unwrap();
+            let accept = accept_key(key);
+            write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            // Fragment 1: fin = 0, opcode = 0x1 ("hello ")
+            s.write_all(&[0x01, 6]).unwrap();
+            s.write_all(b"hello ").unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            // Fragment 2: fin = 1, opcode = 0x0 ("world")
+            s.write_all(&[0x80, 5]).unwrap();
+            s.write_all(b"world").unwrap();
+            s.flush().unwrap();
+        });
+        let mut ws = WebSocket::connect(&addr.to_string(), "/", Duration::from_secs(2)).unwrap();
+        ws.set_timeout(Duration::from_millis(40)).unwrap();
+        assert!(matches!(ws.recv_text(), Err(WsError::Timeout)));
+        ws.set_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(ws.recv_text().unwrap(), "hello world");
+        server.join().unwrap();
     }
 }

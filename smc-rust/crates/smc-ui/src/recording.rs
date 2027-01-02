@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, TimerMode};
 use smc_core::theme::Rgb;
-use smc_recorder::options::MIC_TRACK;
 use smc_recorder::{Event, Options, Phase, Recorder, State};
 use smc_win::notice::{Message, Notices};
 use smc_win::{MenuItem, Tray};
@@ -91,6 +90,7 @@ impl App {
             Err(e) => self.toast(Kind::Problem, "No tray icon", &e.to_string()),
         }
         self.offer_for_videos();
+        self.sync_admin_autostart();
         self.show_usage();
         self.usage.start();
         self.tell_about_crash();
@@ -115,7 +115,14 @@ impl App {
             MENU_OPEN => self.show_window(),
             MENU_SAVE => self.with_recorder(Recorder::save),
             MENU_RECORD => self.with_recorder(Recorder::toggle_record),
-            _ => drop(slint::quit_event_loop()),
+            _ => {
+                if self.has_unsaved_edits() {
+                    self.show_window();
+                    self.try_leave(crate::player::LeaveAction::Quit);
+                } else {
+                    let _ = slint::quit_event_loop();
+                }
+            }
         }
     }
 
@@ -171,6 +178,7 @@ impl App {
         match e {
             Event::State(s) => self.show_recorder(&s),
             Event::Saving { secs } => self.tell(Kind::Saving, "Saving replay", &format!("Last {}", length_name(secs))),
+            Event::SavingSecond { secs } => self.tell(Kind::Saving, "Saving Screen 2 replay", &format!("Last {}", length_name(secs))),
             Event::RecordingStarted => {
                 let keys = shown(&self.settings.borrow().hotkey_record);
                 let how = if keys.is_empty() { "Stop it in SMC".into() } else { format!("{keys} stops it") };
@@ -203,14 +211,35 @@ impl App {
                 None => self.tell(Kind::Info, "No clips yet", ""),
             },
             Event::MuteMic => {
-                self.change(|s| s.audio_levels[MIC_TRACK].muted = !s.audio_levels[MIC_TRACK].muted);
-                let muted = self.settings.borrow().audio_levels[MIC_TRACK].muted;
+                self.change(|s| {
+                    if let Some(m) = s.mic_track_mut() {
+                        m.muted = !m.muted;
+                    }
+                });
+                let muted = self.settings.borrow().mic_track().is_some_and(|m| m.muted);
                 self.tell(Kind::Mic, if muted { "Microphone muted" } else { "Microphone on" }, if muted { "It is not recorded" } else { "It is recorded again" });
             }
             Event::SwitchFollow => {
                 self.change(|s| s.follow_mouse_monitor = !s.follow_mouse_monitor);
                 let on = self.settings.borrow().follow_mouse_monitor;
                 self.tell(Kind::Info, if on { "Following the mouse" } else { "Main screen only" }, if on { "The screen the mouse is on is recorded" } else { "The mouse is not followed" });
+            }
+            Event::SwitchSecondMonitor => {
+                if !self.settings.borrow().own_engine || !self.prefs.own.borrow().0 {
+                    self.tell(Kind::Problem, "Second screen replay", "SMC's own engine must be running in Settings → Recording");
+                    return;
+                }
+                let turning_on = !self.settings.borrow().second_monitor_replay;
+                if turning_on && smc_win::monitor::all().len() < 2 {
+                    self.tell(Kind::Problem, "Second screen replay", "No second screen found");
+                    return;
+                }
+                self.change(|s| s.second_monitor_replay = turning_on);
+                self.tell(
+                    Kind::Info,
+                    if turning_on { "Second screen replay on" } else { "Second screen replay off" },
+                    if turning_on { "Your second monitor is now buffered in the background" } else { "Second monitor buffer stopped" },
+                );
             }
             Event::Shoot { area, game } => self.shoot(area, game),
             Event::OpenLastShot => self.with_last_shot(|a, s| a.open_shot(&s.path)),

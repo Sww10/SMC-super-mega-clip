@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use slint::ComponentHandle;
+use smc_win::admin;
 use smc_win::autostart::{self, Autostart, State};
 use smc_win::explorer::ExplorerMenu;
 
@@ -33,24 +34,56 @@ fn this_exe() -> String {
 
 /// Windows decides, not the settings file: the user can also switch it off in Task Manager.
 pub(crate) fn starts_with_windows() -> bool {
+    let exe = this_exe();
     let a = Autostart::default();
-    a.state() == State::On && a.command() == Some(autostart::command_for(&this_exe()))
+    let reg = a.state() == State::On && a.command() == Some(autostart::command_for(&exe));
+    reg || admin::has_elevated_autostart(&exe)
 }
 
 pub(crate) fn in_explorer_menu() -> bool {
     ExplorerMenu::default().is_registered_for(&this_exe())
 }
 
+fn sync_autostart(on: bool, as_admin: bool) -> Result<(), String> {
+    if FOR_TRYING {
+        return Ok(());
+    }
+    let exe = this_exe();
+    let a = Autostart::default();
+    if on {
+        if as_admin && admin::is_elevated() {
+            admin::enable_elevated_autostart(&exe).map_err(|e| e.to_string())?;
+            let _ = a.disable();
+        } else {
+            a.enable(&exe).map_err(|e| e.message())?;
+            if admin::is_elevated() {
+                let _ = admin::disable_elevated_autostart();
+            }
+        }
+    } else {
+        let reg_err = a.disable().err().map(|e| e.message());
+        let task_err = admin::disable_elevated_autostart().err().map(|e| e.to_string());
+        if let Some(err) = task_err.or(reg_err) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// For the uninstaller. Entries of another copy of SMC stay.
 pub fn remove_from_windows() {
-    if Autostart::default().command() == Some(autostart::command_for(&this_exe())) {
+    let exe = this_exe();
+    if Autostart::default().command() == Some(autostart::command_for(&exe)) {
         let _ = Autostart::default().disable();
+    }
+    if admin::has_elevated_autostart(&exe) {
+        let _ = admin::disable_elevated_autostart();
     }
     if in_explorer_menu() {
         let _ = ExplorerMenu::default().unregister();
     }
-    if ExplorerMenu::default().is_offered_for(&this_exe()) {
-        let _ = ExplorerMenu::default().withdraw(&this_exe());
+    if ExplorerMenu::default().is_offered_for(&exe) {
+        let _ = ExplorerMenu::default().withdraw(&exe);
     }
 }
 
@@ -166,13 +199,103 @@ impl App {
     }
 
     pub(crate) fn start_with_windows(&self, on: bool) {
-        let a = Autostart::default();
         if FOR_TRYING || on == starts_with_windows() {
             return;
         }
-        if let Err(e) = if on { a.enable(&this_exe()) } else { a.disable() } {
-            self.toast(Kind::Problem, "Windows did not accept it", &e.message());
+        let as_admin = self.settings.borrow().run_as_admin;
+        if let Err(msg) = sync_autostart(on, as_admin) {
+            self.toast(Kind::Problem, "Windows did not accept it", &msg);
         }
+    }
+
+    /// When running elevated with both "Run as administrator" and "Start with Windows" enabled,
+    /// ensure the silent Task Scheduler logon entry is installed and the plain Run key is cleared.
+    pub(crate) fn sync_admin_autostart(&self) {
+        if FOR_TRYING || !admin::is_elevated() {
+            return;
+        }
+        let (as_admin, want_startup) = {
+            let s = self.settings.borrow();
+            (s.run_as_admin, s.run_on_startup)
+        };
+        std::thread::spawn(move || {
+            let active = want_startup || starts_with_windows();
+            if as_admin && active {
+                let _ = sync_autostart(true, true);
+            } else if !as_admin && admin::has_elevated_autostart(&this_exe()) {
+                let _ = sync_autostart(active, false);
+            }
+        });
+    }
+
+    pub(crate) fn set_run_as_admin(&self, on: bool) {
+        if on {
+            if admin::is_elevated() {
+                self.settings.borrow_mut().run_as_admin = true;
+                self.save();
+                if !FOR_TRYING && starts_with_windows() {
+                    if let Err(msg) = sync_autostart(true, true) {
+                        self.toast(Kind::Problem, "Windows did not accept it", &msg);
+                    }
+                }
+                self.show_prefs();
+                return;
+            }
+            if !self.may_restart() {
+                return;
+            }
+            self.settings.borrow_mut().run_as_admin = true;
+            if !self.save() {
+                self.settings.borrow_mut().run_as_admin = false;
+                self.show_prefs();
+                return;
+            }
+            if self.launch_elevated_self() {
+                let _ = slint::quit_event_loop();
+            } else {
+                self.settings.borrow_mut().run_as_admin = false;
+                self.save();
+                self.show_prefs();
+                self.toast(Kind::Info, "Administrator permission was not granted", "");
+            }
+        } else {
+            self.settings.borrow_mut().run_as_admin = false;
+            self.save();
+            if !FOR_TRYING {
+                if starts_with_windows() {
+                    if let Err(msg) = sync_autostart(true, false) {
+                        self.toast(Kind::Problem, "Windows did not accept it", &msg);
+                    }
+                } else if admin::elevated_autostart_exists() {
+                    let _ = admin::disable_elevated_autostart();
+                }
+            }
+            self.show_prefs();
+            if admin::is_elevated() {
+                self.toast(Kind::Info, "Administrator mode turned off", "Takes effect next time SMC starts");
+            }
+        }
+    }
+
+    pub(crate) fn restart_as_admin(&self) {
+        if admin::is_elevated() || !self.may_restart() {
+            return;
+        }
+        if self.launch_elevated_self() {
+            let _ = slint::quit_event_loop();
+        } else {
+            self.toast(Kind::Info, "Administrator permission was not granted", "");
+        }
+    }
+
+    fn launch_elevated_self(&self) -> bool {
+        let mut args = format!("--wait-pid {} --no-elevate", std::process::id());
+        let default_data = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("SMC").join("v3"));
+        if default_data.as_deref() != Some(self.data.as_path()) {
+            args.push_str(&format!(" --data \"{}\"", self.data.to_string_lossy()));
+        }
+        admin::relaunch_elevated(&this_exe(), &args)
     }
 
     pub(crate) fn show_in_explorer_menu(&self, on: bool) {

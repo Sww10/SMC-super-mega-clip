@@ -6,9 +6,28 @@ pub const SHORTEST: f64 = 0.25;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cuts {
     parts: Vec<(f64, f64)>,
+    /// Sections cut OUT (deleted) from the clip, sorted and merged.
+    deleted: Vec<(f64, f64)>,
     selected: Option<usize>,
     /// "Start" was pressed, "End" not yet.
     open: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeleteOutcome {
+    /// Cancelled an open Start cut because the playhead hadn't moved far enough.
+    Cancelled,
+    /// Deleted `(from, to)` out of the clip.
+    Deleted(f64, f64),
+    /// Nothing marked to delete.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Skip {
+    Stay,
+    Jump(f64),
+    Stop(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +50,10 @@ impl Cuts {
         &self.parts
     }
 
+    pub fn deleted(&self) -> &[(f64, f64)] {
+        &self.deleted
+    }
+
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
@@ -42,6 +65,16 @@ impl Cuts {
     pub fn select(&mut self, i: usize) {
         if i < self.parts.len() {
             self.selected = Some(i);
+        }
+    }
+
+    /// Select whichever cut contains `t`, if any.
+    pub fn select_at(&mut self, t: f64) -> bool {
+        if let Some(i) = self.parts.iter().position(|(a, b)| (*a..=*b).contains(&t)) {
+            self.selected = Some(i);
+            true
+        } else {
+            false
         }
     }
 
@@ -100,11 +133,120 @@ impl Cuts {
         self.selected = Some(i);
     }
 
+    /// Cancel an unfinished `Start cut`. Returns true if one was open.
+    pub fn cancel(&mut self) -> bool {
+        self.open.take().is_some()
+    }
+
     pub fn remove(&mut self, i: usize) {
         if i < self.parts.len() {
             self.parts.remove(i);
-            self.selected = None;
+            self.selected = if self.parts.is_empty() { None } else { Some(i.min(self.parts.len() - 1)) };
         }
+    }
+
+    /// Pick which cut Delete should remove: the selected one, the one under `now`, or the last one.
+    pub fn target(&self, now: f64) -> Option<usize> {
+        self.selected
+            .filter(|i| *i < self.parts.len())
+            .or_else(|| self.parts.iter().position(|(a, b)| (*a..=*b).contains(&now)))
+            .or_else(|| self.parts.len().checked_sub(1))
+    }
+
+    /// Cut out (delete) `(a, b)` from the clip, merging overlapping deleted intervals.
+    pub fn delete_range(&mut self, a: f64, b: f64) -> Option<(f64, f64)> {
+        let (from, to) = (a.min(b).max(0.0), a.max(b));
+        if to - from < SHORTEST {
+            return None;
+        }
+        self.deleted.push((from, to));
+        self.deleted.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(self.deleted.len());
+        for (s, e) in self.deleted.drain(..) {
+            if let Some(last) = merged.last_mut().filter(|last| s <= last.1 + 0.05) {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        self.deleted = merged;
+        Some((from, to))
+    }
+
+    /// Option B Delete: cut the marked range OUT of the video (either an open Start→now span,
+    /// or the selected / playhead / last cut marker). Cancels an open Start cut if `now` is too close.
+    pub fn delete_target(&mut self, now: f64) -> DeleteOutcome {
+        if let Some(start) = self.open.take() {
+            if let Some((a, b)) = self.delete_range(start, now) {
+                return DeleteOutcome::Deleted(a, b);
+            }
+            return DeleteOutcome::Cancelled;
+        }
+        let Some(i) = self.target(now) else {
+            return DeleteOutcome::Nothing;
+        };
+        let (a, b) = self.parts[i];
+        self.remove(i);
+        self.delete_range(a, b);
+        DeleteOutcome::Deleted(a, b)
+    }
+
+    /// Undo a single deleted section by index.
+    pub fn restore_deleted(&mut self, i: usize) {
+        if i < self.deleted.len() {
+            self.deleted.remove(i);
+        }
+    }
+
+    /// Final kept video segments after applying any keep cuts AND subtracting all deleted sections.
+    pub fn effective_parts(&self, duration: f64) -> Vec<(f64, f64)> {
+        let base = if self.parts.is_empty() {
+            if duration >= SHORTEST { vec![(0.0, duration)] } else { vec![] }
+        } else {
+            self.parts.clone()
+        };
+        if self.deleted.is_empty() {
+            return base;
+        }
+        let mut out = base;
+        for &(da, db) in &self.deleted {
+            let mut next = Vec::with_capacity(out.len() + 1);
+            for (pa, pb) in out {
+                if db <= pa || da >= pb {
+                    next.push((pa, pb));
+                } else {
+                    if da - pa >= SHORTEST {
+                        next.push((pa, da));
+                    }
+                    if pb - db >= SHORTEST {
+                        next.push((db, pb));
+                    }
+                }
+            }
+            out = next;
+        }
+        out
+    }
+
+    /// Whether live playback at `at` should jump over a deleted section or stop at a deleted tail.
+    pub fn skip_target(&self, at: f64, duration: f64) -> Skip {
+        for &(da, db) in &self.deleted {
+            if at >= da - 0.04 && at < db - 0.04 {
+                if duration > 0.0 && db >= duration - SHORTEST {
+                    return Skip::Stop(da.max(0.0));
+                }
+                return Skip::Jump(db);
+            }
+        }
+        Skip::Stay
+    }
+
+    /// First non-deleted timestamp in the clip (skips a deleted intro if present).
+    pub fn first_playable(&self, duration: f64) -> f64 {
+        self.deleted
+            .first()
+            .filter(|(da, _)| *da <= 0.05)
+            .map_or(0.0, |(_, db)| db.min(duration.max(0.0)))
     }
 
     pub fn clear(&mut self) {
@@ -139,7 +281,12 @@ mod tests {
         assert!(c.end(20.0).is_err());
         assert_eq!(c.parts()[0], (2.0, 6.0));
         c.remove(0);
-        assert_eq!((c.parts().len(), c.selected()), (1, None));
+        assert_eq!((c.parts().len(), c.selected()), (1, Some(0)));
+        assert_eq!(c.target(0.0), Some(0));
+        c.start(0.5).unwrap();
+        assert!(c.cancel() && c.open().is_none());
+        c.remove(0);
+        assert_eq!((c.parts().len(), c.selected(), c.target(0.0)), (0, None, None));
     }
 
     #[test]
@@ -155,5 +302,46 @@ mod tests {
     #[test]
     fn clocks() {
         assert_eq!((clock(7.9), clock(754.0), clock(3723.0)), ("0:07".into(), "12:34".into(), "1:02:03".into()));
+    }
+
+    #[test]
+    fn deleting_sections_cuts_out_and_skips_in_preview() {
+        let mut c = Cuts::default();
+        // Mark 10..20 and press Delete -> removes 10..20 from 60s clip.
+        c.start(10.0).unwrap();
+        c.end(20.0).unwrap();
+        assert_eq!(c.delete_target(20.0), DeleteOutcome::Deleted(10.0, 20.0));
+        assert!(c.parts().is_empty());
+        assert_eq!(c.deleted(), [(10.0, 20.0)]);
+        assert_eq!(c.effective_parts(60.0), [(0.0, 10.0), (20.0, 60.0)]);
+        assert_eq!(c.skip_target(5.0, 60.0), Skip::Stay);
+        assert_eq!(c.skip_target(10.0, 60.0), Skip::Jump(20.0));
+        assert_eq!(c.skip_target(20.0, 60.0), Skip::Stay);
+
+        // Delete a second section directly from open Start cut -> 35..45.
+        c.start(35.0).unwrap();
+        assert_eq!(c.delete_target(45.0), DeleteOutcome::Deleted(35.0, 45.0));
+        assert_eq!(c.deleted(), [(10.0, 20.0), (35.0, 45.0)]);
+        assert_eq!(c.effective_parts(60.0), [(0.0, 10.0), (20.0, 35.0), (45.0, 60.0)]);
+
+        // Overlapping delete merges cleanly, and tail delete triggers Skip::Stop.
+        c.delete_range(44.0, 60.0);
+        assert_eq!(c.deleted(), [(10.0, 20.0), (35.0, 60.0)]);
+        assert_eq!(c.effective_parts(60.0), [(0.0, 10.0), (20.0, 35.0)]);
+        assert_eq!(c.skip_target(35.0, 60.0), Skip::Stop(35.0));
+
+        // Restoring a deleted section brings it back.
+        c.restore_deleted(0);
+        assert_eq!(c.deleted(), [(35.0, 60.0)]);
+        assert_eq!(c.effective_parts(60.0), [(0.0, 35.0)]);
+
+        // Intro delete advances first_playable.
+        c.delete_range(0.0, 4.0);
+        assert_eq!(c.first_playable(60.0), 4.0);
+
+        // Open Start cut without moving cancels cleanly.
+        c.start(12.0).unwrap();
+        assert_eq!(c.delete_target(12.05), DeleteOutcome::Cancelled);
+        assert!(c.open().is_none());
     }
 }

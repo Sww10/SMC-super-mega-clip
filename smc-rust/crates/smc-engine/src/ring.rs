@@ -130,7 +130,7 @@ impl Ring {
     }
 
     /// Keep everything from this byte on, as long as the result lives.
-    fn hold(&mut self, at: u64) -> Arc<AtomicU64> {
+    pub(crate) fn hold(&mut self, at: u64) -> Arc<AtomicU64> {
         let h = Arc::new(AtomicU64::new(at));
         self.held.push(Arc::downgrade(&h));
         h

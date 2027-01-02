@@ -87,8 +87,10 @@ pub(crate) fn compare(stats: &Stats, view: View, from: DayNo, to: DayNo, now: Da
             versus(pc, before, if last < to { "last week until now" } else { "the week before" })
         }
         View::Month => {
-            let (first, _) = month_of(from - 1);
-            let before = (0..=to.min(now) - from).map(|i| on(first + i)).sum();
+            let (first, prev_last) = month_of(from - 1);
+            let span = (to.min(now) - from).max(0);
+            let prev_end = (first + span).min(prev_last);
+            let before = (first..=prev_end).map(on).sum();
             versus(pc, before, if to > now { "last month until now" } else { "the month before" })
         }
     }
@@ -186,5 +188,22 @@ mod tests {
         }
         assert_eq!(compare(&s, View::Week, from, from + 6, from + 1, 7200).0, "about last week until now");
         assert_eq!(compare(&s, View::Day, from, from, from + 1, 7200).0, "1h 0m more than your usual day");
+    }
+
+    #[test]
+    fn thirty_one_day_month_does_not_spill_into_itself() {
+        let mut s = Stats::default();
+        // February 2026 has 28 days; March 2026 has 31 days.
+        let feb1 = day_no(2026, 2, 1);
+        let mar1 = day_no(2026, 3, 1);
+        let mar31 = day_no(2026, 3, 31);
+        // 1h on Feb 1 only, and 10h on Mar 1..=3.
+        s.add(Moment { day: feb1, minute: 600 }, 3600, "VS Code", false, false);
+        for d in 0..3 {
+            s.add(Moment { day: mar1 + d, minute: 600 }, 36_000, "VS Code", false, false);
+        }
+        // Comparing completed March (108,000s) against February (3,600s) must NOT add Mar 1..=3 into February.
+        let (text, more) = compare(&s, View::Month, mar1, mar31, mar31, 108_000);
+        assert!(more && text == "29h 0m more than the month before", "{text}");
     }
 }
